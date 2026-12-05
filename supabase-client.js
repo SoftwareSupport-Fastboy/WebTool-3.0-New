@@ -31,10 +31,38 @@
     const SUPABASE_ANON_KEY = isPlaceholder(rawKey) ? '' : rawKey;
     const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
+    const AUTH_STORAGE_KEY = 'webtool3-supabase-auth';
+    const LOGIN_TIMESTAMP_KEY = 'webtool3_auth_login_at';
+    const SESSION_MAX_AGE_DAYS = 30;
+    const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+
+    function readLoginTimestamp() {
+        try {
+            const raw = global.localStorage.getItem(LOGIN_TIMESTAMP_KEY);
+            const num = raw ? Number(raw) : NaN;
+            return Number.isFinite(num) && num > 0 ? num : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function writeLoginTimestamp(ts) {
+        try {
+            global.localStorage.setItem(LOGIN_TIMESTAMP_KEY, String(ts));
+        } catch (_) {}
+    }
+
+    function clearLoginTimestamp() {
+        try {
+            global.localStorage.removeItem(LOGIN_TIMESTAMP_KEY);
+        } catch (_) {}
+    }
+
     let supabaseClient = null;
     if (isSupabaseConfigured && global.supabase && typeof global.supabase.createClient === 'function') {
         supabaseClient = global.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
             auth: {
+                storageKey: AUTH_STORAGE_KEY,
                 persistSession: true,
                 autoRefreshToken: true,
                 detectSessionInUrl: true
@@ -100,11 +128,18 @@
         },
 
         // ====================================================================
-        // AUTH (Google OAuth + wt3_users Whitelist Verification)
+        // AUTH (Google OAuth + wt3_users Whitelist + 30-Day Hard Expiry)
         // ====================================================================
+
+        isSessionExpired() {
+            const loginAt = readLoginTimestamp();
+            if (!loginAt) return false;
+            return Date.now() - loginAt > SESSION_MAX_AGE_MS;
+        },
 
         async signInWithGoogle() {
             const client = requireClient();
+            clearLoginTimestamp();
             const redirectTo = `${global.location.origin}${global.location.pathname}`;
             const { error } = await client.auth.signInWithOAuth({
                 provider: 'google',
@@ -122,8 +157,10 @@
 
         async signOut() {
             currentUserCache = null;
+            clearLoginTimestamp();
             if (!supabaseClient) return;
-            const { error } = await supabaseClient.auth.signOut();
+            // scope: 'local' để đăng xuất độc lập trên WebTool-3.0, không làm đăng xuất Team-SS02-Portal
+            const { error } = await supabaseClient.auth.signOut({ scope: 'local' });
             if (error) {
                 console.warn('Supabase signOut warning:', error);
             }
@@ -141,6 +178,7 @@
             const { data, error } = await supabaseClient.auth.getSession();
             if (error || !data?.session?.user?.email) {
                 currentUserCache = null;
+                clearLoginTimestamp();
                 return {
                     authenticated: false,
                     authorized: false,
@@ -149,6 +187,29 @@
             }
 
             const authUser = data.session.user;
+
+            // Kiểm tra giới hạn phiên tối đa 30 ngày kể từ lần xác thực Google gần nhất
+            let loginAt = readLoginTimestamp();
+            const serverSignInMs = authUser.last_sign_in_at ? Date.parse(authUser.last_sign_in_at) : NaN;
+            if (!loginAt) {
+                loginAt = Number.isFinite(serverSignInMs) ? serverSignInMs : Date.now();
+                writeLoginTimestamp(loginAt);
+            } else if (Number.isFinite(serverSignInMs) && serverSignInMs > loginAt) {
+                // Cập nhật mốc mới nếu người dùng vừa đăng nhập Google lại
+                loginAt = serverSignInMs;
+                writeLoginTimestamp(loginAt);
+            }
+
+            if (Date.now() - loginAt > SESSION_MAX_AGE_MS) {
+                await this.signOut();
+                return {
+                    authenticated: false,
+                    authorized: false,
+                    expired: true,
+                    configured: true
+                };
+            }
+
             const email = authUser.email.trim().toLowerCase();
             const picture =
                 (authUser.user_metadata && (authUser.user_metadata.avatar_url || authUser.user_metadata.picture)) ||

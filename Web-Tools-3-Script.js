@@ -1047,9 +1047,13 @@ function startChecking() {
         });
     }
 
-    // Fallback polling dự phòng mỗi 60s phòng trường hợp mất socket tạm thời
+    // Fallback polling dự phòng mỗi 60s phòng trường hợp mất socket tạm thời + kiểm tra hạn phiên 30 ngày
     function scheduleNext() {
         refreshCheckTimer = setTimeout(async () => {
+            if (window.WebToolAPI && typeof window.WebToolAPI.isSessionExpired === 'function' && window.WebToolAPI.isSessionExpired()) {
+                syncAuthSession();
+                return;
+            }
             await checkRefreshTimestamp();
             scheduleNext();
         }, 60000);
@@ -3928,6 +3932,9 @@ async function syncAuthSession() {
             if (!session.authenticated) {
                 resetUIOnLogout();
                 showGoogleLoginScreen();
+                if (session.expired) {
+                    showAuthError('Phiên đăng nhập đã hết hạn sau 30 ngày. Vui lòng đăng nhập lại bằng Google.');
+                }
                 return;
             }
 
