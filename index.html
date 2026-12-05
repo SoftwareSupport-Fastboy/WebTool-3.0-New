@@ -49,105 +49,64 @@
     </div>
 
     <div id="Login_CreateAccount_Container">
-        <div class="form-container" id="checkFormContainer">
-            <form id="checkForm">
-                <h1>Login Account</h1>
-                <div class="form-group">
-                    <input type="email" id="checkEmail" required pattern="[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$"
-                        placeholder="Account Email" onblur="checkEmail_trimSpaces()">
-                    <!-- <input type="email" id="checkEmail" name="email" required
-                        pattern="[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$" placeholder="Account Email"
-                        onblur="checkEmail_trimSpaces()"> -->
-                </div>
-                <div class="form-group">
-                    <input type="password" id="checkText" required placeholder="Account Password">
-                    <!-- <input type="password" id="checkText" name="text" required placeholder="Account Password"> -->
-                </div>
-                <div class="form-group" style="display: block;">
-                    <label for="rememberlogin" class="checkbox-container">
-                        <input class="custom-checkbox" id="rememberlogin" type="checkbox">
-                        <!-- <input class="custom-checkbox" id="rememberlogin" name="remember" type="checkbox"> -->
-                        <span class="checkmark"></span>
-                        Remember me
-                    </label>
-                </div>
-                <span id="checkResponseMessage">ㅤ</span>
-                <button class="loginandsignupbutton" type="submit">
-                    <div id="check-loader" class="loader hidden"></div>
-                    <span id="login_text_in_button">Login</span>
-                </button>
-                <span><i>Don't have an account? </i><button type="button"
-                        onclick="switchTosubmitForm()">Register</button></span>
-            </form>
-        </div>
-        <div class="form-container" id="submitFormContainer">
-            <form id="submitForm">
-                <h1>Create Account</h1>
-                <span><i>Already have an account? </i><button type="button"
-                        onclick="switchToCheckForm()">Login</button></span>
-                <div class="form-group">
-                    <input type="text" id="name" aria-label="Enter your nickname (max 20 letters)" required
-                        placeholder="Your Nickname" onblur="name_trimSpaces()" maxlength="20">
-                    <!-- <input type="text" id="name" name="name" aria-label="Enter your nickname (max 20 letters)" required
-                        placeholder="Your Nickname" onblur="name_trimSpaces()" maxlength="20"> -->
-                </div>
-                <div class="form-group">
-                    <input type="email" id="email" required pattern="[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$"
-                        placeholder="Your Email" onblur="email_trimSpaces()">
-                    <!-- <input type="email" id="email" name="email" required
-                        pattern="[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$" placeholder="Your Email"
-                        onblur="email_trimSpaces()"> -->
-                </div>
-                <div class="form-group">
-                    <input type="password" id="text" required placeholder="Your Password">
-                    <!-- <input type="password" id="text" name="text" required placeholder="Your Password"> -->
-                </div>
-                <span id="responseMessage">ㅤ</span>
-                <button class="loginandsignupbutton" type="submit">
-                    <span id="Sign-up-text-in-button">Sign up</span>
-                    <div id="submit-loader" class="loader hidden"></div>
-                </button>
-            </form>
-        </div>
-        <!-- <div id="div-has-button-guest-login" class="DisplayNoneST"> -->
-        <!-- <button id="button-guest-login" type="button" class="button-guest-login"> -->
-        <!-- <p class="button__text"> -->
-        <!-- <span style="--index: 0;">L</span>
-                    <span style="--index: 1;">O</span>
-                    <span style="--index: 2;">G</span>
-                    <span style="--index: 3;">I</span>
-                    <span style="--index: 4;">N</span>
-                    <span style="--index: 5;"> </span>
-                    <span style="--index: 6;"> </span>
-                    <span style="--index: 7;">A</span>
-                    <span style="--index: 8;">S</span>
-                    <span style="--index: 9;"> </span>
-                    <span style="--index: 10;"> </span>
-                    <span style="--index: 11;">G</span>
-                    <span style="--index: 12;">U</span>
-                    <span style="--index: 13;">E</span>
-                    <span style="--index: 14;">S</span>
-                    <span style="--index: 15;">T</span>
-                    <span style="--index: 16;"> </span>
-                    <span style="--index: 17;"> </span> -->
-        <!-- </p> -->
-        <!-- <div class="button__circle">
-                    <svg viewBox="0 0 14 15" fill="none" xmlns="http://www.w3.org/2000/svg" class="button__icon"
-                        width="1.4rem">
-                        <path
-                            d="M13.376 11.552l-.264-10.44-10.44-.24.024 2.28 6.96-.048L.2 12.56l1.488 1.488 9.432-9.432-.048 6.912 2.304.024z"
-                            fill="currentColor"></path>
-                    </svg>
+        <!-- Google OAuth Login Card (Supabase + Google Cloud Console) -->
+        <div class="auth-card" id="googleLoginContainer">
+            <img src="image/logo icon/Logo192.jpg" alt="Web-Tools 3.0 Logo" class="auth-logo">
+            <span class="auth-badge">FASTBOY • SOFTWARE SUPPORT</span>
+            <h1 class="auth-title">Web-Tools 3.0</h1>
+            <p class="auth-subtitle">
+                Đăng nhập bằng tài khoản Google công ty để truy cập hệ thống hỗ trợ nội bộ.
+            </p>
 
-                    <svg viewBox="0 0 14 15" fill="none" width="1.4rem" xmlns="http://www.w3.org/2000/svg"
-                        class="button__icon button__icon--copy">
-                        <path
-                            d="M13.376 11.552l-.264-10.44-10.44-.24.024 2.28 6.96-.048L.2 12.56l1.488 1.488 9.432-9.432-.048 6.912 2.304.024z"
-                            fill="currentColor"></path>
-                    </svg>
-                </div> -->
-        <!-- </button> -->
-        <!-- </div> -->
+            <div id="supabaseConfigWarning" class="auth-alert auth-alert-warning DisplayNoneST">
+                Chưa cấu hình <code>SUPABASE_URL</code> và <code>SUPABASE_ANON_KEY</code> trong file
+                <code>supabase-config.js</code> (hoặc GitHub Variables).
+            </div>
+
+            <div id="googleLoginError" class="auth-alert auth-alert-error DisplayNoneST"></div>
+
+            <button type="button" id="googleSignInButton" class="google-signin-btn">
+                <div id="google-login-loader" class="loader hidden"></div>
+                <svg id="google-login-icon" class="google-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path fill="#4285F4"
+                        d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87Z" />
+                    <path fill="#34A853"
+                        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.09A11.99 11.99 0 0 0 12 24Z" />
+                    <path fill="#FBBC05"
+                        d="M5.28 14.29A7.12 7.12 0 0 1 4.9 12c0-.79.14-1.56.38-2.29V6.62H1.29A11.99 11.99 0 0 0 0 12c0 1.94.46 3.77 1.29 5.38l3.99-3.09Z" />
+                    <path fill="#EA4335"
+                        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0A11.99 11.99 0 0 0 1.29 6.62l3.99 3.09c.95-2.85 3.6-4.96 6.72-4.96Z" />
+                </svg>
+                <span id="google-login-text">Đăng nhập với Google</span>
+            </button>
+
+            <p class="auth-footnote">
+                Chỉ các email được cấp quyền trong danh sách Whitelist mới có thể truy cập hệ thống.
+            </p>
+        </div>
+
+        <!-- Unauthorized Screen (khi đăng nhập Google nhưng email chưa có trong Whitelist hoặc bị Inactive) -->
+        <div class="auth-card DisplayNoneST" id="unauthorizedContainer">
+            <div class="auth-shield-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                    stroke-linejoin="round">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    <line x1="9" y1="9" x2="15" y2="15" />
+                    <line x1="15" y1="9" x2="9" y2="15" />
+                </svg>
+            </div>
+            <h1 class="auth-title" id="unauthorizedTitle">Chưa được cấp quyền truy cập</h1>
+            <p class="auth-subtitle" id="unauthorizedMessage">
+                Tài khoản Google của bạn chưa có trong danh sách Whitelist của Web-Tools 3.0. Vui lòng liên hệ Admin
+                hoặc Manager để được cấp quyền.
+            </p>
+            <div class="auth-email-pill">
+                Email đang đăng nhập: <strong id="unauthorizedEmail"></strong>
+            </div>
+            <button type="button" id="unauthorizedLogoutButton" class="auth-logout-btn">
+                Đăng xuất &amp; đổi tài khoản
+            </button>
+        </div>
     </div>
 
     <div id="Popup_Request_Permission_Container" class="Container_With_Close_Button DisplayNoneST">
@@ -241,12 +200,8 @@
                                     type="text">
                             </div>
                         </div>
-                        <div title="User's Password">Password:
-                            <span id="displayPassword"></span>
-                            <div class="InputContainer DisplayNoneST" title="Nhập password mới"
-                                id="container-input-edit-new-password">
-                                <input placeholder="Nhập password mới" id="edit-new-password" type="password">
-                            </div>
+                        <div title="Google Verified" style="font-size: 1.15rem; opacity: 0.85;">
+                            Xác thực: <b>Google OAuth</b>
                         </div>
                         <div id="edit-user-infomation" title="Chỉnh sửa thông tin">
                             <div style="width: 2.5rem;aspect-ratio: 1;">
@@ -1786,7 +1741,7 @@
                                                         New Request</button> để làm mới, lấy thêm các request
                                                     mới.</span><br>
                                                 <span>2. Hãy <b style="color: var(--colorlightblue);">Push Refresh</b>
-                                                    <div id="Push-Refresh-All-User" class="Open-button column"
+                                                    <div id="Push-Refresh-All-User-Preview" class="Open-button column"
                                                         style="width: 3rem;min-width: unset;min-height: unset;padding: 0.5rem;display: inline-flex;user-select: none;pointer-events: none">
                                                         <svg class="svg-hover" viewBox="0 0 24 24" fill="none"
                                                             xmlns="http://www.w3.org/2000/svg">
@@ -2014,7 +1969,7 @@
 
                     <div class="Tools-Container Container_With_Close_Button DisplayNoneST"
                         id="User-Management_Container" style="justify-content: start;">
-                        <div class="Converter_time_container_subject">User Management</div>
+                        <div class="Converter_time_container_subject">User Management (Whitelist)</div>
                         <div style="position: absolute;top: 1rem;right: 1rem; display: flex;gap: 1.5rem;">
                             <div class="Open-button close-in-container Close_Function_Button" title="Đóng cửa sổ">
                                 <svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 24 24"
@@ -2025,13 +1980,26 @@
                                 </svg>
                             </div>
                         </div>
+                        <form id="addWhitelistUserForm" class="um-add-bar">
+                            <input type="text" id="umNewNickname" placeholder="Nickname *" maxlength="50" required>
+                            <input type="email" id="umNewEmail" placeholder="Email Google (@fastboy.net / @gmail.com) *"
+                                required>
+                            <input type="text" id="umNewFullName" placeholder="Full Name (tuỳ chọn)" maxlength="80">
+                            <select id="umNewRole">
+                                <option value="User">User</option>
+                                <option value="Manager">Manager</option>
+                                <option value="Admin">Admin</option>
+                            </select>
+                            <button type="submit" id="umAddUserBtn" class="um-btn-primary">+ Thêm Whitelist</button>
+                            <button type="button" id="umRefreshUsersBtn" class="um-btn-secondary">Làm mới</button>
+                        </form>
                         <div style="width: 100%; height: 100%; display: flex; flex-wrap: wrap; gap: 2rem; justify-content: space-between;"
                             id="User-Management-div-table_Container">
                             <table style="width: 100%; border-collapse: collapse; overflow: hidden;">
                                 <thead>
                                     <tr>
                                         <th>Nickname</th>
-                                        <th>Username</th>
+                                        <th>Email (Google)</th>
                                         <th>Role</th>
                                         <th>Action</th>
                                     </tr>
@@ -2062,6 +2030,9 @@
             </div>
         </div>
     </div>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="supabase-config.js"></script>
+    <script src="supabase-client.js"></script>
     <script src="Call-Web3-Script.js"></script>
     <script src="Web-Tools-3-Script.js"></script>
 </body>

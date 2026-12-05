@@ -1,26 +1,18 @@
-// Loading các js cần thiết ngay khi load trang
+// Loading các js UI không cần đăng nhập ngay khi load trang
 document.addEventListener('DOMContentLoaded', function () {
     checkPermissions();
     RemIntoPixel();
-    fetchAndDisplayDocumentsNEW();
-    fetchInitMainInterface();
 
-
-
-    // fetchAndDisplayCheckIDInformation();
     ContentOfBeforeInPaste();
     enableWhiteDeleteIcon();
     BlockAllInputContainer();
     initInputEvents();
     SwitchIntoDarkMode();
-    loadMiniRunningAnnoucement();
     loadLichTrucCopy();
     StaffFilterButton();
     initChamCongToggle();
-    // ClickVaoThongBao();
-    // setInterval(checkRefreshTimestamp, 3000);
-    startChecking();
     handleCheckboxState('.lock-combo-activate');
+
     // Lắng nghe các sự kiện online và offline khi DOM đã được tải xong
     window.addEventListener('offline', showOffline);
     window.addEventListener('online', showOnline);
@@ -31,62 +23,54 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 });
 
-
-
-
 // Sự kiện KeyDown
 document.addEventListener('keydown', function (event) {
     KeyDownEnterEscFindCustomers(event);
     handleClearInputTextareaOnKeydown(event);
 });
 
+let isAppLoggedIn = false;
 
+// Khi Login Google + Whitelist thành công
+async function LoginSuccessfull() {
+    if (isAppLoggedIn) return;
+    isAppLoggedIn = true;
 
-
-// Khi Login là Guest
-function LoginGuest(isFromSuccess = false) {
     document.getElementById('Page_after_login').classList.remove('DisplayNoneST');
     document.getElementById('Login_CreateAccount_Container').classList.add('DisplayNoneST');
-    // document.getElementById('div-has-button-guest-login').classList.add('DisplayNoneST');
 
-    if (!isFromSuccess) {
-        document.getElementById('Add-new-row-into-More-Document-NEW').classList.add('DisplayNoneST');
-        document.getElementById('filter-tag-in-more-document-container').classList.add('DisplayNoneST');
-        // Chỉ gỡ class 'td-can-be-edited' nếu không phải login thành công
-        document.querySelectorAll('.td-can-be-edited').forEach(el => {
-            el.classList.remove('td-can-be-edited');
-            el.classList.add('td-can-be-edited-locked');
-        });
-    }
-}
-
-
-
-
-
-// Khi Login thành công
-async function LoginSuccessfull() {
-    LoginGuest(true); // phần xử lý UI
-    loadPersonalFavoriteRowInMoreDocumentNEW().catch(error => {
-        console.error('Lỗi khi gọi loadPersonalFavoriteRowInMoreDocumentNEW:', error);
-        StatusUpdateBox("More Document", "Lỗi khi lấy các dòng Favorite", 'red');
-    });
     setupTextStyleButtons();
     setupClearFormatOnClick();
     setupColorButtons();
     setupSymbolButtons();
-    Start_Lay_so_luong_request_More_Document();
+
+    // Tải More Documents trước rồi mới tick các dòng Favorite cá nhân
+    try {
+        await fetchAndDisplayDocumentsNEW();
+        await loadPersonalFavoriteRowInMoreDocumentNEW();
+        document.querySelectorAll('.Favorite_row').forEach(row => {
+            row.style.display = 'flex';
+        });
+    } catch (error) {
+        console.error('Lỗi khi tải More Documents / Favorite:', error);
+        StatusUpdateBox("More Document", "Lỗi khi tải dữ liệu tài liệu", 'red');
+    }
+
+    // Tải các dữ liệu nội bộ khác song song từ Supabase
+    fetchInitMainInterface();
+    fetchSMSData();
+    fetchAndDisplayAnnoucements();
     LoadTagsInMoreDocumentNEW();
+    Start_Lay_so_luong_request_More_Document();
+    startChecking();
 }
 
-
-
-
-// Khi Logout
+// Khi Logout (hoặc chưa đăng nhập / chưa được cấp quyền)
 function Logout() {
+    isAppLoggedIn = false;
+
     document.getElementById('Page_after_login').classList.add('DisplayNoneST');
     document.getElementById('Login_CreateAccount_Container').classList.remove('DisplayNoneST');
-    // document.getElementById('div-has-button-guest-login').classList.remove('DisplayNoneST');
     document.getElementById('Add-new-row-into-More-Document-NEW').classList.remove('DisplayNoneST');
     document.getElementById('filter-tag-in-more-document-container').classList.remove('DisplayNoneST');
 
@@ -95,24 +79,27 @@ function Logout() {
     stopColorButtons();
     stopSymbolButtons();
     Stop_Lay_so_luong_request_More_Document();
+    if (typeof stopChecking === 'function') {
+        stopChecking();
+    }
     ClearLoadTagsInMoreDocumentNEW();
 
-    // Thêm lại class 'td-can-be-edited' cho các phần tử đã bị loại bỏ khi login
+    // Khôi phục lại class 'td-can-be-edited' nếu có
     document.querySelectorAll('.td-can-be-edited-locked').forEach(el => {
         el.classList.add('td-can-be-edited');
         el.classList.remove('td-can-be-edited-locked');
     });
 }
 
-
-
-
-
 document.addEventListener('click', function (event) {
     // bấm ra ngoài để ẩn hộp filter tag
-    if (!document.getElementById('tag-in-more-document-containter').contains(event.target) &&
-        !document.getElementById('filter-tag-in-more-document-container').contains(event.target) &&
-        !document.getElementById('filter-tag-in-more-document').contains(event.target)) {
-        document.getElementById('filter-tag-in-more-document').checked = false;
+    const tagBox = document.getElementById('tag-in-more-document-containter');
+    const filterContainer = document.getElementById('filter-tag-in-more-document-container');
+    const filterCheckbox = document.getElementById('filter-tag-in-more-document');
+    if (tagBox && filterContainer && filterCheckbox &&
+        !tagBox.contains(event.target) &&
+        !filterContainer.contains(event.target) &&
+        !filterCheckbox.contains(event.target)) {
+        filterCheckbox.checked = false;
     }
 });

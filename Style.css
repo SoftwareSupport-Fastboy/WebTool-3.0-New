@@ -5848,3 +5848,269 @@ label.checkbox-container.absolutecenter {
 #dien-cham-cong-lich-truc .custom-checkbox:checked~.checkmark {
     background-color: var(--colororangered);
 }
+
+/* ============================================================================
+   Google OAuth Login & Unauthorized Screen (Supabase Auth)
+   ============================================================================ */
+
+.auth-card {
+    width: 36rem;
+    max-width: 92vw;
+    padding: 3rem 2.8rem;
+    border-radius: 1.6rem;
+    background: rgba(15, 23, 42, 0.72);
+    border: 0.12rem solid rgba(255, 255, 255, 0.22);
+    box-shadow: 0 1.2rem 3.5rem rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(1.4rem);
+    -webkit-backdrop-filter: blur(1.4rem);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 1.2rem;
+    color: #ffffff;
+    box-sizing: border-box;
+    user-select: none;
+}
+
+.auth-card * {
+    box-sizing: border-box;
+}
+
+.auth-logo {
+    width: 6.4rem;
+    height: 6.4rem;
+    border-radius: 1.4rem;
+    object-fit: cover;
+    box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.35);
+    border: 0.15rem solid rgba(255, 255, 255, 0.25);
+}
+
+.auth-badge {
+    display: inline-block;
+    padding: 0.35rem 1.1rem;
+    border-radius: 999px;
+    background: rgba(59, 130, 246, 0.24);
+    border: 0.1rem solid rgba(147, 197, 253, 0.45);
+    color: #bfdbfe;
+    font-size: 1.05rem;
+    font-weight: 700;
+    letter-spacing: 0.08rem;
+}
+
+.auth-title {
+    margin: 0;
+    font-size: 2.3rem;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+.auth-subtitle {
+    margin: 0;
+    font-size: 1.25rem;
+    line-height: 1.55;
+    color: rgba(255, 255, 255, 0.82);
+}
+
+.auth-alert {
+    width: 100%;
+    padding: 1rem 1.2rem;
+    border-radius: 0.9rem;
+    font-size: 1.15rem;
+    line-height: 1.5;
+    text-align: left;
+}
+
+.auth-alert code {
+    background: rgba(0, 0, 0, 0.28);
+    padding: 0.1rem 0.4rem;
+    border-radius: 0.3rem;
+    font-family: monospace;
+}
+
+.auth-alert-warning {
+    background: rgba(245, 158, 11, 0.2);
+    border: 0.1rem solid rgba(251, 191, 36, 0.55);
+    color: #fde68a;
+}
+
+.auth-alert-error {
+    background: rgba(239, 68, 68, 0.22);
+    border: 0.1rem solid rgba(248, 113, 113, 0.55);
+    color: #fecaca;
+}
+
+.google-signin-btn {
+    width: 100%;
+    min-height: 4.4rem;
+    padding: 1rem 1.6rem;
+    margin-top: 0.4rem;
+    border-radius: 1rem;
+    border: 0.1rem solid rgba(255, 255, 255, 0.4);
+    background: #ffffff;
+    color: #1f2937;
+    font-size: 1.4rem;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1rem;
+    cursor: pointer;
+    box-shadow: 0 0.4rem 1.2rem rgba(0, 0, 0, 0.25);
+    transition: transform 0.15s ease, background-color 0.2s ease, opacity 0.2s ease;
+}
+
+.google-signin-btn:hover:not(:disabled) {
+    background: #f1f5f9;
+    transform: translateY(-0.1rem);
+}
+
+.google-signin-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.google-signin-btn .google-icon {
+    width: 2rem;
+    height: 2rem;
+    flex-shrink: 0;
+}
+
+.auth-footnote {
+    margin: 0.2rem 0 0;
+    font-size: 1.1rem;
+    line-height: 1.45;
+    color: rgba(255, 255, 255, 0.65);
+}
+
+.auth-shield-icon {
+    width: 5.4rem;
+    height: 5.4rem;
+    border-radius: 1.4rem;
+    background: rgba(239, 68, 68, 0.22);
+    border: 0.12rem solid rgba(248, 113, 113, 0.5);
+    color: #fca5a5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.auth-shield-icon svg {
+    width: 3rem;
+    height: 3rem;
+}
+
+.auth-email-pill {
+    width: 100%;
+    padding: 0.9rem 1.2rem;
+    border-radius: 0.9rem;
+    background: rgba(255, 255, 255, 0.1);
+    border: 0.1rem solid rgba(255, 255, 255, 0.2);
+    font-size: 1.2rem;
+    color: rgba(255, 255, 255, 0.9);
+    word-break: break-all;
+}
+
+.auth-logout-btn {
+    width: 100%;
+    min-height: 4.2rem;
+    padding: 1rem 1.6rem;
+    border-radius: 1rem;
+    border: none;
+    background: #ef4444;
+    color: #ffffff;
+    font-size: 1.35rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.2s ease, opacity 0.2s ease;
+}
+
+.auth-logout-btn:hover:not(:disabled) {
+    background: #dc2626;
+}
+
+.auth-logout-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* ============================================================================
+   User Management (Whitelist) Add Bar & Action Buttons
+   ============================================================================ */
+
+.um-add-bar {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.8rem;
+    padding: 1rem 1.2rem;
+    margin-bottom: 1rem;
+    border-radius: 0.8rem;
+    background: rgba(var(--colorlightbluergb), 0.1);
+    border: 0.1rem solid var(--colorlightblue);
+    box-sizing: border-box;
+}
+
+.um-add-bar input,
+.um-add-bar select {
+    padding: 0.7rem 1rem;
+    border-radius: 0.6rem;
+    border: 0.1rem solid var(--colorlightblue);
+    background: var(--colorwhite);
+    color: var(--colorblack);
+    font-size: 1.25rem;
+    min-width: 14rem;
+    flex: 1 1 16rem;
+    box-sizing: border-box;
+}
+
+.um-add-bar select {
+    flex: 0 0 12rem;
+    min-width: 11rem;
+}
+
+.um-btn-primary,
+.um-btn-secondary {
+    padding: 0.75rem 1.4rem;
+    border-radius: 0.6rem;
+    border: none;
+    font-size: 1.25rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.um-btn-primary {
+    background: var(--colorblue);
+    color: #ffffff;
+}
+
+.um-btn-primary:hover {
+    opacity: 0.9;
+}
+
+.um-btn-secondary {
+    background: #64748b;
+    color: #ffffff;
+}
+
+.um-btn-secondary:hover {
+    opacity: 0.9;
+}
+
+#User-Management-div-table_Container .um-action-btn {
+    margin: 0.2rem 0.3rem;
+    padding: 0.35rem 0.75rem;
+    border-radius: 0.45rem;
+    border: 0.1rem solid rgba(0, 0, 0, 0.25);
+    font-size: 1.15rem;
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#User-Management-div-table_Container .delete-user-btn {
+    background: #fee2e2;
+    color: #b91c1c;
+    border-color: #fca5a5;
+}

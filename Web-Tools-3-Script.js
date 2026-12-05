@@ -208,16 +208,12 @@ function stopSymbolButtons() {
 
 
 
-// Lấy số lượng request trong More Document NEW
+// Lấy số lượng request trong More Document NEW (Supabase)
 let fetchIntervalupdateNumbersOfRequestInMoreDocumentNEW;
 async function updateNumbersOfRequestInMoreDocumentNEW() {
     try {
-        const url = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec?action=getNumbersOfRequestInMoreDocumentNEW';
-        const response = await fetch(url);
-        if (!response.ok) {
-            throw new Error(`Không thể fetch dữ liệu. Lỗi HTTP: ${response.status}`);
-        }
-        const data = await response.json();
+        if (!window.WebToolAPI || !window.WebToolAPI.getCurrentUser()) return;
+        const data = await window.WebToolAPI.getRequestCount();
         const count = data.count;
         const el = document.querySelector(".NumbersRequest");
         if (el) {
@@ -231,23 +227,22 @@ async function updateNumbersOfRequestInMoreDocumentNEW() {
             idTarget.textContent = count;
         }
     } catch (error) {
-        console.log("Không thể fetch dữ liệu từ server: " + error.message);
+        console.log("Không thể tải số lượng request từ Supabase: " + error.message);
     }
 }
 function Start_Lay_so_luong_request_More_Document() {
+    Stop_Lay_so_luong_request_More_Document();
     function run() {
-        console.log("Đang fetch số lượng request trong More Document NEW...");
         updateNumbersOfRequestInMoreDocumentNEW();
-        const randomDelay = Math.floor(Math.random() * (30000 - 5000 + 1)) + 5000;
+        const randomDelay = Math.floor(Math.random() * (60000 - 30000 + 1)) + 30000;
         fetchIntervalupdateNumbersOfRequestInMoreDocumentNEW = setTimeout(run, randomDelay);
     }
     run();
 }
 
 function Stop_Lay_so_luong_request_More_Document() {
-    console.log("Đang dừng fetch số lượng request trong More Document NEW...");
     clearTimeout(fetchIntervalupdateNumbersOfRequestInMoreDocumentNEW);
-    const el = document.querySelector(".NumbersRequest");
+    fetchIntervalupdateNumbersOfRequestInMoreDocumentNEW = null;
 }
 
 
@@ -260,15 +255,17 @@ function RemIntoPixel() {
 
 
 
-// Tải các Tags của More Document NEW
+// Tải các Tags của More Document NEW (Supabase)
 async function LoadTagsInMoreDocumentNEW() {
-    const url = "https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec?action=getTagForMoreDocumentsNew";
     try {
-        const response = await fetch(url);
-        const tags = await response.json();
+        const tags = await window.WebToolAPI.getDocumentTags();
 
         const dropdownDiv = document.getElementById("dropdown-for-choose-main-new-tag");
         const tagContainer = document.getElementById("tag-in-more-document");
+        if (!dropdownDiv || !tagContainer) return;
+
+        dropdownDiv.innerHTML = "";
+        tagContainer.innerHTML = "";
 
         tags.forEach(tag => {
             const tagButton = document.createElement("button");
@@ -913,59 +910,37 @@ document.getElementById('combo-active-button').addEventListener('click', functio
 
 
 
-// Hàm xử lý khi bấm vào nút "Save" trong phần chỉnh sửa thông tin người dùng
-document.getElementById('save-user-infomation').addEventListener('click', function () {
+// Hàm xử lý khi bấm vào nút "Save" trong phần chỉnh sửa thông tin người dùng (Supabase)
+document.getElementById('save-user-infomation').addEventListener('click', async function () {
     const newNickname = document.getElementById('edit-new-nickname').value.trim();
-    const newPassword = document.getElementById('edit-new-password').value.trim();
-    const userEmail = localStorage.getItem('userEmail');
     const loader = document.getElementById('Loader-Of-Profile');
     loader.classList.remove('DisplayNoneST');
-    if (!newNickname || !newPassword) {
+
+    if (!newNickname) {
         loader.classList.add('DisplayNoneST');
-        StatusUpdateBox("Web-Tools 3.0", "Tên và Password phải có đủ", "red");
+        StatusUpdateBox("Web-Tools 3.0", "Vui lòng nhập Nickname mới", "red");
         return;
     }
-    const data = new URLSearchParams();
-    data.append('action', 'savenewinfo');
-    data.append('email', userEmail);
-    data.append('name', newNickname);
-    data.append('text', newPassword);
 
-    fetch('https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec', {
-        method: 'POST',
-        body: data
-    })
-        .then(response => response.text())
-        .then(result => {
-            loader.classList.add('DisplayNoneST');
-            console.log(result);
+    try {
+        const updatedUser = await window.WebToolAPI.updateOwnNickname(newNickname);
+        document.getElementById('displayName2').textContent = updatedUser.nickname;
+        document.getElementById('displayName').textContent = updatedUser.nickname;
 
-            if (result.startsWith("Error")) {
-                StatusUpdateBox("Web-Tools 3.0", result, "red");
-                return;
-            }
-            if (newNickname) {
-                document.getElementById('displayName2').textContent = newNickname;
-                document.getElementById('displayName').textContent = newNickname;
-            }
-            if (newPassword) {
-                let maskedPassword = '*'.repeat(newPassword.length);
-                document.getElementById('displayPassword').textContent = maskedPassword;
-                localStorage.setItem('userText', newPassword);
-            }
-            StatusUpdateBox("Web-Tools 3.0", "Cập nhật thông tin thành công!", "green");
-            document.getElementById('container-input-edit-new-nickname').classList.add('DisplayNoneST');
-            document.getElementById('container-input-edit-new-password').classList.add('DisplayNoneST');
-            document.getElementById('edit-user-infomation').style.display = 'flex';
-            document.getElementById('save-user-infomation').style.display = 'none';
-            document.getElementById('cancel-user-infomation').style.display = 'none';
-            document.getElementById('displayPassword').style.display = 'inline';
-            document.getElementById('displayName2').style.display = 'inline';
-            setTimeout(() => {
-                document.getElementById('edit-new-nickname').value = '';
-                document.getElementById('edit-new-password').value = '';
-            }, 200);
-        })
+        StatusUpdateBox("Web-Tools 3.0", "Cập nhật Nickname thành công!", "green");
+        document.getElementById('container-input-edit-new-nickname').classList.add('DisplayNoneST');
+        document.getElementById('edit-user-infomation').style.display = 'flex';
+        document.getElementById('save-user-infomation').style.display = 'none';
+        document.getElementById('cancel-user-infomation').style.display = 'none';
+        document.getElementById('displayName2').style.display = 'inline';
+        setTimeout(() => {
+            document.getElementById('edit-new-nickname').value = '';
+        }, 200);
+    } catch (error) {
+        StatusUpdateBox("Web-Tools 3.0", error.message || "Lỗi khi cập nhật Nickname", "red");
+    } finally {
+        loader.classList.add('DisplayNoneST');
+    }
 });
 
 
@@ -1009,62 +984,89 @@ function SwitchIntoDarkMode() {
 
 
 
-// Push refresh all users
-document.getElementById('Push-Refresh-All-User').addEventListener('click', function () {
-    var scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
-    var data = {
-        action: 'setRefreshFlag',
-        timestamp: new Date().getTime()
-    };
+// Push refresh all users (Supabase + Realtime)
+document.getElementById('Push-Refresh-All-User').addEventListener('click', async function () {
     StatusUpdateBox("Web-Tools", "Đang gửi yêu cầu...", "orange");
-    fetch(scriptURL, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: new URLSearchParams(data).toString()
-    }).then(response => {
-        StatusUpdateBox("Web-Tools", "Yêu cầu đã được gửi thành công!", "green");
-        console.log('Push refresh signal sent with timestamp:', data.timestamp);
-    })
-        .catch(error => {
-            StatusUpdateBox("Web-Tools", "Đã có lỗi khi gửi yêu cầu.", "red");
-            console.error('Error:', error);
-        });
+    try {
+        const ts = await window.WebToolAPI.pushRefreshAll();
+        lastTimestamp = ts;
+        StatusUpdateBox("Web-Tools", "Yêu cầu Push Refresh đã gửi thành công!", "green");
+        console.log('Push refresh signal sent with timestamp:', ts);
+    } catch (error) {
+        StatusUpdateBox("Web-Tools", error.message || "Đã có lỗi khi gửi yêu cầu.", "red");
+        console.error('Error pushing refresh:', error);
+    }
 });
 
 
 
-// //Kiểm tra timestamp để refresh all users
+// Kiểm tra timestamp để refresh all users + đăng ký Supabase Realtime
 let lastTimestamp = null;
-function checkRefreshTimestamp() {
-    const scriptURL = "https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec";
-    fetch(scriptURL + "?action=getRefreshFlag")
-        .then(response => response.json())
-        .then(data => {
-            console.log("Timestamp mới:", data.refresh);
-            if (lastTimestamp !== null && data.refresh !== lastTimestamp) {
-                location.reload(); // Reload nếu timestamp thay đổi
-            }
-            lastTimestamp = data.refresh; // Cập nhật timestamp mới
-        })
-        .catch(error => console.error("Lỗi khi lấy timestamp:", error));
+let refreshCheckTimer = null;
+let unsubscribeRealtime = null;
+
+async function checkRefreshTimestamp() {
+    try {
+        if (!window.WebToolAPI || !window.WebToolAPI.getCurrentUser()) return;
+        const data = await window.WebToolAPI.getRefreshTimestamp();
+        if (lastTimestamp !== null && data.refresh && data.refresh !== lastTimestamp) {
+            location.reload();
+            return;
+        }
+        if (data.refresh) {
+            lastTimestamp = data.refresh;
+        }
+    } catch (error) {
+        console.error("Lỗi khi lấy timestamp:", error);
+    }
 }
 
 function startChecking() {
-    // Random từ 5s đến 30s (5000ms - 30000ms)
-    const randomDelay = Math.floor(Math.random() * (30000 - 5000 + 1)) + 5000;
+    stopChecking();
+    checkRefreshTimestamp();
 
-    setTimeout(async () => {
-        try {
+    // Lắng nghe Supabase Realtime tức thời
+    if (window.WebToolAPI && typeof window.WebToolAPI.subscribeRealtime === 'function') {
+        unsubscribeRealtime = window.WebToolAPI.subscribeRealtime({
+            onRefreshTimestamp: (newTs) => {
+                if (lastTimestamp !== null && newTs && newTs !== lastTimestamp) {
+                    location.reload();
+                } else if (newTs) {
+                    lastTimestamp = newTs;
+                }
+            },
+            onRequestsChanged: () => {
+                updateNumbersOfRequestInMoreDocumentNEW();
+            },
+            onUsersChanged: () => {
+                const umContainer = document.getElementById('User-Management_Container');
+                if (umContainer && !umContainer.classList.contains('DisplayNoneST')) {
+                    renderAccountTable();
+                }
+            }
+        });
+    }
+
+    // Fallback polling dự phòng mỗi 60s phòng trường hợp mất socket tạm thời
+    function scheduleNext() {
+        refreshCheckTimer = setTimeout(async () => {
             await checkRefreshTimestamp();
-        } catch (err) {
-            console.error(err);
-        }
+            scheduleNext();
+        }, 60000);
+    }
+    scheduleNext();
+}
 
-        // Gọi lại chính nó để tiếp tục loop
-        startChecking();
-    }, randomDelay);
+function stopChecking() {
+    if (refreshCheckTimer) {
+        clearTimeout(refreshCheckTimer);
+        refreshCheckTimer = null;
+    }
+    if (typeof unsubscribeRealtime === 'function') {
+        unsubscribeRealtime();
+        unsubscribeRealtime = null;
+    }
+    lastTimestamp = null;
 }
 
 
@@ -3325,8 +3327,8 @@ function addMoveIconFunctions() {
 //         .catch(error => console.error('Error fetching data:', error));
 // }
 
-function fetchSMSData() {
-    const data = [
+async function fetchSMSData() {
+    const fallbackData = [
         ["Không", "Usual SMS", "Miss call VN + EN", "Xin chào anh/chị, em từ bộ phận Software Support, Công ty Fastboy Marketing. Em nhận được cuộc gọi nhỡ từ anh/chị. Khi nào tiện, anh/chị vui lòng nhắn lại hoặc gọi tổng đài (832) 968 9900 để được hỗ trợ. Em cảm ơn!\nHello, this is Software Support from Fastboy Marketing. We noticed a missed call from you. Please reply or call (832) 968 9900 for assistance at your convenience. Thank you!"],
         ["Không", "Usual SMS", "Miss call VN", "Xin chào anh/chị, em từ bộ phận Software Support, Công ty Fastboy Marketing. Em nhận được cuộc gọi nhỡ từ anh/chị. Khi nào tiện, anh/chị vui lòng nhắn lại hoặc gọi tổng đài (832) 968 9900 để được hỗ trợ. Em cảm ơn!"],
         ["Không", "Usual SMS", "Miss call EN", "Hello, this is Software Support from Fastboy Marketing. We noticed a missed call from you. Please reply or call (832) 968 9900 for assistance at your convenience. Thank you!"],
@@ -3349,14 +3351,20 @@ function fetchSMSData() {
         ["Không", "Ca 3", "Liên hệ không phải số đăng ký", "Xin chào, chúng tôi đã nhận được yêu cầu của bạn. Tuy nhiên, chúng tôi không thể xử lý do số điện thoại bạn sử dụng không phải là số đã đăng ký. Vui lòng liên hệ lại bằng số đăng ký để được hỗ trợ. Xin cảm ơn!\nHello, we have received your request. However, we are unable to process it because the phone number you used is not the registered number. Please contact us again using your registered number for further assistance. Thank you!"]
     ];
 
-    renderSMSData(data);
+    try {
+        const dbData = await window.WebToolAPI.getSharedSMS();
+        renderSMSData(Array.isArray(dbData) && dbData.length > 0 ? dbData : fallbackData);
+    } catch (error) {
+        console.warn('Fallback to local shared SMS:', error);
+        renderSMSData(fallbackData);
+    }
 }
-
-
-fetchSMSData();
 
 function renderSMSData(data) {
     const container = document.getElementById('fetchSMSFromManagers');
+    if (!container) return;
+    // Xóa các nhóm SMS chung cũ (giữ lại My-Personal-SMS) để tránh nhân đôi khi đăng nhập lại
+    container.querySelectorAll(':scope > .columnB:not(.My-Personal-SMS)').forEach(el => el.remove());
 
     // Hàm để gom nhóm dữ liệu theo cột A
     function groupBy(data, columnIndex) {
@@ -3501,25 +3509,20 @@ const INIT_MAIN_INTERFACE = {
 }
 
 async function fetchInitMainInterface() {
-    const scriptURL =
-        'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec?action=initMainInterface';
-
-    // Dùng dữ liệu local cho profile và server
+    // Render nhanh profile local trước, sau đó đồng bộ từ Supabase
     renderCheckIDInformation(INIT_MAIN_INTERFACE.profile);
-    // createLinksGetServer(INIT_MAIN_INTERFACE.server);
 
-    // Chỉ gọi API để lấy otherDocuments và miniAnnouncement
     try {
-        const response = await fetch(scriptURL);
-        const result = await response.json();
+        const result = await window.WebToolAPI.initMainInterface();
+        const { profile, otherDocuments, miniAnnouncement } = result;
 
-        const { otherDocuments, miniAnnouncement } = result;
-
-        createLinksGetOtherDocuments(otherDocuments);
-        loadMiniRunningAnnoucement(miniAnnouncement);
-
+        if (Array.isArray(profile) && profile.length > 0) {
+            renderCheckIDInformation(profile);
+        }
+        createLinksGetOtherDocuments(otherDocuments || []);
+        loadMiniRunningAnnoucement(miniAnnouncement || []);
     } catch (error) {
-        console.error('Error fetching init data:', error);
+        console.error('Error fetching init data from Supabase:', error);
     }
 }
 
@@ -3717,8 +3720,7 @@ function convertUrlsToLinks(text) {
 
 async function fetchAndDisplayAnnoucements() {
     try {
-        const response = await fetch('https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec?action=GetAnnoucements');
-        const data = await response.json();
+        const data = await window.WebToolAPI.getAnnouncements();
 
         function convertUrlsToLinks(text) {
             var urlRegex = /(https?:\/\/[^\s<]+)/g;
@@ -3730,6 +3732,7 @@ async function fetchAndDisplayAnnoucements() {
 
         if (Array.isArray(data) && data.length > 0) {
             const container = document.querySelector('#Annoucements-table');
+            if (!container) return;
             container.innerHTML = '';
 
             const table = document.createElement('table');
@@ -3746,11 +3749,9 @@ async function fetchAndDisplayAnnoucements() {
 
             table.appendChild(tbody);
             container.appendChild(table);
-        } else {
-            console.error('Invalid data format');
         }
     } catch (error) {
-        console.error('Error fetching documents:', error);
+        console.error('Error fetching announcements:', error);
     }
 }
 
@@ -3768,376 +3769,278 @@ async function fetchAndDisplayAnnoucements() {
 let runFunctionsIntervalID; // Biến lưu ID của setInterval
 
 function RunFunctionsAfterLogin() {
-    // Gọi các function con bạn muốn tại đây
-    // loadMyToDoList();
     checkRoleAndDisplay();
     loadMySMS();
-    // loadPersonalFavoriteRowInMoreDocumentNEW();
-    fetchAndRenderMoreDocumentApproval();
+    const currentUser = window.WebToolAPI && window.WebToolAPI.getCurrentUser();
+    if (currentUser && (currentUser.role === 'Admin' || currentUser.role === 'Manager')) {
+        fetchAndRenderMoreDocumentApproval();
+    }
     const AdddivWrapper = document.getElementById('AdddivWrapper');
-    AdddivWrapper.style.display = 'flex';
+    if (AdddivWrapper) {
+        AdddivWrapper.style.display = 'flex';
+    }
 }
-
-
-
 
 // function ngừng các function khác
-function StopRunFunctionsAfterLogin() {
-    // const noteContainer = document.getElementById('my-To-do-list-personal-fetch-container');
-    // noteContainer.textContent = '';
-    // const chatgptanswer = document.getElementById('chat-gpt-answer');
-    // const yourquestionforchatgpt = document.getElementById('your-question-for-chat-gpt');
-    // chatgptanswer.textContent = '';
-    // yourquestionforchatgpt.textContent = '';
+function StopRunFunctionsAfterLogin() { }
+
+// ============================================================================
+// AUTH FLOW: SUPABASE + GOOGLE CLOUD CONSOLE OAUTH + EMAIL WHITELIST
+// ============================================================================
+
+function showAuthError(message) {
+    const errEl = document.getElementById('googleLoginError');
+    if (!errEl) return;
+    if (message) {
+        errEl.textContent = message;
+        errEl.classList.remove('DisplayNoneST');
+    } else {
+        errEl.textContent = '';
+        errEl.classList.add('DisplayNoneST');
+    }
 }
 
-//function Submit, tức là create account mới
-document.getElementById('submitForm').addEventListener('submit', async function (event) {
-    event.preventDefault();
+function showGoogleLoginScreen() {
+    const loginCard = document.getElementById('googleLoginContainer');
+    const unauthCard = document.getElementById('unauthorizedContainer');
+    const configWarn = document.getElementById('supabaseConfigWarning');
+    const signInBtn = document.getElementById('googleSignInButton');
 
-    document.getElementById('responseMessage').textContent = '';
+    if (loginCard) loginCard.classList.remove('DisplayNoneST');
+    if (unauthCard) unauthCard.classList.add('DisplayNoneST');
 
-    const loader = document.getElementById('submit-loader');
-    loader.classList.remove('hidden');
-    const logintextinbutton = document.getElementById('Sign-up-text-in-button');
-    logintextinbutton.classList.add('hidden');
-
-    const name = document.getElementById('name').value;
-    const email = document.getElementById('email').value;
-    const text = document.getElementById('text').value + "NEW";
-
-    const scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
-
-    // Check for duplicates
-    const checkData = {
-        action: 'submit',
-        name: name,
-        email: email,
-        text: text
-    };
-
-    try {
-        const response = await fetch(scriptURL, {
-            method: 'POST',
-            body: new URLSearchParams(checkData)
-        });
-
-        const result = await response.text();
-
-        // Handle combined messages
-        if (result.includes("Error: Name and Email are already taken")) {
-            document.getElementById('responseMessage').textContent = 'Name and Email is already taken.';
-        } else if (result.includes("Error: Name is already taken")) {
-            document.getElementById('responseMessage').textContent = 'Name is already taken.';
-        } else if (result.includes("Error: Email is already taken")) {
-            document.getElementById('responseMessage').textContent = 'Email is already taken.';
-        } else if (result === "Row added successfully!") {
-            document.getElementById('responseMessage').textContent = 'Create successfully. Wait for approval.';
-            document.getElementById('submitForm').reset();
-        } else {
-            document.getElementById('responseMessage').textContent = 'An unexpected error occurred.';
-        }
-    } catch (error) {
-        document.getElementById('responseMessage').textContent = 'Error: ' + error.message;
-    } finally {
-        loader.classList.add('hidden');
-        logintextinbutton.classList.remove('hidden');
-        // StopRunFunctionsAfterLogin();
+    const configured = Boolean(window.WebToolAPI && window.WebToolAPI.isConfigured());
+    if (configWarn) {
+        configWarn.classList.toggle('DisplayNoneST', configured);
     }
-});
-
-
-
-// Đăng nhập Login, Kiểm tra thông tin đăng nhập
-document.getElementById('checkForm').addEventListener('submit', async function (event) {
-    event.preventDefault();
-
-    document.getElementById('checkResponseMessage').textContent = '';
-    const loader = document.getElementById('check-loader');
-    loader.classList.remove('hidden');
-    const signuptextinbutton = document.getElementById('login_text_in_button');
-    signuptextinbutton.classList.add('hidden');
-
-    const email = document.getElementById('checkEmail').value.trim();
-    const text = document.getElementById('checkText').value.trim();
-    const rememberLogin = document.getElementById('rememberlogin').checked;
-
-    const data = {
-        action: 'check',
-        email: email,
-        text: text
-    };
-
-    const scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
-
-    try {
-        const response = await fetch(scriptURL, {
-            method: 'POST',
-            body: new URLSearchParams(data)
-        });
-        const result = await response.json();
-
-        if (result.status === 'Valid information') {
-            if (rememberLogin) {
-                localStorage.setItem('userEmail', email);
-                localStorage.setItem('userText', text);
-            } else {
-                localStorage.removeItem('userEmail');
-                localStorage.removeItem('userText');
-            }
-
-            // Hiển thị thông tin
-            document.getElementById('displayName').textContent = result.name;
-            document.getElementById('displayName2').textContent = result.name;
-            document.getElementById('displayRole').textContent = result.role;
-            document.getElementById('displayEmail').textContent = email;
-
-            let maskedPassword = '*'.repeat(text.length);
-            document.getElementById('displayPassword').textContent = maskedPassword;
-
-            // document.getElementById('checkFormContainer').style.display = 'none';
-            // document.getElementById('Page_after_login').style.display = 'flex';
-            // document.getElementById('div-has-button-guest-login').style.display = 'flex';
-
-            LoginSuccessfull();
-
-
-
-            RunFunctionsAfterLogin();
-
-            setTimeout(() => {
-                document.querySelectorAll('.Favorite_row').forEach(row => {
-                    row.style.display = 'flex';
-                });
-            }, 1000);
-
-
-        } else {
-            document.getElementById('checkResponseMessage').textContent = 'Wrong information';
-        }
-    } catch (error) {
-        document.getElementById('checkResponseMessage').textContent = 'Error: ' + error.message;
-    } finally {
-        loader.classList.add('hidden');
-        signuptextinbutton.classList.remove('hidden');
+    if (signInBtn) {
+        signInBtn.disabled = !configured;
     }
-});
+}
 
+function showUnauthorizedScreen(email, reason) {
+    const loginCard = document.getElementById('googleLoginContainer');
+    const unauthCard = document.getElementById('unauthorizedContainer');
+    const titleEl = document.getElementById('unauthorizedTitle');
+    const msgEl = document.getElementById('unauthorizedMessage');
+    const emailEl = document.getElementById('unauthorizedEmail');
 
-// Kiểm tra thông tin trong Local Storage khi tải trang
-document.addEventListener('DOMContentLoaded', async function () {
-    const email = localStorage.getItem('userEmail');
-    const text = localStorage.getItem('userText');
-    const loaderifrememberlogin = document.getElementById('Background_Loader_If_Remember_Login');
-    loaderifrememberlogin.classList.remove('hidden_visibility');
-    // document.getElementById('div-has-button-guest-login').style.display = 'none';
+    if (loginCard) loginCard.classList.add('DisplayNoneST');
+    if (unauthCard) unauthCard.classList.remove('DisplayNoneST');
+    if (emailEl) emailEl.textContent = email || '';
 
-
-
-    if (email && text) {
-        const data = {
-            action: 'check',
-            email: email,
-            text: text
-        };
-
-        const scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
-
-        try {
-            const response = await fetch(scriptURL, {
-                method: 'POST',
-                body: new URLSearchParams(data)
-            });
-            const result = await response.json(); // Lấy kết quả dưới dạng JSON
-
-            if (result.status === 'Valid information') {
-                // Cho phép truy cập nếu thông tin khớp
-
-
-                LoginSuccessfull();
-                // document.getElementById('checkFormContainer').style.display = 'none';
-                // document.getElementById('submitFormContainer').style.display = 'none';
-                // document.getElementById('div-has-button-guest-login').style.display = 'none';
-                // document.getElementById('Page_after_login').style.display = 'flex';
-
-                loaderifrememberlogin.classList.add('hidden_visibility');
-
-                // Hiển thị thông tin trên giao diện
-                document.getElementById('displayName').textContent = result.name;
-                document.getElementById('displayName2').textContent = result.name;
-                document.getElementById('displayRole').textContent = result.role;
-                document.getElementById('displayEmail').textContent = email;
-
-                let maskedPassword = '*'.repeat(text.length);
-                document.getElementById('displayPassword').textContent = maskedPassword;
-
-                // chạy function tổng
-                RunFunctionsAfterLogin();
-                // document.getElementById('div-has-button-guest-login').style.display = 'flex';
-
-                setTimeout(() => {
-                    document.querySelectorAll('.Favorite_row').forEach(row => {
-                        row.style.display = 'flex';
-                    });
-                }, 1000);
-
-            } else {
-                // Xóa Local Storage nếu thông tin không khớp
-                localStorage.removeItem('userEmail');
-                localStorage.removeItem('userText');
-                document.getElementById('checkResponseMessage').textContent = 'Your account do not match';
-                loaderifrememberlogin.classList.add('hidden_visibility');
-                document.getElementById('checkFormContainer').style.display = 'flex';
-                // document.getElementById('submitFormContainer').style.display = 'none';
-                // document.getElementById('Page_after_login').style.display = 'none';
-                // document.getElementById('div-has-button-guest-login').style.display = 'flex';
-                Logout();
-
-
-                // ngừng chạy function tổng
-                // StopRunFunctionsAfterLogin();
-            }
-        } catch (error) {
-            console.error('Error:', error);
-            document.getElementById('checkResponseMessage').textContent = 'Error: ' + error.message;
+    if (reason === 'inactive') {
+        if (titleEl) titleEl.textContent = 'Tài khoản đã bị tạm ngưng';
+        if (msgEl) {
+            msgEl.textContent =
+                'Tài khoản của bạn hiện đang ở trạng thái Inactive. Vui lòng liên hệ Admin hoặc Manager để kích hoạt lại.';
         }
     } else {
-        // Buộc người dùng login nếu không có thông tin trong Local Storage
-        document.getElementById('checkFormContainer').style.display = 'flex';
-        // document.getElementById('submitFormContainer').style.display = 'none';
-        // document.getElementById('Page_after_login').style.display = 'none';
-        // document.getElementById('div-has-button-guest-login').style.display = 'flex';
-        loaderifrememberlogin.classList.add('hidden_visibility');
-
-        Logout();
-
-        // ngừng chạy function tổng
-        // StopRunFunctionsAfterLogin();
+        if (titleEl) titleEl.textContent = 'Chưa được cấp quyền truy cập';
+        if (msgEl) {
+            msgEl.textContent =
+                'Tài khoản Google của bạn chưa có trong danh sách Whitelist của Web-Tools 3.0. Vui lòng liên hệ Admin hoặc Manager để được cấp quyền.';
+        }
     }
-});
+}
 
+function resetUIOnLogout() {
+    const setTxt = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+    };
 
+    setTxt('displayName', '');
+    setTxt('displayName2', '');
+    setTxt('displayRole', '');
+    setTxt('displayEmail', '');
 
-// Xử lý logout
-document.getElementById('logoutButton').addEventListener('click', function () {
-    // ngừng chạy function tổng
-    // setTimeout(function () {
-    //     StopRunFunctionsAfterLogin();
-    // }, 3000);
-    // Xóa thông tin Local Storage và quay về trang login
-    localStorage.removeItem('userEmail');
-    localStorage.removeItem('userText');
-    document.getElementById('displayName').textContent = '';
-    document.getElementById('displayName2').textContent = '';
-    document.getElementById('displayName2').style.display = 'inline';
-    document.getElementById('displayRole').textContent = '';
-    document.getElementById('displayEmail').textContent = '';
-    document.getElementById('displayPassword').textContent = '';
-    document.getElementById('displayPassword').style.display = 'inline';
+    const displayName2 = document.getElementById('displayName2');
+    if (displayName2) displayName2.style.display = 'inline';
 
-    Logout();
+    const editNickBox = document.getElementById('container-input-edit-new-nickname');
+    if (editNickBox) editNickBox.classList.add('DisplayNoneST');
 
-    // document.getElementById('Page_after_login').style.display = 'none';
-    document.getElementById('checkFormContainer').style.display = 'flex';
-    // document.getElementById('submitFormContainer').style.display = 'none';
-    // document.getElementById('div-has-button-guest-login').style.display = 'flex';
-    document.getElementById('BoxEditPersonalSMS').classList.add('DisplayNoneST');
-    document.getElementById('BoxEditPersonalSMSFromFetch').innerHTML = '';
-    let fetchSMSContainer = document.getElementById('fetchSMSFromPersonal');
-    fetchSMSContainer.querySelectorAll(':scope > *:not(#AdddivWrapper)').forEach(el => el.remove());
-    document.getElementById('AdddivWrapper').style.display = 'none';
-    document.getElementById('checkEmail').value = '';
-    document.getElementById('checkText').value = '';
-    document.getElementById('chat-gpt-answer').value = '';
-    document.getElementById('your-question-for-chat-gpt').value = '';
-    document.getElementById('checkResponseMessage').textContent = '';
-    document.getElementById('responseMessage').textContent = '';
-    document.getElementById('Background_Loader_If_Remember_Login').classList.add('hidden_visibility');
-    // document.getElementById('b4-To-do-list-content').style.display = 'flex';
-    // document.getElementById('ChatGPTClass').style.display = 'flex';
-    document.getElementById('Manager-Show-Container').style.display = 'none';
-    document.getElementById('edit-user-infomation').style.display = 'flex';
-    document.getElementById('save-user-infomation').style.display = 'none';
-    document.getElementById('cancel-user-infomation').style.display = 'none';
-    document.getElementById('Re-fetch-new-request-more-document-NEW').style.display = 'none';
-    document.getElementById('Approval-Part-More-Document').classList.add('hidden_visibility');
+    const boxEditSMS = document.getElementById('BoxEditPersonalSMS');
+    if (boxEditSMS) boxEditSMS.classList.add('DisplayNoneST');
+
+    const boxEditSMSFetch = document.getElementById('BoxEditPersonalSMSFromFetch');
+    if (boxEditSMSFetch) boxEditSMSFetch.innerHTML = '';
+
+    const fetchSMSContainer = document.getElementById('fetchSMSFromPersonal');
+    if (fetchSMSContainer) {
+        fetchSMSContainer.querySelectorAll(':scope > *:not(#AdddivWrapper)').forEach(el => el.remove());
+    }
+
+    const addWrapper = document.getElementById('AdddivWrapper');
+    if (addWrapper) addWrapper.style.display = 'none';
+
+    const managerContainer = document.getElementById('Manager-Show-Container');
+    if (managerContainer) managerContainer.style.display = 'none';
+
+    const editBtn = document.getElementById('edit-user-infomation');
+    if (editBtn) editBtn.style.display = 'flex';
+    const saveBtn = document.getElementById('save-user-infomation');
+    if (saveBtn) saveBtn.style.display = 'none';
+    const cancelBtn = document.getElementById('cancel-user-infomation');
+    if (cancelBtn) cancelBtn.style.display = 'none';
+
+    const refetchBtn = document.getElementById('Re-fetch-new-request-more-document-NEW');
+    if (refetchBtn) refetchBtn.style.display = 'none';
+
+    const approvalPart = document.getElementById('Approval-Part-More-Document');
+    if (approvalPart) approvalPart.classList.add('hidden_visibility');
+
+    const approvalContainer = document.getElementById('Approval-Part-More-Document-NEW-container');
+    if (approvalContainer) approvalContainer.innerHTML = '';
+
+    const moreDocTable = document.getElementById('more-document-table_NEW');
+    if (moreDocTable) moreDocTable.innerHTML = '';
+
     document.querySelectorAll('.Favorite_row_checkbox').forEach(cb => {
         cb.checked = false;
     });
-
-    document.getElementById('Approval-Part-More-Document-NEW-container').innerHTML = '';
-
     document.querySelectorAll('.Favorite_row').forEach(row => {
         row.style.display = 'none';
     });
 
-
-    localStorage.clear();
-    sessionStorage.clear();
-    document.cookie.split(";").forEach(function (c) {
-        document.cookie = c.trim().split("=")[0] + "=;expires=" + new Date().toUTCString() + ";path=/";
-    });
-});
-
-// Function to switch to check form
-function switchTosubmitForm() {
-    console.log("Switching to submit form");
-
-    const submitFormContainer = document.getElementById("submitFormContainer");
-    const checkFormContainer = document.getElementById("checkFormContainer");
-
-    submitFormContainer.style.display = "flex";
-    checkFormContainer.style.display = "none";
-
-    document.getElementById("submitForm").reset();
-    document.getElementById("checkForm").reset();
-
-    document.getElementById("checkEmail").value = "";
-    document.getElementById("checkText").value = "";
-    document.getElementById("name").value = "";
-    document.getElementById("email").value = "";
-    document.getElementById("text").value = "";
-
-    document.getElementById("checkResponseMessage").textContent = "";
-    document.getElementById("responseMessage").textContent = "";
+    Logout();
 }
 
-function switchToCheckForm() {
-    const submitFormContainer = document.getElementById('submitFormContainer');
-    const checkFormContainer = document.getElementById('checkFormContainer');
+let authSyncInFlight = null;
 
+async function syncAuthSession() {
+    if (authSyncInFlight) return authSyncInFlight;
+    authSyncInFlight = (async () => {
+        const loaderEl = document.getElementById('Background_Loader_If_Remember_Login');
+        if (loaderEl) loaderEl.classList.remove('hidden_visibility');
 
-    if (submitFormContainer.style.display === 'flex') {
-        submitFormContainer.style.display = 'none';
-        checkFormContainer.style.display = 'flex';
-        // document.getElementById('div-has-button-guest-login').style.display = 'flex';
-        document.getElementById('submitForm').reset();
-        document.getElementById('checkForm').reset();
-        document.getElementById('checkEmail').value = '';
-        document.getElementById('checkText').value = '';
-        document.getElementById('name').value = '';
-        document.getElementById('email').value = '';
-        document.getElementById('text').value = '';
-        document.getElementById('checkResponseMessage').textContent = '';
-        document.getElementById('responseMessage').textContent = '';
+        try {
+            showAuthError('');
+            const session = await window.WebToolAPI.getSession();
+
+            if (!session.configured) {
+                resetUIOnLogout();
+                showGoogleLoginScreen();
+                return;
+            }
+
+            if (!session.authenticated) {
+                resetUIOnLogout();
+                showGoogleLoginScreen();
+                return;
+            }
+
+            if (!session.authorized || !session.user) {
+                resetUIOnLogout();
+                showUnauthorizedScreen(
+                    session.googleProfile && session.googleProfile.email,
+                    session.reason
+                );
+                return;
+            }
+
+            const user = session.user;
+            const displayNick = user.nickname || (session.googleProfile && session.googleProfile.name) || user.email;
+
+            document.getElementById('displayName').textContent = displayNick;
+            document.getElementById('displayName2').textContent = displayNick;
+            document.getElementById('displayRole').textContent = user.role;
+            document.getElementById('displayEmail').textContent = user.email;
+
+            const wasLoggedIn = isAppLoggedIn;
+            await LoginSuccessfull();
+            if (!wasLoggedIn) {
+                RunFunctionsAfterLogin();
+            }
+        } catch (error) {
+            console.error('Auth verification error:', error);
+            resetUIOnLogout();
+            showGoogleLoginScreen();
+            showAuthError('Lỗi xác thực đăng nhập: ' + (error.message || 'Không xác định'));
+        } finally {
+            if (loaderEl) loaderEl.classList.add('hidden_visibility');
+            authSyncInFlight = null;
+        }
+    })();
+    return authSyncInFlight;
+}
+
+async function handleGoogleSignInClick() {
+    const btn = document.getElementById('googleSignInButton');
+    const loader = document.getElementById('google-login-loader');
+    const icon = document.getElementById('google-login-icon');
+    const textEl = document.getElementById('google-login-text');
+
+    showAuthError('');
+    if (btn) btn.disabled = true;
+    if (loader) loader.classList.remove('hidden');
+    if (icon) icon.classList.add('DisplayNoneST');
+    if (textEl) textEl.textContent = 'Đang chuyển tới Google...';
+
+    try {
+        await window.WebToolAPI.signInWithGoogle();
+    } catch (error) {
+        showAuthError(error.message || 'Không thể đăng nhập bằng Google.');
+        if (btn) btn.disabled = false;
+        if (loader) loader.classList.add('hidden');
+        if (icon) icon.classList.remove('DisplayNoneST');
+        if (textEl) textEl.textContent = 'Đăng nhập với Google';
     }
 }
 
-//bỏ space ở đầu và cuối chỗ Nick Name
-function name_trimSpaces() {
-    const input = document.getElementById("name");
-    input.value = input.value.trim();
+async function handleFullSignOut() {
+    try {
+        await window.WebToolAPI.signOut();
+    } catch (error) {
+        console.error('Sign out error:', error);
+    } finally {
+        // Xóa sạch thông tin đăng nhập cũ nếu còn sót từ phiên bản Google Sheet
+        localStorage.removeItem('userEmail');
+        localStorage.removeItem('userText');
+        resetUIOnLogout();
+        showGoogleLoginScreen();
+    }
 }
 
-function email_trimSpaces() {
-    const input = document.getElementById("email");
-    input.value = input.value.trim();
-}
+document.addEventListener('DOMContentLoaded', function () {
+    const googleBtn = document.getElementById('googleSignInButton');
+    if (googleBtn) {
+        googleBtn.addEventListener('click', handleGoogleSignInClick);
+    }
 
-function checkEmail_trimSpaces() {
-    const input = document.getElementById("checkEmail");
-    input.value = input.value.trim();
-}
+    const logoutBtn = document.getElementById('logoutButton');
+    if (logoutBtn) {
+        logoutBtn.addEventListener('click', handleFullSignOut);
+    }
+
+    const unauthLogoutBtn = document.getElementById('unauthorizedLogoutButton');
+    if (unauthLogoutBtn) {
+        unauthLogoutBtn.addEventListener('click', async function () {
+            unauthLogoutBtn.disabled = true;
+            unauthLogoutBtn.textContent = 'Đang đăng xuất...';
+            await handleFullSignOut();
+            unauthLogoutBtn.disabled = false;
+            unauthLogoutBtn.textContent = 'Đăng xuất & đổi tài khoản';
+        });
+    }
+
+    // Lắng nghe thay đổi phiên Supabase Auth (callback từ Google OAuth / đăng xuất ở tab khác)
+    if (window.WebToolAPI && typeof window.WebToolAPI.onAuthStateChange === 'function') {
+        window.WebToolAPI.onAuthStateChange((event) => {
+            if (event === 'SIGNED_IN') {
+                syncAuthSession();
+            } else if (event === 'SIGNED_OUT') {
+                window.WebToolAPI.clearCurrentUser();
+                resetUIOnLogout();
+                showGoogleLoginScreen();
+            }
+        });
+    }
+
+    // Kiểm tra phiên đăng nhập ngay khi mở trang
+    syncAuthSession();
+});
 
 
 
@@ -5163,20 +5066,15 @@ function formatDateToDDMMYYYY(dateString) {
 // });
 
 
-//Bấm vào nút Edit trong User's Information
+//Bấm vào nút Edit trong User's Information (chỉ chỉnh sửa Nickname)
 document.getElementById('edit-user-infomation').addEventListener('click', function () {
-    // Hiển thị các container chỉnh sửa thông tin
     document.getElementById('container-input-edit-new-nickname').classList.remove('DisplayNoneST');
     document.getElementById('edit-new-nickname').value = document.getElementById('displayName2').innerText;
-    document.getElementById('container-input-edit-new-password').classList.remove('DisplayNoneST');
     document.getElementById('save-user-infomation').style.display = 'flex';
     document.getElementById('cancel-user-infomation').style.display = 'flex';
 
-    // Ẩn nút chỉnh sửa thông tin
     this.style.display = 'none';
-    document.getElementById('displayPassword').style.display = 'none';
     document.getElementById('displayName2').style.display = 'none';
-
 });
 
 
@@ -5186,21 +5084,16 @@ document.getElementById('edit-user-infomation').addEventListener('click', functi
 
 
 document.getElementById('cancel-user-infomation').addEventListener('click', function () {
-    // Ẩn các trường nhập và hiển thị thông tin đã chỉnh sửa
     document.getElementById('container-input-edit-new-nickname').classList.add('DisplayNoneST');
-    document.getElementById('container-input-edit-new-password').classList.add('DisplayNoneST');
     document.getElementById('edit-user-infomation').style.display = 'flex';
 
-    // Ẩn nút chỉnh sửa thông tin
     this.style.display = 'none';
     document.getElementById('save-user-infomation').style.display = 'none';
 
-    document.getElementById('displayPassword').style.display = 'inline';
     document.getElementById('displayName2').style.display = 'inline';
 
     setTimeout(() => {
         document.getElementById('edit-new-nickname').value = '';
-        document.getElementById('edit-new-password').value = '';
     }, 200);
 });
 
@@ -5242,42 +5135,17 @@ function checkRoleAndDisplay() {
 }
 
 
-//load phần my SMS
+//load phần my SMS (Supabase)
 async function loadMySMS() {
-    let email = document.getElementById('checkEmail').value.trim();
-    if (!email) {
-        email = localStorage.getItem('userEmail');
-    }
-    if (!email) {
-        alert('Please enter an email address.');
-        return;
-    }
-
-    const data = {
-        action: 'getPersonalSMS',
-        email: email
-    };
-
-    const scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
+    const user = window.WebToolAPI && window.WebToolAPI.getCurrentUser();
+    if (!user) return;
 
     try {
-        const response = await fetch(scriptURL, {
-            method: 'POST',
-            body: new URLSearchParams(data)
-        });
-
-        if (!response.ok) {
-            throw new Error(`HTTP error! Status: ${response.status}`);
-        }
-
-        const result = await response.text();
-
-        // Tạo danh sách SMS từ dữ liệu trả về (không cần đảm bảo ít nhất 6 SMS)
-        const SMSList = result.trim() ? result.split('\n').map((line) => line.trim()).filter((line) => line.length > 0) : [];
-
-        // Gọi createSMSLine để tạo các div từ danh sách SMS
+        const result = await window.WebToolAPI.getPersonalSMS();
+        const SMSList = result.trim()
+            ? result.split('\n').map((line) => line.trim()).filter((line) => line.length > 0)
+            : [];
         createSMSLine(SMSList);
-
     } catch (error) {
         console.error('Error loading Personal SMS:', error);
     }
@@ -5418,53 +5286,36 @@ document.getElementById('save-button-for-BoxEditPersonalSMS').addEventListener('
 
 
 async function savePersonalSMS(personalSMS = '') {
-    let email = document.getElementById('checkEmail').value.trim();
-    if (!email) {
-        email = localStorage.getItem('userEmail');
-    }
-    if (!email) {
-        console.error('Email is missing.');
+    const user = window.WebToolAPI && window.WebToolAPI.getCurrentUser();
+    if (!user) {
+        console.error('User is not logged in.');
         return;
     }
 
     const noteContainer = document.getElementById('fetchSMSFromPersonal');
     const smsList = Array.from(noteContainer.children)
-        .filter(childDiv => childDiv.id !== 'AdddivWrapper') // Lọc bỏ phần tử không liên quan
+        .filter(childDiv => childDiv.id !== 'AdddivWrapper')
         .map(childDiv => {
             const divContent = childDiv.querySelector('div') ? childDiv.querySelector('div').textContent.trim() : '';
             const spanContent = childDiv.querySelector('span') ? childDiv.querySelector('span').textContent.trim() : '';
 
-            // Thay đổi xuống dòng thành {^p}
             const formattedDivContent = divContent.replace(/\n/g, '{^p}');
             const formattedSpanContent = spanContent.replace(/\n/g, '{^p}');
 
-            // Chỉ lưu nếu ít nhất một trong hai giá trị có nội dung
             return (formattedDivContent || formattedSpanContent) ? `${formattedDivContent}{-}${formattedSpanContent}` : null;
         })
-        .filter(Boolean); // Loại bỏ các dòng null (tức là những dòng trống)
+        .filter(Boolean);
 
-    // Nếu `personalSMS` không được truyền, sử dụng dữ liệu từ giao diện
     if (!personalSMS) {
         personalSMS = smsList.length > 0 ? smsList.join('\n') : '';
     }
 
-    const data = {
-        action: 'savePersonalSMS',
-        email: email,
-        personalSMS: personalSMS // Dữ liệu có thể là chuỗi rỗng nếu không có tin nhắn hợp lệ
-    };
-
-    const scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
-
     try {
-        const response = await fetch(scriptURL, {
-            method: 'POST',
-            body: new URLSearchParams(data)
-        });
-        const result = await response.text();
+        const result = await window.WebToolAPI.savePersonalSMS(personalSMS);
         StatusUpdateBox("My Personal SMS", result, "green");
     } catch (error) {
         console.error('Error saving SMS data:', error);
+        StatusUpdateBox("My Personal SMS", error.message || "Lỗi khi lưu SMS", "red");
     }
 }
 
@@ -5512,30 +5363,9 @@ document.getElementById('DeleteBtn_Editing_MoreDoc_NewVer').addEventListener('cl
     loader.classList.remove("hidden");
 
     try {
-        const response = await fetch('https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-                action: "RequestEditRowMoreDocumentsNew",
-                lookupValue: idValue,
-                newValue: newValue
-            })
-        });
-
-        if (!response.ok) {
-            StatusUpdateBox("Add New Row", "Lỗi khi lưu: " + response.status, "red");
-            return;
-        }
-
-        const result = await response.text();
-
-        if (result.includes("Row updated successfully")) {
-            StatusUpdateBox("Add New Row", "Đã gửi yêu cầu <b style='color: orangered; font-size: 2rem;'>XOÁ</b>! Chờ duyệt từ Leader.", "green");
-            updateNumbersOfRequestInMoreDocumentNEW();
-        } else {
-            StatusUpdateBox("Add New Row", "Lỗi khi lưu: " + result, "red");
-            return;
-        }
+        await window.WebToolAPI.requestEditDocument(idValue, newValue);
+        StatusUpdateBox("Add New Row", "Đã gửi yêu cầu <b style='color: orangered; font-size: 2rem;'>XOÁ</b>! Chờ duyệt từ Leader.", "green");
+        updateNumbersOfRequestInMoreDocumentNEW();
     } catch (error) {
         StatusUpdateBox("Add New Row", `Lỗi khi lưu dữ liệu: ${error.message}`, "red");
     } finally {
@@ -5544,66 +5374,39 @@ document.getElementById('DeleteBtn_Editing_MoreDoc_NewVer').addEventListener('cl
 });
 
 
-// Load phần My Favorite Row trong More Document NEW
+// Load phần My Favorite Row trong More Document NEW (Supabase)
 async function loadPersonalFavoriteRowInMoreDocumentNEW() {
-    let email = document.getElementById('checkEmail').value.trim();
-    if (!email) {
-        email = localStorage.getItem('userEmail');
-    }
-    if (!email) {
-        return;
-    }
-
-    const data = {
-        action: 'getPersonalFavoriteRowInMoreDocumentNEW',
-        email: email
-    };
-
-    const scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
+    const user = window.WebToolAPI && window.WebToolAPI.getCurrentUser();
+    if (!user) return;
 
     try {
-        const response = await fetch(scriptURL, {
-            method: 'POST',
-            body: new URLSearchParams(data)
-        });
+        const result = await window.WebToolAPI.getFavoriteDocs();
 
-        if (!response.ok) {
-            throw new Error(`HTTP error! Status: ${response.status}`);
-        }
+        // Tạo danh sách từ dữ liệu trả về theo định dạng "1, 74, 81, ..."
+        const FavoriteRow = result.trim()
+            ? result.split(',').map((line) => line.trim()).filter((line) => line.length > 0)
+            : [];
 
-        const result = await response.text();
-
-        // Tạo danh sách từ dữ liệu trả về theo định dạng "70570069, 38185104, ............."
-        const FavoriteRow = result.trim() ? result.split(', ').map((line) => line.trim()).filter((line) => line.length > 0) : [];
-
-        // Lấy tất cả các dòng trong bảng #more-document-table_NEW
         const rows = document.querySelectorAll('#more-document-table_NEW tr');
-
-        // Duyệt qua từng dòng
         rows.forEach(row => {
-            // Lấy giá trị của td thứ 2 trong dòng
             const secondColumnValue = row.cells[1]?.textContent.trim();
-
-            // Kiểm tra nếu giá trị td thứ 2 có trong FavoriteRow
             if (FavoriteRow.includes(secondColumnValue)) {
-                // Đánh dấu checkbox trong td thứ 1 của dòng
                 const checkbox = row.cells[0]?.querySelector('input[type="checkbox"]');
                 if (checkbox) {
                     checkbox.checked = true;
                 }
-                document.querySelectorAll('.Favorite_row').forEach(row => {
-                    row.style.display = 'flex';
+                document.querySelectorAll('.Favorite_row').forEach(r => {
+                    r.style.display = 'flex';
                 });
             }
         });
-
     } catch (error) {
         console.error('Error loading Personal Favorite Row In More Document NEW:', error);
     }
 }
 
 
-// Lưu trạng thái checkbox các dòng Favorite vào Google Sheets
+// Lưu trạng thái checkbox các dòng Favorite vào Supabase
 let debounceSaveTimer;
 
 function initFavoriteCheckboxWatcher() {
@@ -5640,24 +5443,14 @@ function getCheckedFavoriteIDs(table) {
 }
 
 async function submitFavoriteIDs(idListString) {
-    const emailInput = document.getElementById('checkEmail');
-    const email = emailInput?.value.trim() || localStorage.getItem('userEmail');
-    if (!email) return;
-
-    const data = {
-        action: 'SavePersonalFavoriteRowInMoreDocumentNEW',
-        email: email,
-        personalFavoriteRow: idListString
-    };
-
-    const scriptURL = 'https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec';
+    const user = window.WebToolAPI && window.WebToolAPI.getCurrentUser();
+    if (!user) return;
 
     try {
-        await fetch(scriptURL, {
-            method: 'POST',
-            body: new URLSearchParams(data)
-        });
-    } catch (_) { }
+        await window.WebToolAPI.saveFavoriteDocs(idListString);
+    } catch (err) {
+        console.error('Error saving favorite rows:', err);
+    }
 }
 
 document.addEventListener('DOMContentLoaded', initFavoriteCheckboxWatcher);
@@ -5715,30 +5508,11 @@ document.querySelector('#SaveBtn_RequestAddRow_MoreDocTable_NewVer').addEventLis
     loader.classList.remove("hidden");
 
     try {
-        const response = await fetch('https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec', {
-            method: 'POST',
-            body: new URLSearchParams({
-                action: 'RequestAddingNEWRowIntoMoreDocumentsNew',
-                newValue: formattedValue
-            })
-        });
-
-        if (!response.ok) {
-            StatusUpdateBox("Add New Row", "Lỗi khi lưu: " + response.status, "red");
-            return;
-        }
-
-        const result = await response.text();
-
-        if (result.toLowerCase().includes("row") && result.toLowerCase().includes("added")) {
-            StatusUpdateBox("Add New Row", "Lưu thành công! Chờ duyệt từ Leader.", "green");
-            updateNumbersOfRequestInMoreDocumentNEW();
-        } else {
-            StatusUpdateBox("Add New Row", "Lỗi khi lưu: " + result, "red");
-            return;
-        }
+        await window.WebToolAPI.requestAddDocument(formattedValue);
+        StatusUpdateBox("Add New Row", "Lưu thành công! Chờ duyệt từ Leader.", "green");
+        updateNumbersOfRequestInMoreDocumentNEW();
     } catch (error) {
-        console.error('Fetch error:', error);
+        console.error('Supabase error:', error);
         StatusUpdateBox("Add New Row", `Lỗi khi lưu dữ liệu: ${error.message}`, "red");
     } finally {
         loader.classList.add("hidden");
@@ -5782,48 +5556,21 @@ document.getElementById('SaveBtn_Editing_MoreDoc_NewVer').addEventListener('clic
         return;
     }
 
-    // // Thay thế xuống dòng <br> thành {^p} để giữ format
-    // titleValue = titleValue.replace(/<br\s*\/?>/g, '{^p}');
-    // contentValue = contentValue.replace(/<br\s*\/?>/g, '{^p}');
-
     titleValue = cleanLinks(titleValue);
     contentValue = cleanLinks(contentValue);
 
-    // Lấy nội dung HTML từ div contenteditable để giữ nguyên format
     let tagValue = Array.from(document.querySelectorAll('#Tag-Of-Row-More-Document button'))
         .map(button => button.textContent.trim())
         .join(',');
 
-    // Format dữ liệu mới (chỉ giữ tiêu đề trong title)
     const newValue = `[Emp:${displayName} (${displayEmail})] ${titleValue} ${tagValue ? `[TAG:${tagValue}]` : ''}{-}${contentValue}`;
 
     loader.classList.remove("hidden");
 
     try {
-        const response = await fetch('https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-                action: "RequestEditRowMoreDocumentsNew",
-                lookupValue: idValue,
-                newValue: newValue
-            })
-        });
-
-        if (!response.ok) {
-            StatusUpdateBox("Add New Row", "Lỗi khi lưu: " + response.status, "red");
-            return;
-        }
-
-        const result = await response.text();
-
-        if (result.toLowerCase().includes("updated")) {
-            StatusUpdateBox("Add New Row", "Đã gửi yêu cầu <b style='color: orangered; font-size: 2rem;'>SỬA</b>! Chờ duyệt từ Leader.", "green");
-            updateNumbersOfRequestInMoreDocumentNEW();
-        } else {
-            StatusUpdateBox("Add New Row", "Lỗi khi lưu: " + result, "red");
-            return;
-        }
+        await window.WebToolAPI.requestEditDocument(idValue, newValue);
+        StatusUpdateBox("Add New Row", "Đã gửi yêu cầu <b style='color: orangered; font-size: 2rem;'>SỬA</b>! Chờ duyệt từ Leader.", "green");
+        updateNumbersOfRequestInMoreDocumentNEW();
     } catch (error) {
         StatusUpdateBox("Add New Row", `Lỗi khi lưu dữ liệu: ${error.message}`, "red");
     } finally {
@@ -5865,13 +5612,17 @@ document.getElementById("Re-fetch-new-request-more-document-NEW").addEventListen
 
 async function fetchAndRenderMoreDocumentApproval() {
     const container = document.getElementById("Approval-Part-More-Document-NEW-container");
+    if (!container) return;
     container.innerHTML = 'Loading...';
 
     try {
-        const response = await fetch("https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec?action=getAllIdRequestEditOrRequestDeleteMoreDocumentNEW");
-        const data = await response.json();
+        const data = await window.WebToolAPI.getAllDocumentRequests();
 
         container.innerHTML = '';
+        if (!Array.isArray(data) || data.length === 0) {
+            container.innerHTML = '<div style="padding: 1.5rem; opacity: 0.75;">Hiện không có request nào đang chờ duyệt.</div>';
+            return;
+        }
         const groupedData = {};
         data.forEach(item => {
             const { id, status, content, cell } = item;
@@ -6225,23 +5976,14 @@ function crossButtonForRequestItem(cell) {
             overlay.remove();
             requestItem.remove();
 
-            fetch("https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/x-www-form-urlencoded"
-                },
-                body: new URLSearchParams({
-                    action: "EraseCellAfterDenyMoreDocumentNEW",
-                    cell: cell
-                })
-            })
-                .then(res => res.text())
+            window.WebToolAPI.denyDocumentRequest(cell)
                 .then(result => {
                     console.log("Backend response:", result);
                     updateNumbersOfRequestInMoreDocumentNEW();
                 })
                 .catch(err => {
-                    console.error("Error sending to backend:", err);
+                    console.error("Error denying request:", err);
+                    StatusUpdateBox("Approval", "Lỗi khi xóa request: " + err.message, "red");
                 });
 
             if (requestGroupDiv.querySelectorAll('.request-item').length === 0) {
@@ -6300,37 +6042,14 @@ function checkButtonForRequestItem(id, content, cell) {
             bigOverlay.textContent = 'Processing approval... Please wait';
             bigGroupDiv.appendChild(bigOverlay);
 
-            // Gửi dữ liệu
-            const fetch1 = fetch("https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/x-www-form-urlencoded"
-                },
-                body: new URLSearchParams({
-                    action: "UpdateColumnBAfterFoundIDInMoreDocumentsNew",
-                    id: id,
-                    contentToSend: contentToSend
-                })
-            });
+            // Gửi duyệt atomic qua Supabase RPC
+            window.WebToolAPI.approveDocumentRequest(cell, contentToSend)
+                .then(result => {
+                    bigOverlay.remove();
 
-            const fetch2 = fetch("https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/x-www-form-urlencoded"
-                },
-                body: new URLSearchParams({
-                    action: "EraseCellAfterDenyMoreDocumentNEW",
-                    cell: cell
-                })
-            });
-
-            Promise.all([fetch1, fetch2])
-                .then(responses => Promise.all(responses.map(r => r.text())))
-                .then(([result1, result2]) => {
-                    bigOverlay.remove(); // ❌ Remove loading
-
-                    // Cập nhật nội dung trong origin-group
-                    if (originGroupDiv && requestItem) {
+                    if (result && result.action === 'deleted') {
+                        bigGroupDiv.remove();
+                    } else if (originGroupDiv && requestItem) {
                         const tagContainers = originGroupDiv.querySelectorAll('.Tag-container');
                         const titleContainers = originGroupDiv.querySelectorAll('.Title-container');
                         const contentContainers = originGroupDiv.querySelectorAll('.Content-container');
@@ -6386,10 +6105,12 @@ function checkButtonForRequestItem(id, content, cell) {
                     }
 
                     updateNumbersOfRequestInMoreDocumentNEW();
+                    // Cập nhật lại bảng More Documents ngay lập tức cho người vừa duyệt
+                    fetchAndDisplayDocumentsNEW().then(() => loadPersonalFavoriteRowInMoreDocumentNEW());
                 })
                 .catch(err => {
-                    console.error("Error in one of the fetch requests:", err);
-                    bigOverlay.textContent = '❌ Error occurred while processing!';
+                    console.error("Error approving request:", err);
+                    bigOverlay.textContent = '❌ Error: ' + (err.message || 'occurred while processing!');
                     bigOverlay.style.backgroundColor = 'red';
                 });
         }
@@ -6805,8 +6526,7 @@ document.querySelectorAll('.movearea').forEach(movearea => {
 
 async function fetchAndDisplayDocumentsNEW() {
     try {
-        const response = await fetch('https://script.google.com/macros/s/AKfycbxy2wam-fhMZKGwB5LrJWTT-sCzpCytwZhUIcjBhmx9SojWSuAwVudAPCRx0CN7488/exec?action=GetMoreDocumentsNEW');
-        const data = await response.json();
+        const data = await window.WebToolAPI.getMoreDocuments();
 
         if (Array.isArray(data) && data.length > 0) {
             const container = document.querySelector('#more-document-table_NEW');
@@ -7812,190 +7532,212 @@ function initChamCongToggle() {
 
 
 
-const ACCOUNT_STORAGE_KEY = "ACCOUNT_MAP_WEBTOOL3";
+/*==============================================================
+=      User Management (Supabase Whitelist — Admin / Manager)  =
+==============================================================*/
 
-/*==============================
-=            Storage           =
-==============================*/
-
-function getAccountMap() {
-    const data = localStorage.getItem(ACCOUNT_STORAGE_KEY);
-
-    if (!data) {
-        return new Map();
-    }
-
-    return new Map(JSON.parse(data));
+function escapeHtmlSafe(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
-function saveAccountMap(accountMap) {
-    localStorage.setItem(
-        ACCOUNT_STORAGE_KEY,
-        JSON.stringify([...accountMap])
-    );
+function showUserManageConfirm(message, onYes) {
+    document.querySelector(".confirm-overlay")?.remove();
+
+    const overlay = document.createElement("div");
+    overlay.className = "confirm-overlay";
+    overlay.innerHTML = `
+        <div class="confirm-box">
+            <div class="confirm-title">Confirmation</div>
+            <div class="confirm-message">${message}</div>
+            <div class="confirm-actions">
+                <button class="confirm-no">Cancel</button>
+                <button class="confirm-yes">Yes</button>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(overlay);
+    overlay.querySelector(".confirm-no").onclick = () => overlay.remove();
+    overlay.querySelector(".confirm-yes").onclick = () => {
+        overlay.remove();
+        onYes();
+    };
 }
 
-
-/*==============================
-=         Render Table         =
-==============================*/
-
-function renderAccountTable() {
-
+async function renderAccountTable() {
     const tbody = document.getElementById("accountTableBody");
     if (!tbody) return;
 
-    tbody.innerHTML = "";
-
-    const accountMap = getAccountMap();
-
-    // ===== Confirmation Popup =====
-    function showConfirm(message, onYes) {
-
-        // Chỉ cho phép 1 popup tồn tại
-        document.querySelector(".confirm-overlay")?.remove();
-
-        const overlay = document.createElement("div");
-        overlay.className = "confirm-overlay";
-
-        overlay.innerHTML = `
-            <div class="confirm-box">
-                <div class="confirm-title">Confirmation</div>
-
-                <div class="confirm-message">
-                    ${message}
-                </div>
-
-                <div class="confirm-actions">
-                    <button class="confirm-no">Cancel</button>
-                    <button class="confirm-yes">Yes</button>
-                </div>
-            </div>
-        `;
-
-        document.body.appendChild(overlay);
-
-        overlay.querySelector(".confirm-no").onclick = () => {
-            overlay.remove();
-        };
-
-        overlay.querySelector(".confirm-yes").onclick = () => {
-            overlay.remove();
-            onYes();
-        };
+    const currentUser = window.WebToolAPI && window.WebToolAPI.getCurrentUser();
+    if (!currentUser || (currentUser.role !== "Admin" && currentUser.role !== "Manager")) {
+        tbody.innerHTML = `<tr><td colspan="4">Bạn không có quyền xem danh sách này.</td></tr>`;
+        return;
     }
 
-    // ===== Render =====
+    // Ẩn tùy chọn thêm Admin nếu không phải Admin
+    const roleSelect = document.getElementById("umNewRole");
+    if (roleSelect) {
+        const adminOpt = roleSelect.querySelector('option[value="Admin"]');
+        if (adminOpt) {
+            adminOpt.style.display = currentUser.role === "Admin" ? "" : "none";
+            if (currentUser.role !== "Admin" && roleSelect.value === "Admin") {
+                roleSelect.value = "User";
+            }
+        }
+    }
 
-    accountMap.forEach(account => {
+    tbody.innerHTML = `<tr><td colspan="4">Đang tải danh sách tài khoản...</td></tr>`;
 
-        const tr = document.createElement("tr");
+    try {
+        const users = await window.WebToolAPI.listUsers();
+        tbody.innerHTML = "";
 
-        switch (account.role) {
+        if (!users || users.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="4">Chưa có tài khoản nào trong Whitelist.</td></tr>`;
+            return;
+        }
 
-            case "Manager":
+        const isCallerAdmin = currentUser.role === "Admin";
+
+        users.forEach(account => {
+            const tr = document.createElement("tr");
+            const isSelf = account.email === currentUser.email;
+            const isTargetAdmin = account.role === "Admin";
+            const canModify = !isSelf && (isCallerAdmin || !isTargetAdmin);
+
+            if (account.role === "Admin" || account.role === "Manager") {
                 tr.classList.add("role-manager");
-                break;
-
-            case "New":
-                tr.classList.add("role-new");
-                break;
-
-            case "Inactive":
+            } else if (account.role === "Inactive") {
                 tr.classList.add("role-inactive");
-                break;
-        }
+            }
 
-        let actionButtons = "";
-
-        switch (account.role) {
-
-            case "New":
-                actionButtons = `
-                    <button class="approve-user-btn">Approve to User</button>
-                    <button class="approve-manager-btn">Approve to Manager</button>
-                    <button class="inactive-btn">Inactive</button>
-                `;
-                break;
-
-            case "User":
-                actionButtons = `
-                    <button class="approve-manager-btn">Change to Manager</button>
-                    <button class="inactive-btn">Inactive</button>
-                `;
-                break;
-
-            case "Manager":
-                actionButtons = `
-                    <button class="approve-user-btn">Change to User</button>
-                    <button class="inactive-btn">Inactive</button>
-                `;
-                break;
-
-            case "Inactive":
-                actionButtons = `
-                    <button class="approve-user-btn">Activate as User</button>
-                    <button class="approve-manager-btn">Activate as Manager</button>
-                `;
-                break;
-        }
-
-        tr.innerHTML = `
-            <td>${account.nickname}</td>
-            <td>${account.username}</td>
-            <td>${account.role}</td>
-            <td style="text-align:left;">
-                ${actionButtons}
-            </td>
-        `;
-
-        // ===== Approve / Change to User =====
-
-        tr.querySelector(".approve-user-btn")?.addEventListener("click", () => {
-
-            showConfirm(
-                `Change <b>${account.nickname}</b> to <b>User</b>?`,
-                () => {
-                    account.role = "User";
-                    saveAccountMap(accountMap);
-                    renderAccountTable();
+            let actionButtons = "";
+            if (!canModify) {
+                actionButtons = `<span style="opacity:0.65;font-style:italic;">${isSelf ? "Tài khoản của bạn" : "Chỉ Admin được sửa"}</span>`;
+            } else {
+                if (account.role === "User") {
+                    actionButtons = `
+                        <button type="button" class="um-action-btn approve-manager-btn">To Manager</button>
+                        ${isCallerAdmin ? '<button type="button" class="um-action-btn approve-admin-btn">To Admin</button>' : ''}
+                        <button type="button" class="um-action-btn inactive-btn">Inactive</button>
+                        <button type="button" class="um-action-btn delete-user-btn">Delete</button>
+                    `;
+                } else if (account.role === "Manager") {
+                    actionButtons = `
+                        <button type="button" class="um-action-btn approve-user-btn">To User</button>
+                        ${isCallerAdmin ? '<button type="button" class="um-action-btn approve-admin-btn">To Admin</button>' : ''}
+                        <button type="button" class="um-action-btn inactive-btn">Inactive</button>
+                        <button type="button" class="um-action-btn delete-user-btn">Delete</button>
+                    `;
+                } else if (account.role === "Admin") {
+                    actionButtons = `
+                        <button type="button" class="um-action-btn approve-manager-btn">To Manager</button>
+                        <button type="button" class="um-action-btn approve-user-btn">To User</button>
+                        <button type="button" class="um-action-btn inactive-btn">Inactive</button>
+                    `;
+                } else if (account.role === "Inactive") {
+                    actionButtons = `
+                        <button type="button" class="um-action-btn approve-user-btn">Activate User</button>
+                        <button type="button" class="um-action-btn approve-manager-btn">Activate Manager</button>
+                        <button type="button" class="um-action-btn delete-user-btn">Delete</button>
+                    `;
                 }
-            );
+            }
 
+            const safeNick = escapeHtmlSafe(account.nickname);
+            const safeFull = account.full_name ? `<div style="font-size:0.85em;opacity:0.7;">${escapeHtmlSafe(account.full_name)}</div>` : '';
+            const safeEmail = escapeHtmlSafe(account.email);
+            const safeRole = escapeHtmlSafe(account.role);
+
+            tr.innerHTML = `
+                <td><b>${safeNick}</b>${safeFull}</td>
+                <td>${safeEmail}</td>
+                <td><b>${safeRole}</b></td>
+                <td style="text-align:left;">${actionButtons}</td>
+            `;
+
+            const bindRoleChange = (selector, targetRole) => {
+                tr.querySelector(selector)?.addEventListener("click", () => {
+                    showUserManageConfirm(
+                        `Đổi quyền của <b>${safeNick}</b> (${safeEmail}) sang <b>${targetRole}</b>?`,
+                        async () => {
+                            try {
+                                await window.WebToolAPI.updateUserRole(account.id, targetRole);
+                                StatusUpdateBox("User Management", `Đã đổi ${account.nickname} sang ${targetRole}`, "green");
+                                renderAccountTable();
+                            } catch (err) {
+                                StatusUpdateBox("User Management", err.message, "red");
+                            }
+                        }
+                    );
+                });
+            };
+
+            bindRoleChange(".approve-user-btn", "User");
+            bindRoleChange(".approve-manager-btn", "Manager");
+            bindRoleChange(".approve-admin-btn", "Admin");
+            bindRoleChange(".inactive-btn", "Inactive");
+
+            tr.querySelector(".delete-user-btn")?.addEventListener("click", () => {
+                showUserManageConfirm(
+                    `Xóa vĩnh viễn <b>${safeNick}</b> (${safeEmail}) khỏi danh sách Whitelist?`,
+                    async () => {
+                        try {
+                            await window.WebToolAPI.deleteUser(account.id);
+                            StatusUpdateBox("User Management", `Đã xóa ${account.email}`, "green");
+                            renderAccountTable();
+                        } catch (err) {
+                            StatusUpdateBox("User Management", err.message, "red");
+                        }
+                    }
+                );
+            });
+
+            tbody.appendChild(tr);
         });
-
-        // ===== Approve / Change to Manager =====
-
-        tr.querySelector(".approve-manager-btn")?.addEventListener("click", () => {
-
-            showConfirm(
-                `Change <b>${account.nickname}</b> to <b>Manager</b>?`,
-                () => {
-                    account.role = "Manager";
-                    saveAccountMap(accountMap);
-                    renderAccountTable();
-                }
-            );
-
-        });
-
-        // ===== Inactive =====
-
-        tr.querySelector(".inactive-btn")?.addEventListener("click", () => {
-
-            showConfirm(
-                `Set <b>${account.nickname}</b> to <b>Inactive</b>?`,
-                () => {
-                    account.role = "Inactive";
-                    saveAccountMap(accountMap);
-                    renderAccountTable();
-                }
-            );
-
-        });
-
-        tbody.appendChild(tr);
-
-    });
-
+    } catch (error) {
+        console.error("Error loading users:", error);
+        tbody.innerHTML = `<tr><td colspan="4" style="color:red;">Lỗi tải danh sách: ${escapeHtmlSafe(error.message)}</td></tr>`;
+    }
 }
+
+document.addEventListener("DOMContentLoaded", function () {
+    const addForm = document.getElementById("addWhitelistUserForm");
+    if (addForm) {
+        addForm.addEventListener("submit", async function (event) {
+            event.preventDefault();
+            const nickInput = document.getElementById("umNewNickname");
+            const emailInput = document.getElementById("umNewEmail");
+            const fullNameInput = document.getElementById("umNewFullName");
+            const roleSelect = document.getElementById("umNewRole");
+            const submitBtn = document.getElementById("umAddUserBtn");
+
+            if (submitBtn) submitBtn.disabled = true;
+            try {
+                await window.WebToolAPI.addUser({
+                    nickname: nickInput.value.trim(),
+                    email: emailInput.value.trim(),
+                    full_name: fullNameInput ? fullNameInput.value.trim() : "",
+                    role: roleSelect ? roleSelect.value : "User"
+                });
+                StatusUpdateBox("User Management", "Đã thêm tài khoản vào Whitelist!", "green");
+                addForm.reset();
+                renderAccountTable();
+            } catch (err) {
+                StatusUpdateBox("User Management", err.message || "Không thể thêm tài khoản.", "red");
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        });
+    }
+
+    const refreshBtn = document.getElementById("umRefreshUsersBtn");
+    if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => renderAccountTable());
+    }
+});
