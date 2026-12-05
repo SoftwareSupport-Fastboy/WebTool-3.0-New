@@ -12,6 +12,6 @@
  *   Workflow `.github/workflows/deploy.yml` sẽ tự động thay thế khi build & deploy.
  */
 window.WEBTOOL_SUPABASE_CONFIG = {
-    url: '__SUPABASE_URL__',
-    anonKey: '__SUPABASE_ANON_KEY__'
+    url: 'https://wezwpdepysqfikirhsgw.supabase.co',
+    anonKey: 'sb_publishable_h7r3iHSZFYZ2kHOEqGawxg_Kn6fPYFQ'
 };
