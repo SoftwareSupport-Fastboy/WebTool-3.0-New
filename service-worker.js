@@ -1,4 +1,4 @@
-const CACHE_NAME = 'webtool3-supabase-v1';
+const CACHE_NAME = 'webtool4-supabase-v1';
 
 self.addEventListener('install', (event) => {
     self.skipWaiting();
@@ -7,12 +7,13 @@ self.addEventListener('install', (event) => {
             return cache.addAll([
                 './',
                 './index.html',
-                './Style.css',
+                './policy.html',
                 './manifest.json',
+                './theme.js',
+                './auth.css',
+                './auth.js',
                 './supabase-config.js',
-                './supabase-client.js',
-                './Call-Web3-Script.js',
-                './Web-Tools-3-Script.js'
+                './supabase-client.js'
             ]).catch(() => {});
         })
     );

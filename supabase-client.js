@@ -1,7 +1,10 @@
 /**
- * Web-Tools 3.0 — Supabase Client & Backend API Layer
- * Uses `wt3_*` tables & functions so it can safely share a Supabase project
- * with Team-SS02-Portal (`doc_clip_ss`, `feedbacks`, `users`) without conflicts.
+ * Web-Tools — Supabase Client & Backend API Layer (v4)
+ * Uses `wt3_*` tables & functions to safely share a Supabase project
+ * with Team-SS02-Portal (`doc_clip_ss`, `feedbacks`, `users`).
+ * Enforces isolated storageKey, local signOut, 30-day session hard expiry,
+ * Pending registration approval, strict Admin > Manager > User hierarchy,
+ * Announcements CRUD, and synced UI personalization.
  */
 (function (global) {
     'use strict';
@@ -19,8 +22,14 @@
     };
 
     const RPC = {
-        approveMoreDocRequest: 'wt3_approve_more_document_request'
+        approveMoreDocRequest: 'wt3_approve_more_document_request',
+        registerAccount: 'wt3_register_account'
     };
+
+    const AUTH_STORAGE_KEY = 'webtool3-supabase-auth';
+    const LOGIN_TIMESTAMP_KEY = 'webtool3_auth_login_at';
+    const SESSION_MAX_AGE_DAYS = 30;
+    const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
     const cfg = global.WEBTOOL_SUPABASE_CONFIG || {};
     const rawUrl = String(cfg.url || '').trim();
@@ -30,11 +39,6 @@
     const SUPABASE_URL = isPlaceholder(rawUrl) ? '' : rawUrl;
     const SUPABASE_ANON_KEY = isPlaceholder(rawKey) ? '' : rawKey;
     const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
-
-    const AUTH_STORAGE_KEY = 'webtool3-supabase-auth';
-    const LOGIN_TIMESTAMP_KEY = 'webtool3_auth_login_at';
-    const SESSION_MAX_AGE_DAYS = 30;
-    const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
     function readLoginTimestamp() {
         try {
@@ -76,7 +80,7 @@
     function requireClient() {
         if (!supabaseClient || !isSupabaseConfigured) {
             throw new Error(
-                'Chưa cấu hình Supabase (SUPABASE_URL & SUPABASE_ANON_KEY). Vui lòng điền vào file supabase-config.js hoặc GitHub Variables.'
+                'Chưa cấu hình Supabase (SUPABASE_URL & SUPABASE_ANON_KEY). Vui lòng điền vào supabase-config.js hoặc GitHub Variables.'
             );
         }
         return supabaseClient;
@@ -84,6 +88,11 @@
 
     function normalizeUser(row) {
         if (!row) return null;
+        let prefs = row.ui_preferences;
+        if (typeof prefs === 'string') {
+            try { prefs = JSON.parse(prefs); } catch (_) { prefs = {}; }
+        }
+        if (!prefs || typeof prefs !== 'object') prefs = {};
         return {
             id: String(row.id),
             email: String(row.email || '').trim().toLowerCase(),
@@ -95,6 +104,7 @@
             personal_sms: String(row.personal_sms || ''),
             favorite_doc_ids: String(row.favorite_doc_ids || ''),
             to_do_list: String(row.to_do_list || ''),
+            ui_preferences: prefs,
             created_at: row.created_at || '',
             updated_at: row.updated_at || ''
         };
@@ -103,10 +113,10 @@
     function mapSupabaseError(err, fallback) {
         if (!err) return new Error(fallback);
         if (err.code === '23505') {
-            return new Error('Email này đã tồn tại trong danh sách Whitelist.');
+            return new Error('Email này đã tồn tại trong danh sách thành viên.');
         }
         if (err.code === '42501') {
-            return new Error('Bạn không có quyền thực hiện thao tác này.');
+            return new Error(err.message || 'Bạn không có quyền thực hiện thao tác này.');
         }
         return new Error(err.message || fallback);
     }
@@ -114,6 +124,7 @@
     const WebToolAPI = {
         supabase: supabaseClient,
         TABLES,
+        SESSION_MAX_AGE_DAYS,
 
         isConfigured() {
             return isSupabaseConfigured && Boolean(supabaseClient);
@@ -127,14 +138,49 @@
             currentUserCache = null;
         },
 
-        // ====================================================================
-        // AUTH (Google OAuth + wt3_users Whitelist + 30-Day Hard Expiry)
-        // ====================================================================
+        getSessionDaysRemaining() {
+            const loginAt = readLoginTimestamp();
+            if (!loginAt) return SESSION_MAX_AGE_DAYS;
+            const remainingMs = SESSION_MAX_AGE_MS - (Date.now() - loginAt);
+            return Math.max(0, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+        },
 
         isSessionExpired() {
             const loginAt = readLoginTimestamp();
             if (!loginAt) return false;
             return Date.now() - loginAt > SESSION_MAX_AGE_MS;
+        },
+
+        // ====================================================================
+        // AUTH & SELF-REGISTRATION
+        // ====================================================================
+
+        async registerAccount({ email, fullName, nickname }) {
+            const client = requireClient();
+            const cleanedEmail = String(email || '').trim().toLowerCase();
+            const cleanedFull = String(fullName || '').trim();
+            const cleanedNick = String(nickname || '').trim();
+
+            if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+                throw new Error('Vui lòng nhập địa chỉ Email Google hợp lệ.');
+            }
+            if (cleanedFull.length < 2) {
+                throw new Error('Vui lòng nhập Họ và tên (tối thiểu 2 ký tự).');
+            }
+            if (cleanedNick.length < 2) {
+                throw new Error('Vui lòng nhập Nickname (tối thiểu 2 ký tự).');
+            }
+
+            const { data, error } = await client.rpc(RPC.registerAccount, {
+                p_email: cleanedEmail,
+                p_full_name: cleanedFull,
+                p_nickname: cleanedNick
+            });
+
+            if (error) {
+                throw mapSupabaseError(error, 'Không thể gửi yêu cầu đăng ký. Vui lòng thử lại.');
+            }
+            return data || { status: 'created', message: 'Đăng ký thành công! Vui lòng chờ Admin hoặc Manager duyệt.' };
         },
 
         async signInWithGoogle() {
@@ -159,7 +205,6 @@
             currentUserCache = null;
             clearLoginTimestamp();
             if (!supabaseClient) return;
-            // scope: 'local' để đăng xuất độc lập trên WebTool-3.0, không làm đăng xuất Team-SS02-Portal
             const { error } = await supabaseClient.auth.signOut({ scope: 'local' });
             if (error) {
                 console.warn('Supabase signOut warning:', error);
@@ -168,46 +213,31 @@
 
         async getSession() {
             if (!this.isConfigured()) {
-                return {
-                    authenticated: false,
-                    authorized: false,
-                    configured: false
-                };
+                return { authenticated: false, authorized: false, configured: false };
             }
 
             const { data, error } = await supabaseClient.auth.getSession();
             if (error || !data?.session?.user?.email) {
                 currentUserCache = null;
                 clearLoginTimestamp();
-                return {
-                    authenticated: false,
-                    authorized: false,
-                    configured: true
-                };
+                return { authenticated: false, authorized: false, configured: true };
             }
 
             const authUser = data.session.user;
 
-            // Kiểm tra giới hạn phiên tối đa 30 ngày kể từ lần xác thực Google gần nhất
             let loginAt = readLoginTimestamp();
             const serverSignInMs = authUser.last_sign_in_at ? Date.parse(authUser.last_sign_in_at) : NaN;
             if (!loginAt) {
                 loginAt = Number.isFinite(serverSignInMs) ? serverSignInMs : Date.now();
                 writeLoginTimestamp(loginAt);
             } else if (Number.isFinite(serverSignInMs) && serverSignInMs > loginAt) {
-                // Cập nhật mốc mới nếu người dùng vừa đăng nhập Google lại
                 loginAt = serverSignInMs;
                 writeLoginTimestamp(loginAt);
             }
 
             if (Date.now() - loginAt > SESSION_MAX_AGE_MS) {
                 await this.signOut();
-                return {
-                    authenticated: false,
-                    authorized: false,
-                    expired: true,
-                    configured: true
-                };
+                return { authenticated: false, authorized: false, expired: true, configured: true };
             }
 
             const email = authUser.email.trim().toLowerCase();
@@ -243,6 +273,18 @@
 
             const user = normalizeUser(userRow);
 
+            if (user.role === 'Pending') {
+                currentUserCache = null;
+                return {
+                    authenticated: true,
+                    authorized: false,
+                    reason: 'pending',
+                    googleProfile,
+                    user,
+                    configured: true
+                };
+            }
+
             if (user.role === 'Inactive') {
                 currentUserCache = null;
                 return {
@@ -255,7 +297,7 @@
                 };
             }
 
-            // Silently sync Google avatar URL if changed
+            // Sync Google avatar URL silently if changed
             if (picture && user.avatar_url !== picture) {
                 supabaseClient
                     .from(TABLES.users)
@@ -271,6 +313,7 @@
                 authorized: true,
                 googleProfile,
                 user,
+                daysRemaining: this.getSessionDaysRemaining(),
                 configured: true
             };
         },
@@ -288,29 +331,55 @@
         },
 
         // ====================================================================
-        // PROFILE & PERSONAL DATA (Nickname, Personal SMS, Favorites)
+        // PROFILE, PERSONALIZATION, PERSONAL SMS, FAVORITES, TO-DO
         // ====================================================================
 
-        async updateOwnNickname(newNickname) {
+        async updateOwnProfile({ nickname, full_name, staff_code }) {
             const client = requireClient();
             const user = currentUserCache;
             if (!user) throw new Error('Bạn chưa đăng nhập.');
 
-            const cleaned = String(newNickname || '').trim();
-            if (!cleaned) throw new Error('Nickname không được để trống.');
+            const body = {};
+            if (nickname !== undefined) {
+                const c = String(nickname).trim();
+                if (!c) throw new Error('Nickname không được để trống.');
+                body.nickname = c;
+            }
+            if (full_name !== undefined) body.full_name = String(full_name).trim();
+            if (staff_code !== undefined) body.staff_code = String(staff_code).trim();
 
             const { data, error } = await client
                 .from(TABLES.users)
-                .update({ nickname: cleaned })
+                .update(body)
                 .eq('id', user.id)
                 .select('*')
                 .single();
 
             if (error || !data) {
-                throw mapSupabaseError(error, 'Không thể cập nhật Nickname.');
+                throw mapSupabaseError(error, 'Không thể cập nhật thông tin cá nhân.');
             }
             currentUserCache = normalizeUser(data);
             return currentUserCache;
+        },
+
+        async updateUiPreferences(partialPrefs) {
+            const client = requireClient();
+            const user = currentUserCache;
+            if (!user) return {};
+
+            const merged = Object.assign({}, user.ui_preferences || {}, partialPrefs || {});
+            user.ui_preferences = merged;
+
+            const { error } = await client
+                .from(TABLES.users)
+                .update({ ui_preferences: merged })
+                .eq('id', user.id);
+
+            if (error) {
+                // Non-fatal if upgrade_v4.sql wasn't run yet
+                console.warn('Could not persist ui_preferences:', error.message);
+            }
+            return merged;
         },
 
         async getPersonalSMS() {
@@ -324,9 +393,7 @@
                 .eq('id', user.id)
                 .single();
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể tải Personal SMS.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể tải Personal SMS.');
             const sms = String(data?.personal_sms || '');
             user.personal_sms = sms;
             return sms;
@@ -343,11 +410,24 @@
                 .update({ personal_sms: value })
                 .eq('id', user.id);
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể lưu Personal SMS.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể lưu Personal SMS.');
             user.personal_sms = value;
             return 'Đã lưu thành công';
+        },
+
+        async saveToDoList(toDoList) {
+            const client = requireClient();
+            const user = currentUserCache;
+            if (!user) return;
+
+            const value = String(toDoList || '');
+            const { error } = await client
+                .from(TABLES.users)
+                .update({ to_do_list: value })
+                .eq('id', user.id);
+
+            if (error) throw mapSupabaseError(error, 'Không thể lưu ghi chú cá nhân.');
+            user.to_do_list = value;
         },
 
         async getFavoriteDocs() {
@@ -361,9 +441,7 @@
                 .eq('id', user.id)
                 .single();
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể tải danh sách Favorite.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể tải danh sách Favorite.');
             const fav = String(data?.favorite_doc_ids || '');
             user.favorite_doc_ids = fav;
             return fav;
@@ -380,15 +458,12 @@
                 .update({ favorite_doc_ids: value })
                 .eq('id', user.id);
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể lưu danh sách Favorite.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể lưu danh sách Favorite.');
             user.favorite_doc_ids = value;
-            return 'Personal Favorite Row updated successfully.';
         },
 
         // ====================================================================
-        // MAIN INTERFACE, TAGS, ANNOUNCEMENTS, SHARED SMS
+        // MAIN INTERFACE, TAGS, SHARED SMS
         // ====================================================================
 
         async initMainInterface() {
@@ -396,46 +471,24 @@
             const [linksRes, miniRes] = await Promise.all([
                 client
                     .from(TABLES.mainInterfaceLinks)
-                    .select('link_type, name, url, description, sort_order')
+                    .select('id, link_type, name, url, description, sort_order')
                     .eq('is_active', true)
                     .order('sort_order', { ascending: true }),
                 client
                     .from(TABLES.miniAnnouncements)
-                    .select('subject, from_day, to_day, content, sort_order')
-                    .eq('is_active', true)
+                    .select('id, subject, from_day, to_day, content, is_active, sort_order, created_at')
                     .order('sort_order', { ascending: true })
             ]);
 
-            if (linksRes.error) {
-                throw mapSupabaseError(linksRes.error, 'Không thể tải Main Interface links.');
-            }
-            if (miniRes.error) {
-                throw mapSupabaseError(miniRes.error, 'Không thể tải Mini Announcements.');
-            }
+            if (linksRes.error) throw mapSupabaseError(linksRes.error, 'Không thể tải liên kết hệ thống.');
+            if (miniRes.error) throw mapSupabaseError(miniRes.error, 'Không thể tải thông báo chạy.');
 
             const links = linksRes.data || [];
-            const profile = links
-                .filter((l) => l.link_type === 'profile')
-                .map((l) => [l.name, l.url, l.description || '']);
-            const server = links
-                .filter((l) => l.link_type === 'server')
-                .map((l) => [l.name, l.url, l.description || '']);
-            const otherDocuments = links
-                .filter((l) => l.link_type === 'other_doc')
-                .map((l) => [l.name, l.url]);
-
-            const miniAnnouncement = (miniRes.data || []).map((m) => [
-                m.subject,
-                m.from_day,
-                m.to_day,
-                m.content
-            ]);
-
             return {
-                profile,
-                server,
-                otherDocuments,
-                miniAnnouncement
+                profile: links.filter((l) => l.link_type === 'profile'),
+                server: links.filter((l) => l.link_type === 'server'),
+                otherDocuments: links.filter((l) => l.link_type === 'other_doc'),
+                miniAnnouncements: miniRes.data || []
             };
         },
 
@@ -446,41 +499,157 @@
                 .select('name')
                 .order('sort_order', { ascending: true });
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể tải danh sách Tag.');
-            }
-            return (data || []).map((row) => row.name);
-        },
-
-        async getAnnouncements() {
-            const client = requireClient();
-            const { data, error } = await client
-                .from(TABLES.announcements)
-                .select('content')
-                .order('sort_order', { ascending: true });
-
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể tải Announcements.');
-            }
-            return (data || []).map((row) => [row.content]);
+            if (error) throw mapSupabaseError(error, 'Không thể tải danh sách Tag.');
+            return (data || []).map((r) => r.name);
         },
 
         async getSharedSMS() {
             const client = requireClient();
             const { data, error } = await client
                 .from(TABLES.sharedSms)
-                .select('has_input, group_name, title, content')
+                .select('id, has_input, group_name, title, content, sort_order')
                 .order('sort_order', { ascending: true });
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể tải SMS chung.');
+            if (error) throw mapSupabaseError(error, 'Không thể tải SMS chung.');
+            return data || [];
+        },
+
+        // ====================================================================
+        // ANNOUNCEMENTS & MINI ANNOUNCEMENTS (Visible to ALL, CRUD for Manager/Admin)
+        // ====================================================================
+
+        async getAnnouncementsDetailed() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.announcements)
+                .select('*')
+                .order('created_at', { ascending: false });
+
+            if (error) throw mapSupabaseError(error, 'Không thể tải danh sách thông báo.');
+
+            // Sort: Pinned first -> newest created_at / sort_order
+            return (data || []).sort((a, b) => {
+                const pinDiff = (b.is_pinned ? 1 : 0) - (a.is_pinned ? 1 : 0);
+                if (pinDiff !== 0) return pinDiff;
+                const tA = Date.parse(a.created_at || 0) || 0;
+                const tB = Date.parse(b.created_at || 0) || 0;
+                if (tB !== tA) return tB - tA;
+                return (a.sort_order || 0) - (b.sort_order || 0);
+            });
+        },
+
+        async createAnnouncement({ title = '', content, priority = 'normal', is_pinned = false }) {
+            const client = requireClient();
+            const user = currentUserCache;
+            if (!user || (user.role !== 'Admin' && user.role !== 'Manager')) {
+                throw new Error('Chỉ Manager hoặc Admin mới có quyền tạo thông báo.');
             }
-            return (data || []).map((row) => [
-                row.has_input ? 'Có' : 'Không',
-                row.group_name,
-                row.title,
-                row.content
-            ]);
+            const cleanedContent = String(content || '').trim();
+            if (!cleanedContent) throw new Error('Nội dung thông báo không được để trống.');
+
+            const payload = {
+                title: String(title || '').trim(),
+                content: cleanedContent,
+                priority: ['normal', 'important', 'urgent'].includes(priority) ? priority : 'normal',
+                is_pinned: Boolean(is_pinned),
+                author_name: user.nickname || user.full_name || user.email,
+                author_role: user.role,
+                author_email: user.email,
+                sort_order: 0
+            };
+
+            const { data, error } = await client
+                .from(TABLES.announcements)
+                .insert(payload)
+                .select('*')
+                .single();
+
+            if (error) throw mapSupabaseError(error, 'Không thể tạo thông báo mới.');
+            return data;
+        },
+
+        async updateAnnouncement(id, { title, content, priority, is_pinned }) {
+            const client = requireClient();
+            const body = {};
+            if (title !== undefined) body.title = String(title).trim();
+            if (content !== undefined) {
+                const c = String(content).trim();
+                if (!c) throw new Error('Nội dung thông báo không được để trống.');
+                body.content = c;
+            }
+            if (priority !== undefined) body.priority = priority;
+            if (is_pinned !== undefined) body.is_pinned = Boolean(is_pinned);
+
+            const { data, error } = await client
+                .from(TABLES.announcements)
+                .update(body)
+                .eq('id', id)
+                .select('*')
+                .single();
+
+            if (error) throw mapSupabaseError(error, 'Không thể cập nhật thông báo.');
+            return data;
+        },
+
+        async deleteAnnouncement(id) {
+            const client = requireClient();
+            const { error } = await client.from(TABLES.announcements).delete().eq('id', id);
+            if (error) throw mapSupabaseError(error, 'Không thể xóa thông báo.');
+            return true;
+        },
+
+        async getMiniAnnouncements() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.miniAnnouncements)
+                .select('*')
+                .order('sort_order', { ascending: true });
+
+            if (error) throw mapSupabaseError(error, 'Không thể tải thông báo chạy.');
+            return data || [];
+        },
+
+        async createMiniAnnouncement({ subject, from_day, to_day, content, is_active = true }) {
+            const client = requireClient();
+            const subj = String(subject || '').trim();
+            const body = String(content || '').trim();
+            if (!subj || !body) throw new Error('Vui lòng nhập tiêu đề và nội dung.');
+
+            const { data, error } = await client
+                .from(TABLES.miniAnnouncements)
+                .insert({
+                    subject: subj,
+                    from_day: Number(from_day) || 1,
+                    to_day: Number(to_day) || 31,
+                    content: body,
+                    is_active: Boolean(is_active),
+                    sort_order: 0
+                })
+                .select('*')
+                .single();
+
+            if (error) throw mapSupabaseError(error, 'Không thể tạo thông báo chạy.');
+            return data;
+        },
+
+        async updateMiniAnnouncement(id, payload) {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.miniAnnouncements)
+                .update(payload)
+                .eq('id', id)
+                .select('*')
+                .single();
+
+            if (error) throw mapSupabaseError(error, 'Không thể cập nhật thông báo chạy.');
+            return data;
+        },
+
+        async deleteMiniAnnouncement(id) {
+            const client = requireClient();
+            const { error } = await client.from(TABLES.miniAnnouncements).delete().eq('id', id);
+            if (error) throw mapSupabaseError(error, 'Không thể xóa thông báo chạy.');
+            return true;
         },
 
         // ====================================================================
@@ -491,13 +660,11 @@
             const client = requireClient();
             const { data, error } = await client
                 .from(TABLES.moreDocuments)
-                .select('id, content')
+                .select('id, content, updated_at')
                 .order('id', { ascending: true });
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể tải More Documents.');
-            }
-            return (data || []).map((row) => [row.id, row.content]);
+            if (error) throw mapSupabaseError(error, 'Không thể tải danh sách tài liệu.');
+            return data || [];
         },
 
         async getRequestCount() {
@@ -506,9 +673,7 @@
                 .from(TABLES.moreDocRequests)
                 .select('*', { count: 'exact', head: true });
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể lấy số lượng request.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể lấy số lượng yêu cầu duyệt.');
             return { count: count || 0 };
         },
 
@@ -527,19 +692,15 @@
                 .select('id')
                 .single();
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể gửi yêu cầu thêm dòng mới.');
-            }
-            return `New row request added (${data.id})`;
+            if (error) throw mapSupabaseError(error, 'Không thể gửi yêu cầu thêm tài liệu.');
+            return data;
         },
 
         async requestEditDocument(docId, newValue) {
             const client = requireClient();
             const user = currentUserCache;
             const parsedId = Number(docId);
-            if (!Number.isFinite(parsedId)) {
-                throw new Error('ID dòng không hợp lệ.');
-            }
+            if (!Number.isFinite(parsedId)) throw new Error('ID tài liệu không hợp lệ.');
 
             const { error } = await client
                 .from(TABLES.moreDocRequests)
@@ -551,80 +712,37 @@
                     requested_by_name: user ? user.nickname : ''
                 });
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể gửi yêu cầu chỉnh sửa.');
-            }
-            return 'Row updated successfully!';
+            if (error) throw mapSupabaseError(error, 'Không thể gửi yêu cầu chỉnh sửa.');
+            return true;
         },
 
-        async getAllDocumentRequests() {
+        async getAllDocumentRequestsDetailed() {
             const client = requireClient();
             const { data: requests, error: reqErr } = await client
                 .from(TABLES.moreDocRequests)
-                .select('id, doc_id, request_type, content, created_at')
-                .order('created_at', { ascending: true });
+                .select('*')
+                .order('created_at', { ascending: false });
 
-            if (reqErr) {
-                throw mapSupabaseError(reqErr, 'Không thể tải danh sách request.');
-            }
+            if (reqErr) throw mapSupabaseError(reqErr, 'Không thể tải danh sách yêu cầu duyệt.');
             if (!requests || requests.length === 0) return [];
 
             const editDocIds = Array.from(
-                new Set(
-                    requests
-                        .filter((r) => r.request_type === 'RequestEdit' && r.doc_id != null)
-                        .map((r) => r.doc_id)
-                )
+                new Set(requests.filter((r) => r.doc_id != null).map((r) => r.doc_id))
             );
 
             const originMap = new Map();
             if (editDocIds.length > 0) {
-                const { data: docs, error: docErr } = await client
+                const { data: docs } = await client
                     .from(TABLES.moreDocuments)
                     .select('id, content')
                     .in('id', editDocIds);
-
-                if (docErr) {
-                    throw mapSupabaseError(docErr, 'Không thể tải nội dung gốc của tài liệu.');
-                }
-                (docs || []).forEach((d) => {
-                    originMap.set(String(d.id), d.content);
-                });
+                (docs || []).forEach((d) => originMap.set(Number(d.id), d.content));
             }
 
-            const results = [];
-            const addedOriginFor = new Set();
-
-            requests.forEach((req, idx) => {
-                if (req.request_type === 'RequestAddNew' || req.doc_id == null) {
-                    const groupId = `NEW-${idx + 1}`;
-                    results.push({
-                        id: groupId,
-                        status: 'RequestAddNew',
-                        content: req.content,
-                        cell: req.id
-                    });
-                } else {
-                    const docIdStr = String(req.doc_id);
-                    if (!addedOriginFor.has(docIdStr)) {
-                        addedOriginFor.add(docIdStr);
-                        results.push({
-                            id: req.doc_id,
-                            status: 'ORIGIN (GỐC)',
-                            content: originMap.get(docIdStr) || '',
-                            cell: `ORIGIN-${docIdStr}`
-                        });
-                    }
-                    results.push({
-                        id: req.doc_id,
-                        status: 'RequestEdit',
-                        content: req.content,
-                        cell: req.id
-                    });
-                }
-            });
-
-            return results;
+            return requests.map((r) => ({
+                ...r,
+                origin_content: r.doc_id != null ? originMap.get(Number(r.doc_id)) || '' : ''
+            }));
         },
 
         async denyDocumentRequest(requestId) {
@@ -634,10 +752,8 @@
                 .delete()
                 .eq('id', requestId);
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể xóa request.');
-            }
-            return `Success: Erased request ${requestId}`;
+            if (error) throw mapSupabaseError(error, 'Không thể từ chối yêu cầu.');
+            return true;
         },
 
         async approveDocumentRequest(requestId, contentToSend) {
@@ -647,9 +763,7 @@
                 p_cleaned_content: contentToSend
             });
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể duyệt request.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể phê duyệt yêu cầu.');
             return data;
         },
 
@@ -665,9 +779,7 @@
                 .eq('key', 'refresh_all_timestamp')
                 .maybeSingle();
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể kiểm tra Refresh Flag.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể kiểm tra Refresh Flag.');
             return { refresh: data ? String(data.value || '').trim() : '' };
         },
 
@@ -687,14 +799,12 @@
                     { onConflict: 'key' }
                 );
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể gửi tín hiệu Push Refresh.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể gửi tín hiệu Push Refresh.');
             return ts;
         },
 
         // ====================================================================
-        // USER MANAGEMENT (Admin & Manager Whitelist — wt3_users)
+        // USER MANAGEMENT (Strict Admin > Manager > User)
         // ====================================================================
 
         async listUsers() {
@@ -702,13 +812,11 @@
             const { data, error } = await client
                 .from(TABLES.users)
                 .select('*')
-                .order('nickname', { ascending: true });
+                .order('created_at', { ascending: false });
 
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể tải danh sách người dùng.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể tải danh sách thành viên.');
 
-            const roleRank = { Admin: 0, Manager: 1, User: 2, Inactive: 3 };
+            const roleRank = { Pending: 0, Admin: 1, Manager: 2, User: 3, Inactive: 4 };
             return (data || [])
                 .map(normalizeUser)
                 .sort((a, b) => {
@@ -726,9 +834,7 @@
             if (!cleanedEmail || !cleanedEmail.includes('@')) {
                 throw new Error('Vui lòng nhập email hợp lệ.');
             }
-            if (!cleanedNick) {
-                throw new Error('Vui lòng nhập Nickname.');
-            }
+            if (!cleanedNick) throw new Error('Vui lòng nhập Nickname.');
 
             const { data, error } = await client
                 .from(TABLES.users)
@@ -742,48 +848,53 @@
                 .select('*')
                 .single();
 
-            if (error || !data) {
-                throw mapSupabaseError(error, 'Không thể thêm nhân viên vào Whitelist.');
-            }
+            if (error || !data) throw mapSupabaseError(error, 'Không thể thêm thành viên.');
             return normalizeUser(data);
         },
 
-        async updateUserRole(userId, newRole) {
+        async updateUser(userId, payload) {
             const client = requireClient();
+            const body = {};
+            if (payload.nickname !== undefined) body.nickname = String(payload.nickname).trim();
+            if (payload.full_name !== undefined) body.full_name = String(payload.full_name).trim();
+            if (payload.staff_code !== undefined) body.staff_code = String(payload.staff_code).trim();
+            if (payload.role !== undefined) body.role = payload.role;
+
             const { data, error } = await client
                 .from(TABLES.users)
-                .update({ role: newRole })
+                .update(body)
                 .eq('id', userId)
                 .select('*')
                 .single();
 
-            if (error || !data) {
-                throw mapSupabaseError(error, 'Không thể cập nhật quyền người dùng.');
-            }
+            if (error || !data) throw mapSupabaseError(error, 'Không thể cập nhật thành viên.');
             return normalizeUser(data);
+        },
+
+        async updateUserRole(userId, newRole) {
+            return this.updateUser(userId, { role: newRole });
         },
 
         async deleteUser(userId) {
             const client = requireClient();
             const { error } = await client.from(TABLES.users).delete().eq('id', userId);
-            if (error) {
-                throw mapSupabaseError(error, 'Không thể xóa người dùng.');
-            }
+            if (error) throw mapSupabaseError(error, 'Không thể xóa thành viên.');
             return true;
         },
 
         // ====================================================================
-        // REALTIME SUBSCRIPTIONS (wt3_* tables only)
+        // REALTIME SUBSCRIPTIONS
         // ====================================================================
 
         subscribeRealtime({
             onRefreshTimestamp,
             onRequestsChanged,
             onDocumentsChanged,
+            onAnnouncementsChanged,
             onUsersChanged
         } = {}) {
             if (!supabaseClient) return () => {};
-            const channelName = `webtool3-realtime-${++realtimeSeq}`;
+            const channelName = `webtool4-realtime-${++realtimeSeq}`;
             let channel = supabaseClient.channel(channelName);
 
             if (onRefreshTimestamp) {
@@ -816,6 +927,20 @@
                     { event: '*', schema: 'public', table: TABLES.moreDocuments },
                     () => onDocumentsChanged()
                 );
+            }
+
+            if (onAnnouncementsChanged) {
+                channel = channel
+                    .on(
+                        'postgres_changes',
+                        { event: '*', schema: 'public', table: TABLES.announcements },
+                        () => onAnnouncementsChanged()
+                    )
+                    .on(
+                        'postgres_changes',
+                        { event: '*', schema: 'public', table: TABLES.miniAnnouncements },
+                        () => onAnnouncementsChanged()
+                    );
             }
 
             if (onUsersChanged) {
