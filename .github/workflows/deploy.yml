@@ -1,4 +1,4 @@
-name: Deploy Web-Tools 3.0 to GitHub Pages
+name: Deploy Web-Tools 4.0 to GitHub Pages
 
 on:
   push:
@@ -21,15 +21,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Prepare static site bundle (exclude raw Excel/SQL/Apps Script files)
+      - name: Prepare static site bundle
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
         run: |
           mkdir -p _site
-          cp index.html Style.css manifest.json service-worker.js \
-             supabase-config.js supabase-client.js \
-             Call-Web3-Script.js Web-Tools-3-Script.js _site/
+          cp index.html policy.html manifest.json service-worker.js \
+             theme.js auth.css auth.js \
+             app-workspace.css app-workspace.js \
+             supabase-config.js supabase-client.js _site/
           cp -r image _site/
 
           # Inject Supabase URL & Anon Key from GitHub Repository Variables if configured
