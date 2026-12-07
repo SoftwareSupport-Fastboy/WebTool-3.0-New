@@ -11,6 +11,7 @@
     let workspaceAssetsLoaded = false;
     let workspaceAssetPromise = null;
     let authSyncPromise = null;
+    let mountedUserEmail = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -57,6 +58,9 @@
     }
 
     function showAuthPanel(which) {
+        if (global.WebToolTheme && typeof global.WebToolTheme.setForceSystem === 'function') {
+            global.WebToolTheme.setForceSystem(true);
+        }
         const screen = $('auth-screen');
         if (screen) screen.classList.remove('hidden-el');
         $('auth-login-panel')?.classList.toggle('hidden-el', which !== 'login');
@@ -81,6 +85,7 @@
     }
 
     function destroyPostLoginWorkspace() {
+        mountedUserEmail = null;
         if (global.WebToolWorkspace && typeof global.WebToolWorkspace.unmount === 'function') {
             try { global.WebToolWorkspace.unmount(); } catch (_) {}
         }
@@ -197,9 +202,19 @@
                     return;
                 }
 
+                // If workspace is already mounted for this exact user, do NOT remount/reload
+                if (mountedUserEmail && session.user && session.user.email === mountedUserEmail) {
+                    return;
+                }
+
                 // AUTHORIZED! Apply user's saved theme/accent preferences, hide auth screen, and dynamically mount workspace
-                if (global.WebToolTheme && session.user.ui_preferences) {
-                    global.WebToolTheme.applyFromPreferences(session.user.ui_preferences);
+                if (global.WebToolTheme) {
+                    if (typeof global.WebToolTheme.setForceSystem === 'function') {
+                        global.WebToolTheme.setForceSystem(false);
+                    }
+                    if (session.user.ui_preferences) {
+                        global.WebToolTheme.applyFromPreferences(session.user.ui_preferences);
+                    }
                 }
 
                 await loadPostLoginAssets();
@@ -207,6 +222,7 @@
                 $('auth-screen')?.classList.add('hidden-el');
                 const mount = $('app-mount');
                 if (global.WebToolWorkspace && typeof global.WebToolWorkspace.mount === 'function') {
+                    mountedUserEmail = session.user.email;
                     await global.WebToolWorkspace.mount(mount, session, {
                         onLogout: handleSignOut,
                         onSessionExpired: syncSession
@@ -344,8 +360,14 @@
         $('btn-logout-inactive')?.addEventListener('click', handleSignOut);
 
         if (global.WebToolAPI && typeof global.WebToolAPI.onAuthStateChange === 'function') {
-            global.WebToolAPI.onAuthStateChange((event) => {
+            global.WebToolAPI.onAuthStateChange((event, supaSession) => {
                 if (event === 'SIGNED_IN') {
+                    // Supabase JS v2 re-emits SIGNED_IN when switching back to a browser tab.
+                    // Skip remounting if the workspace is already active for the same user.
+                    const incomingEmail = supaSession?.user?.email?.trim().toLowerCase();
+                    if (mountedUserEmail && (!incomingEmail || incomingEmail === mountedUserEmail)) {
+                        return;
+                    }
                     syncSession();
                 } else if (event === 'SIGNED_OUT') {
                     global.WebToolAPI.clearCurrentUser();

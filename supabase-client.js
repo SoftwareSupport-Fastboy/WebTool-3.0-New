@@ -39,6 +39,7 @@
     const SUPABASE_URL = isPlaceholder(rawUrl) ? '' : rawUrl;
     const SUPABASE_ANON_KEY = isPlaceholder(rawKey) ? '' : rawKey;
     const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+    let previewModeActive = false;
 
     function readLoginTimestamp() {
         try {
@@ -143,6 +144,19 @@
             if (!loginAt) return SESSION_MAX_AGE_DAYS;
             const remainingMs = SESSION_MAX_AGE_MS - (Date.now() - loginAt);
             return Math.max(0, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+        },
+
+        getSessionTiming() {
+            const loginAt = readLoginTimestamp() || Date.now();
+            const expiresAt = loginAt + SESSION_MAX_AGE_MS;
+            const remainingMs = Math.max(0, expiresAt - Date.now());
+            const daysRemaining = Math.max(0, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+            return {
+                loginAt,
+                expiresAt,
+                daysRemaining,
+                maxAgeDays: SESSION_MAX_AGE_DAYS
+            };
         },
 
         isSessionExpired() {
@@ -334,7 +348,16 @@
         // PROFILE, PERSONALIZATION, PERSONAL SMS, FAVORITES, TO-DO
         // ====================================================================
 
+        setPreviewMode(enabled) {
+            previewModeActive = Boolean(enabled);
+        },
+
+        isPreviewMode() {
+            return previewModeActive;
+        },
+
         async updateOwnProfile({ nickname, full_name, staff_code }) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể chỉnh sửa hồ sơ.');
             const client = requireClient();
             const user = currentUserCache;
             if (!user) throw new Error('Bạn chưa đăng nhập.');
@@ -363,6 +386,7 @@
         },
 
         async updateUiPreferences(partialPrefs) {
+            if (previewModeActive) return {};
             const client = requireClient();
             const user = currentUserCache;
             if (!user) return {};
@@ -400,6 +424,7 @@
         },
 
         async savePersonalSMS(personalSMS) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể chỉnh sửa SMS cá nhân.');
             const client = requireClient();
             const user = currentUserCache;
             if (!user) throw new Error('Bạn chưa đăng nhập.');
@@ -416,6 +441,7 @@
         },
 
         async saveToDoList(toDoList) {
+            if (previewModeActive) return;
             const client = requireClient();
             const user = currentUserCache;
             if (!user) return;
@@ -448,6 +474,7 @@
         },
 
         async saveFavoriteDocs(idListString) {
+            if (previewModeActive) return;
             const client = requireClient();
             const user = currentUserCache;
             if (!user) return;
@@ -471,8 +498,7 @@
             const [linksRes, miniRes] = await Promise.all([
                 client
                     .from(TABLES.mainInterfaceLinks)
-                    .select('id, link_type, name, url, description, sort_order')
-                    .eq('is_active', true)
+                    .select('id, link_type, name, url, description, sort_order, is_active')
                     .order('sort_order', { ascending: true }),
                 client
                     .from(TABLES.miniAnnouncements)
@@ -485,8 +511,8 @@
 
             const links = linksRes.data || [];
             return {
-                profile: links.filter((l) => l.link_type === 'profile'),
-                server: links.filter((l) => l.link_type === 'server'),
+                profile: links.filter((l) => l.link_type === 'profile' && l.is_active !== false),
+                server: links.filter((l) => l.link_type === 'server' && l.is_active !== false),
                 otherDocuments: links.filter((l) => l.link_type === 'other_doc'),
                 miniAnnouncements: miniRes.data || []
             };
@@ -503,6 +529,124 @@
             return (data || []).map((r) => r.name);
         },
 
+        async getQuickLinks() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.mainInterfaceLinks)
+                .select('id, link_type, name, url, description, sort_order, is_active')
+                .eq('link_type', 'other_doc')
+                .order('sort_order', { ascending: true })
+                .order('id', { ascending: true });
+
+            if (error) throw mapSupabaseError(error, 'Không thể tải danh sách Liên kết nhanh.');
+            return data || [];
+        },
+
+        async createQuickLink({ name, url, description, is_active = true }) {
+            const client = requireClient();
+            const cleanName = String(name || '').trim();
+            const cleanUrl = String(url || '').trim();
+            if (!cleanName || !cleanUrl) throw new Error('Vui lòng nhập tên và ít nhất 1 URL.');
+
+            const { data: maxRow } = await client
+                .from(TABLES.mainInterfaceLinks)
+                .select('sort_order')
+                .eq('link_type', 'other_doc')
+                .order('sort_order', { ascending: false })
+                .limit(1)
+                .maybeSingle();
+
+            const nextOrder = (maxRow && Number.isFinite(Number(maxRow.sort_order)) ? Number(maxRow.sort_order) : 0) + 1;
+
+            const { data, error } = await client
+                .from(TABLES.mainInterfaceLinks)
+                .insert({
+                    link_type: 'other_doc',
+                    name: cleanName,
+                    url: cleanUrl,
+                    description: String(description || '').trim(),
+                    sort_order: nextOrder,
+                    is_active: is_active !== false
+                })
+                .select('id, link_type, name, url, description, sort_order, is_active')
+                .single();
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền thêm Liên kết nhanh.');
+            return data;
+        },
+
+        async updateQuickLink(id, { name, url, description, is_active }) {
+            const client = requireClient();
+            const patch = {};
+            if (name !== undefined) patch.name = String(name).trim();
+            if (url !== undefined) patch.url = String(url).trim();
+            if (description !== undefined) patch.description = String(description).trim();
+            if (is_active !== undefined) patch.is_active = Boolean(is_active);
+
+            const { data, error } = await client
+                .from(TABLES.mainInterfaceLinks)
+                .update(patch)
+                .eq('id', Number(id))
+                .eq('link_type', 'other_doc')
+                .select('id, link_type, name, url, description, sort_order, is_active')
+                .single();
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền sửa Liên kết nhanh.');
+            return data;
+        },
+
+        async softDeleteQuickLink(id) {
+            return this.updateQuickLink(id, { is_active: false });
+        },
+
+        async restoreQuickLink(id) {
+            return this.updateQuickLink(id, { is_active: true });
+        },
+
+        async deleteQuickLink(id) {
+            const client = requireClient();
+            const { error } = await client
+                .from(TABLES.mainInterfaceLinks)
+                .delete()
+                .eq('id', Number(id))
+                .eq('link_type', 'other_doc');
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền xóa vĩnh viễn Liên kết nhanh.');
+        },
+
+        async getExtensions() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.appSettings)
+                .select('value')
+                .eq('key', 'extensions_list')
+                .maybeSingle();
+
+            if (error || !data || !data.value) return null;
+            try {
+                const parsed = JSON.parse(data.value);
+                return Array.isArray(parsed) ? parsed : null;
+            } catch (_) {
+                return null;
+            }
+        },
+
+        async saveExtensions(list) {
+            const client = requireClient();
+            const user = currentUserCache;
+            const payload = Array.isArray(list) ? list : [];
+            const { error } = await client
+                .from(TABLES.appSettings)
+                .upsert({
+                    key: 'extensions_list',
+                    value: JSON.stringify(payload),
+                    updated_by_email: user ? user.email : null
+                }, { onConflict: 'key' });
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền thêm/sửa Extension.');
+            return payload;
+        },
+
         async getSharedSMS() {
             const client = requireClient();
             const { data, error } = await client
@@ -512,6 +656,25 @@
 
             if (error) throw mapSupabaseError(error, 'Không thể tải SMS chung.');
             return data || [];
+        },
+
+        async updateSharedSMS(id, { title, group_name, content, has_input }) {
+            const client = requireClient();
+            const patch = {};
+            if (title !== undefined) patch.title = String(title).trim();
+            if (group_name !== undefined) patch.group_name = String(group_name).trim();
+            if (content !== undefined) patch.content = String(content);
+            if (has_input !== undefined) patch.has_input = Boolean(has_input);
+
+            const { data, error } = await client
+                .from(TABLES.sharedSms)
+                .update(patch)
+                .eq('id', Number(id))
+                .select('id, has_input, group_name, title, content, sort_order')
+                .single();
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền sửa SMS chung.');
+            return data;
         },
 
         // ====================================================================

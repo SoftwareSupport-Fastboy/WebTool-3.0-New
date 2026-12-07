@@ -14,6 +14,7 @@
 
     const listeners = new Set();
     const mediaQuery = global.matchMedia ? global.matchMedia('(prefers-color-scheme: dark)') : null;
+    let forceSystemMode = false;
 
     function getStored(key, fallback) {
         try {
@@ -51,7 +52,7 @@
     }
 
     function applyAll() {
-        const mode = getMode();
+        const mode = forceSystemMode ? 'system' : getMode();
         const resolved = getResolvedTheme(mode);
         const accent = getAccent();
         const compact = getCompact();
@@ -66,6 +67,11 @@
         listeners.forEach((fn) => {
             try { fn({ mode, resolved, accent, compact }); } catch (_) {}
         });
+    }
+
+    function setForceSystem(enabled) {
+        forceSystemMode = Boolean(enabled);
+        applyAll();
     }
 
     function setMode(mode) {
@@ -95,7 +101,7 @@
 
     if (mediaQuery) {
         const onMediaChange = () => {
-            if (getMode() === 'system') applyAll();
+            if (forceSystemMode || getMode() === 'system') applyAll();
         };
         if (typeof mediaQuery.addEventListener === 'function') {
             mediaQuery.addEventListener('change', onMediaChange);
@@ -105,6 +111,28 @@
     }
 
     applyAll();
+
+    // Prevent browser zoom in/out (Ctrl+Scroll, Ctrl+ +/-/0, pinch gestures)
+    (function preventZoom() {
+        document.addEventListener('wheel', (e) => {
+            if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+            }
+        }, { passive: false });
+
+        document.addEventListener('keydown', (e) => {
+            if (!(e.ctrlKey || e.metaKey)) return;
+            const zoomKeys = ['+', '-', '=', '_', '0'];
+            const zoomCodes = ['Equal', 'Minus', 'NumpadAdd', 'NumpadSubtract', 'Digit0', 'Numpad0'];
+            if (zoomKeys.includes(e.key) || zoomCodes.includes(e.code)) {
+                e.preventDefault();
+            }
+        });
+
+        ['gesturestart', 'gesturechange', 'gestureend'].forEach((evt) => {
+            document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
+        });
+    })();
 
     global.WebToolTheme = {
         VALID_MODES,
@@ -116,6 +144,7 @@
         setMode,
         setAccent,
         setCompact,
+        setForceSystem,
         applyFromPreferences,
         onChange(fn) {
             listeners.add(fn);
