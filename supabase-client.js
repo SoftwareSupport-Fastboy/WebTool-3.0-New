@@ -650,6 +650,7 @@
         async getPrivateAppConfig() {
             const client = requireClient();
             const keys = [
+                'onboard_api_config',
                 'onboard_v2_url',
                 'onboard_v3_url',
                 'lich_truc_api_base',

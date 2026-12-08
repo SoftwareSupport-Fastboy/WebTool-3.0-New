@@ -137,7 +137,17 @@
         smsNameVn: '',
         smsNameEn: '',
         // Onboard & Schedule
-        onboardTab: 'v2',
+        onboardDate: '',
+        onboardLoadedDate: '',
+        onboardResources: [],
+        onboardAppointments: [],
+        onboardLoading: false,
+        onboardError: '',
+        onboardAuth: null,
+        onboardSearch: '',
+        onboardStatusFilter: 'all',
+        onboardOnlyBusy: false,
+        onboardLastUpdated: '',
         passcode: '...',
         lichTrucSheets: [],
         lichTrucSelected: '',
@@ -5323,10 +5333,185 @@
     }
 
     // ========================================================================
-    // VIEW 5: ONBOARD CALENDAR (V2 + V3 GOBOOKING + PASSCODE)
+    // VIEW 5: ONBOARD CALENDAR (READ-ONLY NATIVE STAFF COLUMNS VIA GOBOOKING API)
     // ========================================================================
 
+    function getHoustonTodayStr() {
+        try {
+            const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'America/Chicago',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit'
+            }).formatToParts(new Date());
+            const y = parts.find((p) => p.type === 'year')?.value;
+            const m = parts.find((p) => p.type === 'month')?.value;
+            const d = parts.find((p) => p.type === 'day')?.value;
+            if (y && m && d) return `${y}-${m}-${d}`;
+        } catch (_) {}
+        return new Date().toISOString().slice(0, 10);
+    }
+
+    function getHoustonNowMinutes() {
+        try {
+            const parts = new Intl.DateTimeFormat('en-US', {
+                timeZone: 'America/Chicago',
+                hour12: false,
+                hour: '2-digit',
+                minute: '2-digit'
+            }).formatToParts(new Date());
+            const h = Number(parts.find((p) => p.type === 'hour')?.value || 0);
+            const m = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+            return (h % 24) * 60 + m;
+        } catch (_) {
+            const now = new Date();
+            return now.getHours() * 60 + now.getMinutes();
+        }
+    }
+
+    function shiftDateStr(dateStr, deltaDays) {
+        const parts = String(dateStr || getHoustonTodayStr()).split('-').map(Number);
+        const dt = new Date(Date.UTC(parts[0], (parts[1] || 1) - 1, parts[2] || 1));
+        dt.setUTCDate(dt.getUTCDate() + deltaDays);
+        return dt.toISOString().slice(0, 10);
+    }
+
+    function getDayOfWeekFromDateStr(dateStr) {
+        const parts = String(dateStr || '').split('-').map(Number);
+        if (parts.length !== 3) return new Date().getDay();
+        return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+    }
+
+    function parseTimeToMinutes(str) {
+        const s = String(str || '').trim();
+        const m = s.match(/(\d{1,2}):(\d{2})/);
+        if (!m) return null;
+        return Number(m[1]) * 60 + Number(m[2]);
+    }
+
+    function formatMinutesHHMM(mins) {
+        const clamped = Math.max(0, Math.min(24 * 60, Math.round(mins)));
+        const h = Math.floor(clamped / 60);
+        const m = clamped % 60;
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    }
+
+    function formatMinutes12h(mins) {
+        const clamped = Math.max(0, Math.min(24 * 60 - 1, Math.round(mins)));
+        const h24 = Math.floor(clamped / 60);
+        const m = clamped % 60;
+        const suffix = h24 >= 12 ? 'PM' : 'AM';
+        const h12 = h24 % 12 || 12;
+        return `${h12}:${String(m).padStart(2, '0')} ${suffix}`;
+    }
+
+    function getOnboardApiConfig() {
+        const raw = getPrivateUrl('onboard_api_config');
+        if (!raw) return null;
+        try {
+            const cfg = JSON.parse(raw);
+            if (!cfg || !cfg.clientId || !cfg.username || !cfg.password) return null;
+            return {
+                clientId: String(cfg.clientId).trim(),
+                username: String(cfg.username).trim(),
+                password: String(cfg.password),
+                domain: String(cfg.domain || '').trim().replace(/\/+$/, ''),
+                bookingWebUrl: String(cfg.bookingWebUrl || 'https://go-booking.gocheckin.net/').trim()
+            };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async function ensureOnboardAuth(forceRelogin = false) {
+        if (!forceRelogin && state.onboardAuth && state.onboardAuth.token) {
+            return state.onboardAuth;
+        }
+        const cfg = getOnboardApiConfig();
+        if (!cfg) {
+            throw new Error('Chưa cấu hình onboard_api_config trong bảng wt3_app_settings trên Supabase.');
+        }
+
+        let domain = cfg.domain;
+        if (!domain) {
+            const dnsRes = await fetch(`https://dns.fast-boy.net/site/get-info?id=${encodeURIComponent(cfg.clientId)}&type=new`);
+            const dnsJson = await dnsRes.json();
+            domain = String(dnsJson?.result?.data?.domain || '').trim().replace(/\/+$/, '');
+        }
+        if (!domain) {
+            throw new Error('Không lấy được domain API của GoBooking.');
+        }
+
+        const body = new URLSearchParams({
+            username: cfg.username,
+            password: cfg.password
+        }).toString();
+
+        const loginRes = await fetch(`${domain}/v1/user/form/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'G-ClientID': cfg.clientId
+            },
+            body
+        });
+        const loginJson = await loginRes.json();
+        const token = loginJson?.result?.data?.access_token;
+        if (!loginRes.ok || !token) {
+            throw new Error(loginJson?.result?.message || loginJson?.message || 'Đăng nhập API GoBooking thất bại.');
+        }
+
+        state.onboardAuth = {
+            token,
+            domain,
+            clientId: cfg.clientId,
+            bookingWebUrl: cfg.bookingWebUrl
+        };
+        return state.onboardAuth;
+    }
+
+    function buildOnboardExternalUrl() {
+        if (state.onboardAuth && state.onboardAuth.token) {
+            const base = state.onboardAuth.bookingWebUrl.replace(/\?.*$/, '');
+            return `${base}?token=${encodeURIComponent(state.onboardAuth.token)}&id=${encodeURIComponent(state.onboardAuth.clientId)}&domain=${encodeURIComponent(state.onboardAuth.domain)}`;
+        }
+        return getPrivateUrl('onboard_v3_url') || getPrivateUrl('onboard_v2_url') || '';
+    }
+
+    async function onboardApiGet(path, allowRetry = true) {
+        const auth = await ensureOnboardAuth(false);
+        const res = await fetch(`${auth.domain}${path}`, {
+            method: 'GET',
+            headers: {
+                'Authorization': `Bearer ${auth.token}`,
+                'G-ClientID': auth.clientId
+            }
+        });
+        if ((res.status === 401 || res.status === 403) && allowRetry) {
+            await ensureOnboardAuth(true);
+            return onboardApiGet(path, false);
+        }
+        const json = await res.json();
+        if (!res.ok) {
+            throw new Error(json?.message || json?.result?.message || `HTTP ${res.status}`);
+        }
+        return json;
+    }
+
     async function fetchGoBookingPasscode() {
+        try {
+            if (getOnboardApiConfig()) {
+                const pcJson = await onboardApiGet('/v1/settings/key-storage/get?key=config.passcode');
+                const val = pcJson?.result?.data?.value;
+                if (val) {
+                    state.passcode = String(val);
+                    const btn = document.getElementById('onboard-passcode-btn');
+                    if (btn) btn.textContent = `🔑 Passcode: ${state.passcode}`;
+                    return;
+                }
+            }
+        } catch (_) {}
+
         const passcodeApiUrl = getPrivateUrl('passcode_api_url');
         if (!passcodeApiUrl) {
             state.passcode = 'Chưa cấu hình';
@@ -5345,34 +5530,458 @@
         if (btn) btn.textContent = `🔑 Passcode: ${state.passcode}`;
     }
 
-    function renderOnboardView(el) {
-        const activeOnboardUrl = getPrivateUrl(state.onboardTab === 'v3' ? 'onboard_v3_url' : 'onboard_v2_url');
-        el.innerHTML = `
+    async function loadOnboardCalendarData(dateStr, forceReload = false) {
+        const targetDate = dateStr || state.onboardDate || getHoustonTodayStr();
+        state.onboardDate = targetDate;
+
+        if (!forceReload && state.onboardLoadedDate === targetDate && state.onboardResources.length > 0) {
+            return;
+        }
+
+        state.onboardLoading = true;
+        state.onboardError = '';
+        if (state.activeView === 'onboard') renderActiveView();
+
+        try {
+            await ensureOnboardAuth(false);
+            const [resJson, apptJson, pcJson] = await Promise.all([
+                onboardApiGet(`/v1/appointment/appointment/list/resource?start_time=${encodeURIComponent(targetDate)}&type=1d`),
+                onboardApiGet(`/v1/appointment/appointment/list/all?type=1d&start_time=${encodeURIComponent(targetDate)}&status=confirmed,done,canceled,scheduled`),
+                onboardApiGet('/v1/settings/key-storage/get?key=config.passcode').catch(() => null)
+            ]);
+
+            const resources = Array.isArray(resJson?.result?.data) ? resJson.result.data : [];
+            const appointments = Array.isArray(apptJson?.result?.data) ? apptJson.result.data : [];
+
+            resources.sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
+
+            state.onboardResources = resources;
+            state.onboardAppointments = appointments;
+            state.onboardLoadedDate = targetDate;
+            state.onboardLastUpdated = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+            const pcVal = pcJson?.result?.data?.value;
+            if (pcVal) state.passcode = String(pcVal);
+        } catch (err) {
+            state.onboardError = err.message || 'Không thể tải dữ liệu Lịch Onboard.';
+        } finally {
+            state.onboardLoading = false;
+            if (state.activeView === 'onboard') renderActiveView();
+        }
+    }
+
+    function layoutColumnEvents(events) {
+        const sorted = [...events].sort((a, b) => a._startMin - b._startMin || (b._endMin - b._startMin) - (a._endMin - a._startMin));
+        const clusters = [];
+        let activeCluster = [];
+        let clusterEnd = -1;
+
+        sorted.forEach((ev) => {
+            if (activeCluster.length === 0 || ev._startMin < clusterEnd) {
+                activeCluster.push(ev);
+                clusterEnd = Math.max(clusterEnd, ev._endMin);
+            } else {
+                clusters.push(activeCluster);
+                activeCluster = [ev];
+                clusterEnd = ev._endMin;
+            }
+        });
+        if (activeCluster.length) clusters.push(activeCluster);
+
+        const positioned = [];
+        clusters.forEach((cluster) => {
+            const cols = [];
+            cluster.forEach((ev) => {
+                let colIdx = cols.findIndex((endMin) => endMin <= ev._startMin);
+                if (colIdx === -1) {
+                    colIdx = cols.length;
+                    cols.push(ev._endMin);
+                } else {
+                    cols[colIdx] = ev._endMin;
+                }
+                ev._col = colIdx;
+            });
+            const totalCols = Math.max(1, cols.length);
+            cluster.forEach((ev) => {
+                ev._totalCols = totalCols;
+                positioned.push(ev);
+            });
+        });
+        return positioned;
+    }
+
+    function openOnboardEventModal(ev) {
+        const custName = ev?.customer?.full_name || ev?.title || '—';
+        const phone = ev?.customer?.phone || '';
+        const serviceName = ev?.services?.name || ev?.custom_service || '—';
+        const duration = ev?.services?.duration ? `${ev.services.duration} phút` : `${Math.max(0, ev._endMin - ev._startMin)} phút`;
+        const staffName = ev?.staff?.name || ev._staffTitle || 'Chưa phân công';
+        const note = String(ev?.note || '').trim();
+        const statusRaw = String(ev?.status || '').toLowerCase();
+        const statusLabelMap = {
+            confirmed: 'Confirmed',
+            done: 'Done',
+            canceled: 'Canceled',
+            scheduled: 'Scheduled'
+        };
+        const statusLabel = statusLabelMap[statusRaw] || (ev?.status || '—');
+        const timeRange = `${formatMinutes12h(ev._startMin)} – ${formatMinutes12h(ev._endMin)} (CT)`;
+
+        const bodyHtml = `
             <div class="wt-stack-md">
-                <div class="wt-row-between">
-                    <div class="wt-subtabs">
-                        <button type="button" class="wt-subtab-btn ${state.onboardTab === 'v2' ? 'active' : ''}" data-ob-tab="v2">Lịch Onboard 2.0</button>
-                        <button type="button" class="wt-subtab-btn ${state.onboardTab === 'v3' ? 'active' : ''}" data-ob-tab="v3">Lịch Onboard 3.0 (GoBooking)</button>
+                <div class="wt-ob-detail-grid">
+                    <div class="wt-ob-detail-label">Khách hàng</div>
+                    <div class="wt-ob-detail-val" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <strong>${esc(custName)}</strong>
+                        <button type="button" id="ob-copy-cust" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">📋 Copy</button>
                     </div>
-                    <div class="wt-row">
-                        <button type="button" id="onboard-passcode-btn" class="wt-btn wt-btn-sm">🔑 Passcode: ${esc(state.passcode)}</button>
-                        ${activeOnboardUrl ? `<a class="wt-btn wt-btn-sm" href="${esc(activeOnboardUrl)}" target="_blank" rel="noopener noreferrer">Mở tab mới ↗</a>` : ''}
-                        <button type="button" id="onboard-reload-btn" class="wt-btn wt-btn-sm" ${activeOnboardUrl ? '' : 'disabled'}>🔄 Tải lại</button>
+
+                    <div class="wt-ob-detail-label">Số điện thoại</div>
+                    <div class="wt-ob-detail-val" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span>${phone ? esc(phone) : '—'}</span>
+                        ${phone ? `<button type="button" id="ob-copy-phone" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">📋 Copy SĐT</button>` : ''}
                     </div>
+
+                    <div class="wt-ob-detail-label">Nhân viên</div>
+                    <div class="wt-ob-detail-val"><strong>${esc(staffName)}</strong></div>
+
+                    <div class="wt-ob-detail-label">Dịch vụ</div>
+                    <div class="wt-ob-detail-val">${esc(serviceName)} <span style="color:var(--wt-text-muted);">(${esc(duration)})</span></div>
+
+                    <div class="wt-ob-detail-label">Thời gian</div>
+                    <div class="wt-ob-detail-val">${esc(state.onboardDate)} • ${esc(timeRange)}</div>
+
+                    <div class="wt-ob-detail-label">Trạng thái</div>
+                    <div class="wt-ob-detail-val"><span class="wt-ob-ev-status st-${esc(statusRaw)}">${esc(statusLabel)}</span></div>
+
+                    <div class="wt-ob-detail-label">Ghi chú</div>
+                    <div class="wt-ob-detail-val" style="white-space:pre-wrap;">${note ? esc(note) : '<span style="color:var(--wt-text-muted);">Không có ghi chú</span>'}</div>
+
+                    <div class="wt-ob-detail-label">Mã lịch hẹn</div>
+                    <div class="wt-ob-detail-val" style="color:var(--wt-text-muted);font-size:12px;">#${esc(ev.id)}${ev.child_appointment_id && ev.child_appointment_id !== ev.id ? ` (Child #${esc(ev.child_appointment_id)})` : ''}</div>
                 </div>
-                <div class="wt-iframe-box">
-                    ${activeOnboardUrl
-                        ? `<iframe id="wt-onboard-iframe" src="${esc(activeOnboardUrl)}"></iframe>`
-                        : `<div style="padding:36px;text-align:center;color:var(--wt-text-muted);">Chưa cấu hình URL Onboard (${state.onboardTab === 'v3' ? '<code>onboard_v3_url</code>' : '<code>onboard_v2_url</code>'}) trong bảng <code>wt3_app_settings</code> trên Supabase.</div>`}
+                <div class="wt-row" style="justify-content:flex-end;margin-top:6px;">
+                    ${note ? `<button type="button" id="ob-copy-note" class="wt-btn wt-btn-sm">📋 Copy ghi chú</button>` : ''}
+                    <button type="button" id="ob-close-modal" class="wt-btn wt-btn-primary wt-btn-sm">Đóng</button>
                 </div>
             </div>
         `;
 
-        el.querySelectorAll('[data-ob-tab]').forEach((b) => {
-            b.addEventListener('click', () => {
-                state.onboardTab = b.getAttribute('data-ob-tab');
-                renderOnboardView(el);
+        openModal('Chi tiết lịch hẹn (Chỉ xem)', bodyHtml, () => {
+            document.getElementById('ob-copy-cust')?.addEventListener('click', () => copyText(custName, 'Đã copy tên khách hàng'));
+            document.getElementById('ob-copy-phone')?.addEventListener('click', () => copyText(phone, `Đã copy SĐT: ${phone}`));
+            document.getElementById('ob-copy-note')?.addEventListener('click', () => copyText(note, 'Đã copy ghi chú'));
+            document.getElementById('ob-close-modal')?.addEventListener('click', () => closeModal());
+        });
+    }
+
+    function renderOnboardView(el) {
+        if (!state.onboardDate) {
+            state.onboardDate = getHoustonTodayStr();
+        }
+        const hasApiConfig = Boolean(getOnboardApiConfig());
+
+        if (hasApiConfig && !state.onboardLoading && !state.onboardError && state.onboardLoadedDate !== state.onboardDate) {
+            loadOnboardCalendarData(state.onboardDate, false);
+        }
+
+        const dow = getDayOfWeekFromDateStr(state.onboardDate);
+        const searchQ = state.onboardSearch.trim().toLowerCase();
+        const statusFilter = state.onboardStatusFilter || 'all';
+
+        // Normalize appointments
+        const normalizedEvents = state.onboardAppointments.map((raw, idx) => {
+            const startMin = parseTimeToMinutes(raw.start) ?? (9 * 60);
+            const rawEnd = parseTimeToMinutes(raw.end);
+            const endMin = rawEnd != null && rawEnd > startMin ? rawEnd : startMin + (Number(raw?.services?.duration) || 30);
+            const status = String(raw.status || 'confirmed').toLowerCase();
+            const searchBlob = [
+                raw.title,
+                raw.note,
+                raw?.customer?.full_name,
+                raw?.customer?.phone,
+                raw?.services?.name,
+                raw?.staff?.name
+            ].join(' ').toLowerCase();
+
+            return {
+                ...raw,
+                _idx: idx,
+                _startMin: startMin,
+                _endMin: endMin,
+                _status: status,
+                _matchesSearch: !searchQ || searchBlob.includes(searchQ)
+            };
+        });
+
+        const visibleByStatus = normalizedEvents.filter((ev) => statusFilter === 'all' || ev._status === statusFilter);
+
+        // Group appointments by resourceId
+        const eventsByResource = new Map();
+        const knownResourceIds = new Set(state.onboardResources.map((r) => String(r.id)));
+        const unassignedEvents = [];
+
+        visibleByStatus.forEach((ev) => {
+            const rKey = ev.resourceId != null ? String(ev.resourceId) : '';
+            if (rKey && knownResourceIds.has(rKey)) {
+                if (!eventsByResource.has(rKey)) eventsByResource.set(rKey, []);
+                eventsByResource.get(rKey).push(ev);
+            } else {
+                unassignedEvents.push(ev);
+            }
+        });
+
+        // Build staff columns list (all staff by default, optionally filtered to busy staff)
+        let columns = state.onboardResources.map((r) => ({
+            id: String(r.id),
+            title: r.title || `Staff #${r.id}`,
+            color_code: r.color_code || '#4f46e5',
+            businessHours: Array.isArray(r.businessHours) ? r.businessHours : [],
+            events: eventsByResource.get(String(r.id)) || []
+        }));
+
+        if (unassignedEvents.length > 0) {
+            columns.push({
+                id: '__unassigned__',
+                title: 'Chưa phân công / Khác',
+                color_code: '#64748b',
+                businessHours: [],
+                events: unassignedEvents
             });
+        }
+
+        if (state.onboardOnlyBusy) {
+            columns = columns.filter((c) => c.events.length > 0);
+        }
+
+        // Compute time axis bounds (default 07:00 -> 23:00, auto-expanding if appointments outside)
+        let startHour = 7;
+        let endHour = 23;
+        visibleByStatus.forEach((ev) => {
+            startHour = Math.min(startHour, Math.floor(ev._startMin / 60));
+            endHour = Math.max(endHour, Math.ceil(ev._endMin / 60));
+        });
+        startHour = Math.max(0, startHour);
+        endHour = Math.min(24, Math.max(startHour + 1, endHour));
+
+        const PX_PER_MIN = 1.25; // 75px per hour
+        const gridStartMin = startHour * 60;
+        const gridEndMin = endHour * 60;
+        const gridTotalPx = (gridEndMin - gridStartMin) * PX_PER_MIN;
+
+        const todayHouston = getHoustonTodayStr();
+        const isToday = state.onboardDate === todayHouston;
+        const nowMin = getHoustonNowMinutes();
+        const showNowLine = isToday && nowMin >= gridStartMin && nowMin <= gridEndMin;
+        const nowTopPx = (nowMin - gridStartMin) * PX_PER_MIN;
+
+        // Status counts
+        const counts = { total: normalizedEvents.length, confirmed: 0, done: 0, canceled: 0, scheduled: 0 };
+        normalizedEvents.forEach((ev) => {
+            if (counts[ev._status] !== undefined) counts[ev._status]++;
+        });
+
+        const externalUrl = buildOnboardExternalUrl();
+
+        // Build time ticks
+        const timeTicksHtml = [];
+        for (let h = startHour; h <= endHour; h++) {
+            const topPx = (h * 60 - gridStartMin) * PX_PER_MIN;
+            const label = h === 24 ? '12:00 AM' : formatMinutes12h(h * 60);
+            timeTicksHtml.push(`<div class="wt-ob-time-tick" style="top:${topPx}px;">${label}</div>`);
+        }
+
+        // Build hour grid lines template
+        const gridLinesHtml = [];
+        for (let h = startHour; h < endHour; h++) {
+            const topPx = (h * 60 - gridStartMin) * PX_PER_MIN;
+            gridLinesHtml.push(`<div class="wt-ob-hour-line" style="top:${topPx}px;"></div>`);
+            gridLinesHtml.push(`<div class="wt-ob-half-line" style="top:${topPx + 30 * PX_PER_MIN}px;"></div>`);
+        }
+        const gridLinesStr = gridLinesHtml.join('');
+
+        // Map event lookup for click modal
+        const eventLookup = new Map();
+
+        const staffColumnsHtml = columns.map((col) => {
+            const dayBh = col.businessHours.find((bh) => Array.isArray(bh.daysOfWeek) && bh.daysOfWeek.includes(dow));
+            const bhStart = dayBh ? parseTimeToMinutes(dayBh.startTime) : null;
+            const bhEnd = dayBh ? parseTimeToMinutes(dayBh.endTime) : null;
+            const bhLabel = (bhStart != null && bhEnd != null)
+                ? `${formatMinutesHHMM(bhStart)} – ${formatMinutesHHMM(bhEnd)}`
+                : 'Không có ca';
+
+            // Off-hours shading bands
+            let offHoursHtml = '';
+            if (col.id !== '__unassigned__') {
+                if (bhStart == null || bhEnd == null) {
+                    offHoursHtml = `<div class="wt-ob-offhours" style="top:0;height:${gridTotalPx}px;"></div>`;
+                } else {
+                    if (bhStart > gridStartMin) {
+                        const h1 = Math.min(gridTotalPx, (bhStart - gridStartMin) * PX_PER_MIN);
+                        offHoursHtml += `<div class="wt-ob-offhours" style="top:0;height:${h1}px;"></div>`;
+                    }
+                    if (bhEnd < gridEndMin) {
+                        const t2 = Math.max(0, (bhEnd - gridStartMin) * PX_PER_MIN);
+                        offHoursHtml += `<div class="wt-ob-offhours" style="top:${t2}px;height:${Math.max(0, gridTotalPx - t2)}px;"></div>`;
+                    }
+                }
+            }
+
+            const positioned = layoutColumnEvents(col.events);
+            const eventsHtml = positioned.map((ev) => {
+                ev._staffTitle = col.title;
+                eventLookup.set(String(ev._idx), ev);
+
+                const topPx = Math.max(0, (ev._startMin - gridStartMin) * PX_PER_MIN);
+                const heightPx = Math.max(28, (ev._endMin - ev._startMin) * PX_PER_MIN - 2);
+                const widthPct = 100 / ev._totalCols;
+                const leftPct = ev._col * widthPct;
+                const evColor = ev.backgroundColor || col.color_code || '#4f46e5';
+                const statusClass = ev._status === 'canceled' ? 'is-canceled' : ev._status === 'done' ? 'is-done' : '';
+                const searchClass = searchQ ? (ev._matchesSearch ? 'is-match' : 'is-dimmed') : '';
+                const serviceLabel = ev?.services?.name || '';
+                const phone = ev?.customer?.phone || '';
+                const note = String(ev.note || '').trim();
+                const displayTitle = ev?.customer?.full_name || ev.title || '(Không tên)';
+
+                return `
+                    <button type="button"
+                        class="wt-ob-event ${statusClass} ${searchClass}"
+                        data-ob-ev="${ev._idx}"
+                        style="top:${topPx}px;height:${heightPx}px;left:calc(${leftPct}% + 3px);width:calc(${widthPct}% - 6px);--ev-color:${esc(evColor)};"
+                        title="${esc(`${formatMinutes12h(ev._startMin)} - ${formatMinutes12h(ev._endMin)} | ${displayTitle} | ${serviceLabel}${note ? ' | Note: ' + note : ''}`)}">
+                        <div class="wt-ob-ev-head">
+                            <span>${formatMinutesHHMM(ev._startMin)}–${formatMinutesHHMM(ev._endMin)}</span>
+                            <span class="wt-ob-ev-status st-${esc(ev._status)}">${esc(ev._status)}</span>
+                        </div>
+                        <div class="wt-ob-ev-title">${esc(displayTitle)}</div>
+                        ${heightPx >= 46 && serviceLabel ? `<div class="wt-ob-ev-meta">🏷 ${esc(serviceLabel)}</div>` : ''}
+                        ${heightPx >= 64 && (phone || note) ? `<div class="wt-ob-ev-meta">${phone ? `📞 ${esc(phone)}` : ''}${phone && note ? ' • ' : ''}${note ? `📝 ${esc(note)}` : ''}</div>` : ''}
+                    </button>
+                `;
+            }).join('');
+
+            return `
+                <div class="wt-ob-staff-col">
+                    <div class="wt-ob-staff-header" style="border-top-color:${esc(col.color_code)};">
+                        <div class="wt-ob-staff-top">
+                            <span class="wt-ob-staff-name" title="${esc(col.title)}">${esc(col.title)}</span>
+                            <span class="wt-ob-staff-count ${col.events.length ? 'has-appts' : ''}">${col.events.length}</span>
+                        </div>
+                        <div class="wt-ob-staff-hours">🕒 ${esc(bhLabel)}</div>
+                    </div>
+                    <div class="wt-ob-col-body" style="height:${gridTotalPx}px;">
+                        ${offHoursHtml}
+                        ${gridLinesStr}
+                        ${showNowLine ? `<div class="wt-ob-now-line" style="top:${nowTopPx}px;"></div>` : ''}
+                        ${eventsHtml}
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        el.innerHTML = `
+            <div class="wt-stack-md">
+                <div class="wt-card wt-ob-toolbar">
+                    <div class="wt-ob-date-nav">
+                        <button type="button" id="ob-prev-day" class="wt-btn wt-btn-sm" title="Ngày trước">◀</button>
+                        <input type="date" id="ob-date-input" value="${esc(state.onboardDate)}">
+                        <button type="button" id="ob-next-day" class="wt-btn wt-btn-sm" title="Ngày sau">▶</button>
+                        <button type="button" id="ob-today-btn" class="wt-btn wt-btn-sm ${isToday ? 'wt-btn-primary' : ''}">Hôm nay (CT)</button>
+                    </div>
+
+                    <div class="wt-ob-filters">
+                        <input type="text" id="ob-search-input" class="wt-input" style="width:210px;height:32px;font-size:12.5px;" placeholder="🔍 Tìm #ID, khách, SĐT, NV..." value="${esc(state.onboardSearch)}">
+                        <select id="ob-status-filter" class="wt-select" style="width:auto;height:32px;font-size:12.5px;">
+                            <option value="all" ${statusFilter === 'all' ? 'selected' : ''}>Tất cả trạng thái</option>
+                            <option value="confirmed" ${statusFilter === 'confirmed' ? 'selected' : ''}>Confirmed</option>
+                            <option value="done" ${statusFilter === 'done' ? 'selected' : ''}>Done</option>
+                            <option value="scheduled" ${statusFilter === 'scheduled' ? 'selected' : ''}>Scheduled</option>
+                            <option value="canceled" ${statusFilter === 'canceled' ? 'selected' : ''}>Canceled</option>
+                        </select>
+                        <label class="wt-ob-toggle">
+                            <input type="checkbox" id="ob-only-busy" ${state.onboardOnlyBusy ? 'checked' : ''}>
+                            <span>Chỉ NV có lịch</span>
+                        </label>
+                    </div>
+
+                    <div class="wt-row">
+                        <button type="button" id="onboard-passcode-btn" class="wt-btn wt-btn-sm">🔑 Passcode: ${esc(state.passcode)}</button>
+                        <button type="button" id="onboard-reload-btn" class="wt-btn wt-btn-sm" ${state.onboardLoading ? 'disabled' : ''}>🔄 Làm mới</button>
+                        <button type="button" id="onboard-open-newtab" class="wt-btn wt-btn-primary wt-btn-sm" ${!hasApiConfig && !externalUrl ? 'disabled' : ''}>Mở GoBooking (Tab mới) ↗</button>
+                    </div>
+                </div>
+
+                <div class="wt-ob-summary">
+                    <div class="wt-ob-pills">
+                        <span class="wt-ob-pill">👥 <strong>${columns.length}</strong> / ${state.onboardResources.length} nhân viên</span>
+                        <span class="wt-ob-pill">📅 <strong>${counts.total}</strong> lịch hẹn</span>
+                        <span class="wt-ob-pill"><span class="wt-ob-pill-dot" style="background:#10b981;"></span>Confirmed: <strong>${counts.confirmed}</strong></span>
+                        <span class="wt-ob-pill"><span class="wt-ob-pill-dot" style="background:#3a87ad;"></span>Done: <strong>${counts.done}</strong></span>
+                        <span class="wt-ob-pill"><span class="wt-ob-pill-dot" style="background:#ef4444;"></span>Canceled: <strong>${counts.canceled}</strong></span>
+                    </div>
+                    <div>
+                        <span>Chế độ <strong>Chỉ xem</strong> • Múi giờ <strong>Central Time (CT)</strong>${state.onboardLastUpdated ? ` • Cập nhật ${esc(state.onboardLastUpdated)}` : ''}</span>
+                    </div>
+                </div>
+
+                ${!hasApiConfig
+                    ? `<div class="wt-card" style="text-align:center;padding:36px;color:var(--wt-text-muted);">Chưa cấu hình <code>onboard_api_config</code> trong bảng <code>wt3_app_settings</code> trên Supabase.</div>`
+                    : state.onboardLoading
+                        ? `<div class="wt-card" style="text-align:center;padding:48px;"><div class="wt-spinner" style="margin:0 auto 12px;"></div>Đang tải Lịch Onboard ngày <strong>${esc(state.onboardDate)}</strong>...</div>`
+                        : state.onboardError
+                            ? `<div class="wt-card" style="text-align:center;padding:36px;color:var(--wt-danger);">
+                                    <div style="font-weight:700;margin-bottom:8px;">Không thể tải dữ liệu Lịch Onboard</div>
+                                    <div style="font-size:13px;color:var(--wt-text-muted);margin-bottom:14px;">${esc(state.onboardError)}</div>
+                                    <button type="button" id="ob-retry-btn" class="wt-btn wt-btn-primary wt-btn-sm">Thử lại</button>
+                               </div>`
+                            : columns.length === 0
+                                ? `<div class="wt-card" style="text-align:center;padding:36px;color:var(--wt-text-muted);">Không có cột nhân viên nào phù hợp với bộ lọc hiện tại.</div>`
+                                : `<div class="wt-ob-board-wrap" id="wt-ob-board-wrap">
+                                        <div class="wt-ob-grid">
+                                            <div class="wt-ob-time-col">
+                                                <div class="wt-ob-corner"><span>CT</span></div>
+                                                <div class="wt-ob-time-body" style="height:${gridTotalPx}px;">
+                                                    ${timeTicksHtml.join('')}
+                                                    ${showNowLine ? `<div class="wt-ob-now-line" style="top:${nowTopPx}px;"><span class="wt-ob-now-dot"></span></div>` : ''}
+                                                </div>
+                                            </div>
+                                            ${staffColumnsHtml}
+                                        </div>
+                                   </div>`}
+            </div>
+        `;
+
+        // Bind controls
+        document.getElementById('ob-prev-day')?.addEventListener('click', () => {
+            loadOnboardCalendarData(shiftDateStr(state.onboardDate, -1), true);
+        });
+        document.getElementById('ob-next-day')?.addEventListener('click', () => {
+            loadOnboardCalendarData(shiftDateStr(state.onboardDate, 1), true);
+        });
+        document.getElementById('ob-today-btn')?.addEventListener('click', () => {
+            loadOnboardCalendarData(getHoustonTodayStr(), true);
+        });
+        document.getElementById('ob-date-input')?.addEventListener('change', (e) => {
+            if (e.target.value) loadOnboardCalendarData(e.target.value, true);
+        });
+        document.getElementById('ob-search-input')?.addEventListener('input', (e) => {
+            state.onboardSearch = e.target.value;
+            renderOnboardView(el);
+            const inp = document.getElementById('ob-search-input');
+            if (inp) {
+                inp.focus();
+                inp.setSelectionRange(inp.value.length, inp.value.length);
+            }
+        });
+        document.getElementById('ob-status-filter')?.addEventListener('change', (e) => {
+            state.onboardStatusFilter = e.target.value;
+            renderOnboardView(el);
+        });
+        document.getElementById('ob-only-busy')?.addEventListener('change', (e) => {
+            state.onboardOnlyBusy = e.target.checked;
+            renderOnboardView(el);
         });
         document.getElementById('onboard-passcode-btn')?.addEventListener('click', async () => {
             await fetchGoBookingPasscode();
@@ -5381,11 +5990,47 @@
             }
         });
         document.getElementById('onboard-reload-btn')?.addEventListener('click', () => {
-            const ifr = document.getElementById('wt-onboard-iframe');
-            if (ifr && ifr.src) ifr.src = ifr.src;
+            loadOnboardCalendarData(state.onboardDate, true);
+        });
+        document.getElementById('ob-retry-btn')?.addEventListener('click', () => {
+            loadOnboardCalendarData(state.onboardDate, true);
+        });
+        document.getElementById('onboard-open-newtab')?.addEventListener('click', async () => {
+            const existingUrl = buildOnboardExternalUrl();
+            if (existingUrl) {
+                window.open(existingUrl, '_blank', 'noopener,noreferrer');
+                return;
+            }
+            const win = window.open('about:blank', '_blank');
+            try {
+                await ensureOnboardAuth(true);
+                const freshUrl = buildOnboardExternalUrl();
+                if (freshUrl && win) {
+                    win.location.href = freshUrl;
+                } else if (win) {
+                    win.close();
+                }
+            } catch (err) {
+                if (win) win.close();
+                toast('Không thể mở GoBooking: ' + (err.message || ''), 'error');
+            }
         });
 
-        if (state.passcode === '...') fetchGoBookingPasscode();
+        el.querySelectorAll('[data-ob-ev]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const ev = eventLookup.get(btn.getAttribute('data-ob-ev'));
+                if (ev) openOnboardEventModal(ev);
+            });
+        });
+
+        // Auto-scroll vertically to current time (or 08:00) on first render
+        const boardWrap = document.getElementById('wt-ob-board-wrap');
+        if (boardWrap && !state.onboardSearch) {
+            const focusMin = showNowLine ? Math.max(gridStartMin, nowMin - 90) : Math.max(gridStartMin, 8 * 60);
+            boardWrap.scrollTop = Math.max(0, (focusMin - gridStartMin) * PX_PER_MIN);
+        }
+
+        if (state.passcode === '...' && !hasApiConfig) fetchGoBookingPasscode();
     }
 
     // ========================================================================
@@ -6326,6 +6971,11 @@
         state.usersList = [];
         state.docRequests = [];
         state.privateConfig = {};
+        state.onboardAuth = null;
+        state.onboardResources = [];
+        state.onboardAppointments = [];
+        state.onboardLoadedDate = '';
+        state.onboardError = '';
         state.passcode = '...';
         state.lichTrucSheets = [];
         state.lichTrucRows = [];
