@@ -647,6 +647,31 @@
             return payload;
         },
 
+        async getPrivateAppConfig() {
+            const client = requireClient();
+            const keys = [
+                'onboard_v2_url',
+                'onboard_v3_url',
+                'lich_truc_api_base',
+                'lich_truc_sheet_url',
+                'passcode_api_url',
+                'new_staff_doc_url'
+            ];
+            const { data, error } = await client
+                .from(TABLES.appSettings)
+                .select('key, value')
+                .in('key', keys);
+
+            if (error) throw mapSupabaseError(error, 'Không thể tải cấu hình liên kết nội bộ.');
+            const map = {};
+            (data || []).forEach((row) => {
+                if (row && row.key) {
+                    map[row.key] = String(row.value || '').trim();
+                }
+            });
+            return map;
+        },
+
         async getSharedSMS() {
             const client = requireClient();
             const { data, error } = await client

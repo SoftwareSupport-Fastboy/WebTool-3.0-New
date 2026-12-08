@@ -6,9 +6,6 @@
     'use strict';
 
     const OLD_VERSION_URL = 'https://softwaresupport-fastboy.github.io/WebTool-3.0/';
-    const LICH_TRUC_API_BASE = 'https://script.google.com/macros/s/AKfycbz9fVNN96Cu2Gu6hWtERMHXmwYeIOC8AEEDB8AMhzqZGye6w2orDtB4KU48YcLVmcrHdw/exec';
-    const ONBOARD_V2_URL = 'https://apps.gocheckin.net/pages/login?id=fastboyorder&token=qJGEcWlaw79d-R8FnHGNXfztfCJh0Ul-ftFmLt7y&insight_id=136';
-    const ONBOARD_V3_URL = 'https://go-booking.gocheckin.net/?token=qJGEcWlaw79d-R8FnHGNXfztfCJh0Ul-ftFmLt7y&id=fastboyorder&domain=https://gci-cloud-do-nyc1-001.gci.fast-boy.net';
 
     const ACCENT_META = [
         { id: 'indigo', label: 'Indigo', color: '#4f46e5' },
@@ -126,6 +123,7 @@
         favoriteIds: new Set(),
         docRequests: [],
         usersList: [],
+        privateConfig: {},
         // UI filters
         docSearch: '',
         docTagFilter: '',
@@ -1979,13 +1977,13 @@
                     </div>
                 `}
 
-                ${unreadNewStaff ? `
+                ${unreadNewStaff && getPrivateUrl('new_staff_doc_url') ? `
                     <div style="padding:11px 14px;border-radius:12px;background:var(--wt-bg-subtle);border:1px solid var(--wt-warning);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                         <div>
                             <div style="font-size:13px;font-weight:700;">📖 Tài liệu Lính mới chưa xem</div>
                             <div style="font-size:12px;color:var(--wt-text-muted);">Bấm xem 1 lần để tắt lời nhắc.</div>
                         </div>
-                        <a id="notif-open-newstaff" class="wt-btn wt-btn-sm" href="https://docs.google.com/document/d/1QCFFWMlX3XZSy9yCys_JkpckDI8crrEfhKPO4S0h7tA/edit?usp=sharing" target="_blank" rel="noopener noreferrer">Mở tài liệu ↗</a>
+                        <a id="notif-open-newstaff" class="wt-btn wt-btn-sm" href="${esc(getPrivateUrl('new_staff_doc_url'))}" target="_blank" rel="noopener noreferrer">Mở tài liệu ↗</a>
                     </div>
                 ` : ''}
 
@@ -3499,6 +3497,8 @@
 
                 <!-- New Staff Guide (keeps unread reminder until clicked once) -->
                 ${(() => {
+                    const newStaffUrl = getPrivateUrl('new_staff_doc_url');
+                    if (!newStaffUrl) return '';
                     const isRead = hasReadNewStaffDoc();
                     return `
                         <section class="wt-card">
@@ -3508,7 +3508,7 @@
                                     ? `<span class="wt-newstaff-badge-read">✓ Đã xem</span>`
                                     : `<span class="wt-newstaff-badge-unread">🔔 Chưa đọc — Bấm xem 1 lần để tắt nhắc</span>`}
                             </div>
-                            <a id="dash-new-staff-link" class="wt-ext-card wt-newstaff-card ${isRead ? '' : 'is-unread'}" href="https://docs.google.com/document/d/1QCFFWMlX3XZSy9yCys_JkpckDI8crrEfhKPO4S0h7tA/edit?usp=sharing" target="_blank" rel="noopener noreferrer">
+                            <a id="dash-new-staff-link" class="wt-ext-card wt-newstaff-card ${isRead ? '' : 'is-unread'}" href="${esc(newStaffUrl)}" target="_blank" rel="noopener noreferrer">
                                 <img src="image/logo icon/Linh-moi-can-doc.png" alt="Lính mới">
                                 <div>
                                     <h4>Lính mới cần đọc ↗</h4>
@@ -5318,13 +5318,24 @@
         renderForm();
     }
 
+    function getPrivateUrl(key) {
+        return String((state.privateConfig && state.privateConfig[key]) || '').trim();
+    }
+
     // ========================================================================
     // VIEW 5: ONBOARD CALENDAR (V2 + V3 GOBOOKING + PASSCODE)
     // ========================================================================
 
     async function fetchGoBookingPasscode() {
+        const passcodeApiUrl = getPrivateUrl('passcode_api_url');
+        if (!passcodeApiUrl) {
+            state.passcode = 'Chưa cấu hình';
+            const btn = document.getElementById('onboard-passcode-btn');
+            if (btn) btn.textContent = `🔑 Passcode: ${state.passcode}`;
+            return;
+        }
         try {
-            const res = await fetch('https://tool-pos.fast-boy.net/api/user-info?clientId=fastboyorder');
+            const res = await fetch(passcodeApiUrl);
             const data = await res.json();
             state.passcode = data?.passcode || data?.data?.passcode || 'Không lấy được';
         } catch (_) {
@@ -5335,6 +5346,7 @@
     }
 
     function renderOnboardView(el) {
+        const activeOnboardUrl = getPrivateUrl(state.onboardTab === 'v3' ? 'onboard_v3_url' : 'onboard_v2_url');
         el.innerHTML = `
             <div class="wt-stack-md">
                 <div class="wt-row-between">
@@ -5344,12 +5356,14 @@
                     </div>
                     <div class="wt-row">
                         <button type="button" id="onboard-passcode-btn" class="wt-btn wt-btn-sm">🔑 Passcode: ${esc(state.passcode)}</button>
-                        <a class="wt-btn wt-btn-sm" href="${state.onboardTab === 'v3' ? ONBOARD_V3_URL : ONBOARD_V2_URL}" target="_blank" rel="noopener noreferrer">Mở tab mới ↗</a>
-                        <button type="button" id="onboard-reload-btn" class="wt-btn wt-btn-sm">🔄 Tải lại</button>
+                        ${activeOnboardUrl ? `<a class="wt-btn wt-btn-sm" href="${esc(activeOnboardUrl)}" target="_blank" rel="noopener noreferrer">Mở tab mới ↗</a>` : ''}
+                        <button type="button" id="onboard-reload-btn" class="wt-btn wt-btn-sm" ${activeOnboardUrl ? '' : 'disabled'}>🔄 Tải lại</button>
                     </div>
                 </div>
                 <div class="wt-iframe-box">
-                    <iframe id="wt-onboard-iframe" src="${state.onboardTab === 'v3' ? ONBOARD_V3_URL : ONBOARD_V2_URL}"></iframe>
+                    ${activeOnboardUrl
+                        ? `<iframe id="wt-onboard-iframe" src="${esc(activeOnboardUrl)}"></iframe>`
+                        : `<div style="padding:36px;text-align:center;color:var(--wt-text-muted);">Chưa cấu hình URL Onboard (${state.onboardTab === 'v3' ? '<code>onboard_v3_url</code>' : '<code>onboard_v2_url</code>'}) trong bảng <code>wt3_app_settings</code> trên Supabase.</div>`}
                 </div>
             </div>
         `;
@@ -5362,13 +5376,13 @@
         });
         document.getElementById('onboard-passcode-btn')?.addEventListener('click', async () => {
             await fetchGoBookingPasscode();
-            if (state.passcode && state.passcode !== 'Không lấy được') {
+            if (state.passcode && state.passcode !== 'Không lấy được' && state.passcode !== 'Chưa cấu hình') {
                 copyText(String(state.passcode), `Đã copy Passcode: ${state.passcode}`);
             }
         });
         document.getElementById('onboard-reload-btn')?.addEventListener('click', () => {
             const ifr = document.getElementById('wt-onboard-iframe');
-            if (ifr) ifr.src = ifr.src;
+            if (ifr && ifr.src) ifr.src = ifr.src;
         });
 
         if (state.passcode === '...') fetchGoBookingPasscode();
@@ -5379,11 +5393,17 @@
     // ========================================================================
 
     async function loadLichTrucData(forceReloadSheets = false) {
+        const apiBase = getPrivateUrl('lich_truc_api_base');
+        if (!apiBase) {
+            state.lichTrucLoading = false;
+            if (state.activeView === 'schedule') renderActiveView();
+            return;
+        }
         state.lichTrucLoading = true;
         if (state.activeView === 'schedule') renderActiveView();
         try {
             if (forceReloadSheets || state.lichTrucSheets.length === 0) {
-                const res = await fetch(LICH_TRUC_API_BASE);
+                const res = await fetch(apiBase);
                 const list = await res.json();
                 state.lichTrucSheets = Array.isArray(list)
                     ? list.map((s) => ({ label: String(s.sheetName || '').trim(), raw: String(s.sheetName || '') })).filter((s) => s.label)
@@ -5397,7 +5417,7 @@
             }
             if (state.lichTrucSelected) {
                 localStorage.setItem('webtool3_lich_truc_selected_sheet', state.lichTrucSelected);
-                const res2 = await fetch(`${LICH_TRUC_API_BASE}?sheet=${encodeURIComponent(state.lichTrucSelected)}`);
+                const res2 = await fetch(`${apiBase}?sheet=${encodeURIComponent(state.lichTrucSelected)}`);
                 const rows = await res2.json();
                 state.lichTrucRows = Array.isArray(rows) ? rows : [];
             }
@@ -5410,7 +5430,9 @@
     }
 
     function renderScheduleView(el) {
-        if (!state.lichTrucLoading && state.lichTrucSheets.length === 0) {
+        const apiBase = getPrivateUrl('lich_truc_api_base');
+        const sheetUrl = getPrivateUrl('lich_truc_sheet_url');
+        if (apiBase && !state.lichTrucLoading && state.lichTrucSheets.length === 0) {
             loadLichTrucData(true);
         }
 
@@ -5429,20 +5451,22 @@
                         <div class="wt-row">
                             <select id="lt-sheet-select" class="wt-select" style="width:auto;min-width:190px;">
                                 ${state.lichTrucSheets.length === 0
-                ? `<option value="">Đang tải danh sách tháng...</option>`
+                ? `<option value="">${apiBase ? 'Đang tải danh sách tháng...' : 'Chưa cấu hình API Lịch trực'}</option>`
                 : state.lichTrucSheets.map((s) => `<option value="${esc(s.raw)}" ${s.raw === state.lichTrucSelected ? 'selected' : ''}>📅 Tháng ${esc(s.label)}</option>`).join('')}
                             </select>
                             <input id="lt-staff-filter" class="wt-input" style="width:220px;" type="text" placeholder="🔍 Lọc theo tên nhân viên..." value="${esc(state.lichTrucStaffFilter)}">
                         </div>
                         <div class="wt-row">
                             <button type="button" id="lt-copy-rows" class="wt-btn wt-btn-sm">📋 Copy các dòng đang hiện</button>
-                            <a class="wt-btn wt-btn-sm" href="https://docs.google.com/spreadsheets/d/1s2a2QqSHId1XKQTW2dSoBcQ-aBNBiF54VtNKMMZ_ADQ" target="_blank" rel="noopener noreferrer">Google Sheet ↗</a>
+                            ${sheetUrl ? `<a class="wt-btn wt-btn-sm" href="${esc(sheetUrl)}" target="_blank" rel="noopener noreferrer">Google Sheet ↗</a>` : ''}
                             <button type="button" id="lt-refresh" class="wt-btn wt-btn-sm">🔄 Làm mới</button>
                         </div>
                     </div>
                 </div>
 
-                ${state.lichTrucLoading
+                ${!apiBase
+                ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);padding:32px;">Chưa cấu hình <code>lich_truc_api_base</code> trong bảng <code>wt3_app_settings</code> trên Supabase.</div>`
+                : state.lichTrucLoading
                 ? `<div class="wt-card" style="text-align:center;padding:36px;"><div class="wt-spinner" style="margin:0 auto 10px;"></div>Đang tải Lịch trực...</div>`
                 : bodyRows.length === 0
                     ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);padding:32px;">Không có dữ liệu lịch trực phù hợp.</div>`
@@ -6142,13 +6166,14 @@
     }
 
     async function loadInitialData() {
-        const [mainRes, docs, tags, sharedSms, anns, refreshRes, reqs, users] = await Promise.all([
+        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users] = await Promise.all([
             global.WebToolAPI.initMainInterface(),
             global.WebToolAPI.getMoreDocuments(),
             global.WebToolAPI.getDocumentTags(),
             global.WebToolAPI.getSharedSMS(),
             global.WebToolAPI.getAnnouncementsDetailed(),
             global.WebToolAPI.getRefreshTimestamp(),
+            global.WebToolAPI.getPrivateAppConfig().catch(() => ({})),
             isManagerOrAdmin() ? global.WebToolAPI.getAllDocumentRequestsDetailed() : Promise.resolve([]),
             isManagerOrAdmin() ? global.WebToolAPI.listUsers() : Promise.resolve([])
         ]);
@@ -6160,6 +6185,7 @@
         state.tags = tags;
         state.sharedSms = sharedSms;
         state.announcements = anns;
+        state.privateConfig = privateConfig || {};
         state.docRequests = reqs;
         state.usersList = users;
         state.personalSmsList = parsePersonalSms(state.user.personal_sms || '');
@@ -6299,6 +6325,10 @@
         state.otherLinks = [];
         state.usersList = [];
         state.docRequests = [];
+        state.privateConfig = {};
+        state.passcode = '...';
+        state.lichTrucSheets = [];
+        state.lichTrucRows = [];
         state.user = null;
         state.realUser = null;
         state.viewAsUser = null;
