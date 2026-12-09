@@ -123,6 +123,9 @@
         favoriteIds: new Set(),
         docRequests: [],
         usersList: [],
+        userSessions: [],
+        ipWhitelist: { enabled: false, ips: [] },
+        myPublicIp: '',
         privateConfig: {},
         // UI filters
         docSearch: '',
@@ -147,7 +150,11 @@
         onboardSearch: '',
         onboardStatusFilter: 'all',
         onboardOnlyBusy: false,
+        onboardFitAll: true,
         onboardLastUpdated: '',
+        myOnboardAlerts: [],
+        onboardAlertSnapshot: null,
+        onboardRemindedKeys: new Set(),
         passcode: '...',
         lichTrucSheets: [],
         lichTrucSelected: '',
@@ -1863,10 +1870,16 @@
         return Boolean(state.browserPerms.popupOk);
     }
 
+    function isNotificationPermOk() {
+        if (typeof Notification === 'undefined') return true;
+        return Notification.permission === 'granted';
+    }
+
     function getMissingBrowserPerms() {
         const missing = [];
         if (!isClipboardPermOk()) missing.push('Quyền Clipboard');
         if (!isPopupPermOk()) missing.push('Mở Pop-up');
+        if (!isNotificationPermOk()) missing.push('Thông báo Desktop');
         return missing;
     }
 
@@ -1903,6 +1916,20 @@
             }).catch(() => {
                 // Keep localStorage fallback on browsers without clipboard-read permission query
             });
+            navigator.permissions.query({ name: 'notifications' }).then((status) => {
+                status.onchange = () => {
+                    if (state.mounted) updateBadges();
+                };
+            }).catch(() => {});
+        }
+
+        // Proactively prompt Desktop Notification permission on initial load if not yet decided
+        if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+            try {
+                Notification.requestPermission().then(() => {
+                    if (state.mounted) updateBadges();
+                }).catch(() => {});
+            } catch (_) {}
         }
     }
 
@@ -1940,13 +1967,46 @@
         return false;
     }
 
+    async function checkNotificationPermission() {
+        if (typeof Notification === 'undefined') {
+            toast('Trình duyệt hiện tại không hỗ trợ thông báo Desktop.', 'warning');
+            return false;
+        }
+        if (Notification.permission === 'granted') {
+            updateBadges();
+            toast('Quyền Thông báo Desktop đã được bật!', 'success');
+            return true;
+        }
+        if (Notification.permission === 'denied') {
+            updateBadges();
+            toast('Thông báo Desktop đang bị chặn — hãy bấm biểu tượng khóa/cài đặt trên thanh địa chỉ và chọn Cho phép (Allow).', 'error');
+            return false;
+        }
+        try {
+            const res = await Notification.requestPermission();
+            updateBadges();
+            if (res === 'granted') {
+                toast('Đã bật quyền Thông báo Desktop!', 'success');
+                return true;
+            }
+            toast('Trình duyệt chưa cấp quyền Thông báo Desktop.', 'warning');
+            return false;
+        } catch (_) {
+            toast('Không thể yêu cầu quyền Thông báo Desktop.', 'error');
+            return false;
+        }
+    }
+
     function openNotificationsModal() {
         const missingProfile = getMissingProfileFields();
         const missingPerms = getMissingBrowserPerms();
         const clipOk = isClipboardPermOk();
         const popupOk = isPopupPermOk();
+        const notifOk = isNotificationPermOk();
         const unreadAnn = getUnreadAnnouncementsCount();
         const unreadNewStaff = !hasReadNewStaffDoc();
+        const myOnboardId = getMyOnboardIdentity();
+        const missingOnboardId = !myOnboardId.staffId && !myOnboardId.staffName;
         const latestAnns = state.announcements.slice(0, 4);
 
         openModal('🔔 Thông báo & Nhắc nhở', `
@@ -1978,14 +2038,51 @@
                         <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
                             <button type="button" id="notif-perm-clip" class="wt-btn wt-btn-sm ${clipOk ? '' : 'wt-btn-primary'}">${clipOk ? '✓ Clipboard đã bật' : '📋 Kiểm tra quyền Clipboard'}</button>
                             <button type="button" id="notif-perm-popup" class="wt-btn wt-btn-sm ${popupOk ? '' : 'wt-btn-primary'}">${popupOk ? '✓ Pop-up đã bật' : '🪟 Kiểm tra mở Pop-up'}</button>
+                            <button type="button" id="notif-perm-desktop" class="wt-btn wt-btn-sm ${notifOk ? '' : 'wt-btn-primary'}">${notifOk ? '✓ Thông báo Desktop đã bật' : '🔔 Bật Thông báo Desktop'}</button>
                         </div>
                     </div>
                 ` : `
                     <div style="padding:9px 12px;border-radius:10px;background:var(--wt-success-soft);border:1px solid rgba(16,185,129,0.3);font-size:12.5px;color:var(--wt-success);font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                        <span>✓ Quyền trình duyệt (Clipboard &amp; Pop-up) đã sẵn sàng.</span>
+                        <span>✓ Quyền trình duyệt (Clipboard, Pop-up &amp; Thông báo Desktop) đã sẵn sàng.</span>
                         <button type="button" id="notif-go-settings" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Kiểm tra lại</button>
                     </div>
                 `}
+
+                ${missingOnboardId ? `
+                    <div style="padding:12px 14px;border-radius:12px;background:var(--wt-warning-soft);border:1px solid var(--wt-warning);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                        <div style="flex:1;min-width:200px;">
+                            <div style="font-size:13.5px;font-weight:800;color:var(--wt-text);">👤 Chưa chọn nhân viên trên Lịch Onboard</div>
+                            <div style="font-size:12.5px;color:var(--wt-text-secondary);margin-top:3px;">
+                                Bấm chọn bạn là nhân viên nào để nhận thông báo lịch hẹn cá nhân.
+                            </div>
+                        </div>
+                        <button type="button" id="notif-pick-onboard-id" class="wt-btn wt-btn-primary wt-btn-sm">Chọn ngay →</button>
+                    </div>
+                ` : `
+                    <div style="padding:9px 12px;border-radius:10px;background:var(--wt-success-soft);border:1px solid rgba(16,185,129,0.3);font-size:12.5px;color:var(--wt-success);font-weight:700;">
+                        ✓ Lịch Onboard đã liên kết với: ${esc(myOnboardId.staffName || `#${myOnboardId.staffId}`)}
+                    </div>
+                `}
+
+                ${state.myOnboardAlerts.length ? `
+                    <div style="padding:12px 14px;border-radius:12px;background:var(--wt-accent-soft);border:1px solid var(--wt-accent);display:flex;flex-direction:column;gap:8px;">
+                        <div class="wt-row-between">
+                            <strong style="font-size:13px;">📅 Thông báo Lịch Onboard của bạn (${state.myOnboardAlerts.length})</strong>
+                            <div class="wt-row" style="gap:6px;">
+                                <button type="button" id="notif-go-onboard" class="wt-btn wt-btn-primary wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Xem Lịch →</button>
+                                <button type="button" id="notif-clear-onboard" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Đã xem</button>
+                            </div>
+                        </div>
+                        <div class="wt-stack-md" style="gap:6px;max-height:170px;overflow-y:auto;">
+                            ${state.myOnboardAlerts.slice(0, 8).map((al) => `
+                                <div style="padding:7px 10px;border-radius:8px;background:var(--wt-bg-elevated);border:1px solid var(--wt-border);font-size:12px;">
+                                    <div style="font-weight:700;">${esc(al.title)}</div>
+                                    <div style="color:var(--wt-text-muted);margin-top:2px;">${esc(al.body)}</div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                ` : ''}
 
                 ${unreadNewStaff && getPrivateUrl('new_staff_doc_url') ? `
                     <div style="padding:11px 14px;border-radius:12px;background:var(--wt-bg-subtle);border:1px solid var(--wt-warning);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
@@ -2016,6 +2113,23 @@
                 ` : `<div style="font-size:12.5px;color:var(--wt-text-muted);text-align:center;padding:12px;">Chưa có thông báo nào.</div>`}
             </div>
         `, () => {
+            document.getElementById('notif-pick-onboard-id')?.addEventListener('click', async () => {
+                closeModal();
+                navigate('onboard');
+                if (!state.onboardResources || state.onboardResources.length === 0) {
+                    await loadOnboardCalendarData(state.onboardDate || getHoustonTodayStr(), false);
+                }
+                openOnboardIdentityModal();
+            });
+            document.getElementById('notif-go-onboard')?.addEventListener('click', () => {
+                closeModal();
+                navigate('onboard');
+            });
+            document.getElementById('notif-clear-onboard')?.addEventListener('click', () => {
+                state.myOnboardAlerts = [];
+                updateBadges();
+                openNotificationsModal();
+            });
             document.getElementById('notif-go-profile')?.addEventListener('click', () => {
                 closeModal();
                 navigate('profile');
@@ -2026,6 +2140,10 @@
             });
             document.getElementById('notif-perm-popup')?.addEventListener('click', () => {
                 checkPopupPermission();
+                openNotificationsModal();
+            });
+            document.getElementById('notif-perm-desktop')?.addEventListener('click', async () => {
+                await checkNotificationPermission();
                 openNotificationsModal();
             });
             document.getElementById('notif-go-settings')?.addEventListener('click', () => {
@@ -2052,7 +2170,10 @@
         const missingProfile = getMissingProfileFields();
         const missingPerms = getMissingBrowserPerms();
         const unreadNewStaff = !hasReadNewStaffDoc() ? 1 : 0;
-        const totalBell = unreadAnn + (missingProfile.length ? 1 : 0) + (missingPerms.length ? 1 : 0) + unreadNewStaff;
+        const myOnboardId = getMyOnboardIdentity();
+        const missingOnboardId = (!myOnboardId.staffId && !myOnboardId.staffName) ? 1 : 0;
+        const onboardAlertCount = (state.myOnboardAlerts || []).length;
+        const totalBell = unreadAnn + (missingProfile.length ? 1 : 0) + (missingPerms.length ? 1 : 0) + unreadNewStaff + missingOnboardId + onboardAlertCount;
 
         const bellBtn = document.getElementById('wt-bell-btn');
         const bellBadge = document.getElementById('wt-bell-badge');
@@ -2065,6 +2186,7 @@
             const tips = [];
             if (missingProfile.length) tips.push(`Hồ sơ thiếu: ${missingProfile.join(', ')}`);
             if (missingPerms.length) tips.push(`Chưa kiểm tra: ${missingPerms.join(', ')}`);
+            if (missingOnboardId) tips.push('Chưa chọn nhân viên Lịch Onboard');
             bellBtn.title = tips.length ? `Thông báo & Nhắc nhở — ${tips.join(' • ')}` : 'Thông báo & Nhắc nhở';
         }
         if (navAnn) {
@@ -5610,6 +5732,338 @@
         return positioned;
     }
 
+    function getMyOnboardIdentity() {
+        const prefs = state.user?.ui_preferences || {};
+        const staffId = String(prefs.onboardStaffId || '').trim();
+        const staffName = String(prefs.onboardStaffName || '').trim();
+        const notify60m = prefs.onboardNotify60m !== false;
+        const notify5m = prefs.onboardNotify5m !== false;
+        const notifyNow = prefs.onboardNotifyNow !== false;
+        return { staffId, staffName, notify60m, notify5m, notifyNow };
+    }
+
+    function pushOnboardAlert(title, body) {
+        const item = { id: Date.now() + Math.random(), title, body, at: new Date().toISOString() };
+        state.myOnboardAlerts = [item, ...(state.myOnboardAlerts || [])].slice(0, 20);
+        updateBadges();
+        toast(`${title}: ${body}`, 'info');
+        try {
+            if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+                const n = new Notification(title, {
+                    body,
+                    icon: 'image/logo icon/Logo192.jpg'
+                });
+                n.onclick = () => {
+                    window.focus();
+                    navigate('onboard');
+                    n.close();
+                };
+            }
+        } catch (_) {}
+    }
+
+    function isEventForMyStaff(raw, identity) {
+        if (!identity.staffId && !identity.staffName) return false;
+        const isBlock =
+            String(raw.rendering || '').toLowerCase() === 'background' ||
+            (!raw.customer && raw.service_id == null && !raw.status);
+        if (isBlock) return false;
+        if (identity.staffId && String(raw.resourceId ?? raw?.staff?.user_id ?? '') === identity.staffId) return true;
+        if (identity.staffName) {
+            const target = identity.staffName.toLowerCase();
+            const sName = String(raw?.staff?.name || '').trim().toLowerCase();
+            if (sName && sName === target) return true;
+        }
+        return false;
+    }
+
+    async function checkMyOnboardNotifications(silent = true) {
+        const identity = getMyOnboardIdentity();
+        if (!identity.staffId && !identity.staffName) return;
+        if (!getOnboardApiConfig()) return;
+
+        try {
+            const today = getHoustonTodayStr();
+            const apptJson = await onboardApiGet(
+                `/v1/appointment/appointment/list/all?type=1d&start_time=${encodeURIComponent(today)}&status=confirmed,done,canceled,scheduled`
+            );
+            const allRows = Array.isArray(apptJson?.result?.data) ? apptJson.result.data : [];
+            const myRows = allRows.filter((r) => isEventForMyStaff(r, identity));
+            const nowMin = getHoustonNowMinutes();
+
+            const nextMap = new Map();
+            myRows.forEach((r) => {
+                const key = `${r.id}_${r.child_appointment_id || r.id}`;
+                const startMin = parseTimeToMinutes(r.start) ?? 0;
+                const status = String(r.status || 'confirmed').toLowerCase();
+                const cust = r?.customer?.full_name || r.title || 'Khách hàng';
+                const svc = r?.services?.name || '';
+                nextMap.set(key, { key, startMin, status, cust, svc, start: r.start });
+
+                // 1. Multi-stage reminders: 1 hour before, 5 minutes before, and right now
+                if (status === 'confirmed' || status === 'scheduled') {
+                    const diff = startMin - nowMin;
+                    const detailText = `${formatMinutes12h(startMin)} CT — ${cust}${svc ? ` (${svc})` : ''}`;
+
+                    // Stage 1: 1 hour before (6 <= diff <= 60)
+                    if (identity.notify60m && diff <= 60 && diff > 5) {
+                        const remKey = `${today}:${key}:${startMin}:60m`;
+                        if (!state.onboardRemindedKeys.has(remKey)) {
+                            state.onboardRemindedKeys.add(remKey);
+                            const label = diff >= 58 ? 'còn 1 tiếng' : `còn ${diff} phút`;
+                            pushOnboardAlert(`⏰ Nhắc lịch Onboard (${label})`, detailText);
+                        }
+                    }
+
+                    // Stage 2: 5 minutes before (1 <= diff <= 5)
+                    if (identity.notify5m && diff <= 5 && diff >= 1) {
+                        const remKey = `${today}:${key}:${startMin}:5m`;
+                        if (!state.onboardRemindedKeys.has(remKey)) {
+                            state.onboardRemindedKeys.add(remKey);
+                            pushOnboardAlert(`⏰ Sắp tới lịch Onboard (còn ${diff} phút)`, detailText);
+                        }
+                    }
+
+                    // Stage 3: Right now (-1 <= diff <= 0)
+                    if (identity.notifyNow && diff <= 0 && diff >= -1) {
+                        const remKey = `${today}:${key}:${startMin}:now`;
+                        if (!state.onboardRemindedKeys.has(remKey)) {
+                            state.onboardRemindedKeys.add(remKey);
+                            pushOnboardAlert('🔔 ĐẾN GIỜ lịch Onboard ngay bây giờ!', detailText);
+                        }
+                    }
+                }
+            });
+
+            state.onboardAlertSnapshot = { date: today, map: nextMap };
+        } catch (err) {
+            if (!silent) toast('Không thể kiểm tra thông báo Lịch Onboard: ' + (err.message || ''), 'error');
+        }
+    }
+
+    function openOnboardIdentityModal() {
+        const cur = getMyOnboardIdentity();
+        const resources = state.onboardResources || [];
+
+        openModal(
+            '👤 Chọn nhân viên của bạn trên Lịch Onboard',
+            `
+                <form id="wt-ob-identity-form" class="wt-stack-md">
+                    <div style="font-size:12.5px;color:var(--wt-text-secondary);">
+                        Chọn đúng tên của bạn trên Lịch Onboard để cột của bạn được đánh dấu nổi bật và website tự động gửi thông báo khi sắp tới giờ hẹn hoặc khi có lịch mới/thay đổi.
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Bạn là nhân viên nào?</label>
+                        <select id="ob-my-staff-select" class="wt-select">
+                            <option value="">— Chưa chọn (tắt thông báo cá nhân) —</option>
+                            ${resources.map((r) => `
+                                <option value="${esc(r.id)}" data-name="${esc(r.title)}" ${String(r.id) === cur.staffId ? 'selected' : ''}>${esc(r.title)}</option>
+                            `).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:8px;">Mốc thông báo lịch hẹn</label>
+                        <div class="wt-stack-md" style="gap:8px;">
+                            <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:8px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                                <input type="checkbox" id="ob-notify-60m" ${cur.notify60m ? 'checked' : ''}> ⏰ Nhắc trước 1 tiếng
+                            </label>
+                            <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:8px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                                <input type="checkbox" id="ob-notify-5m" ${cur.notify5m ? 'checked' : ''}> ⏰ Nhắc trước 5 phút
+                            </label>
+                            <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;padding:8px 10px;border-radius:8px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                                <input type="checkbox" id="ob-notify-now" ${cur.notifyNow ? 'checked' : ''}> 🔔 Nhắc ngay bây giờ (đúng giờ)
+                            </label>
+                        </div>
+                    </div>
+                    <div class="wt-row" style="justify-content:flex-end;">
+                        <button type="button" class="wt-btn" id="ob-id-cancel">Hủy</button>
+                        <button type="submit" class="wt-btn wt-btn-primary" id="ob-id-save" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu cài đặt</button>
+                    </div>
+                </form>
+            `,
+            () => {
+                document.getElementById('ob-id-cancel')?.addEventListener('click', closeModal);
+                document.getElementById('wt-ob-identity-form')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const sel = document.getElementById('ob-my-staff-select');
+                    const staffId = sel ? sel.value : '';
+                    const opt = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+                    const staffName = staffId && opt ? (opt.getAttribute('data-name') || opt.textContent || '').trim() : '';
+                    const notify60m = Boolean(document.getElementById('ob-notify-60m')?.checked);
+                    const notify5m = Boolean(document.getElementById('ob-notify-5m')?.checked);
+                    const notifyNow = Boolean(document.getElementById('ob-notify-now')?.checked);
+
+                    const btn = document.getElementById('ob-id-save');
+                    if (btn) { btn.disabled = true; btn.textContent = 'Đang lưu...'; }
+                    try {
+                        const merged = await global.WebToolAPI.updateUiPreferences({
+                            onboardStaffId: staffId,
+                            onboardStaffName: staffName,
+                            onboardNotify60m: notify60m,
+                            onboardNotify5m: notify5m,
+                            onboardNotifyNow: notifyNow
+                        });
+                        if (state.user) state.user.ui_preferences = merged;
+                        state.onboardAlertSnapshot = null;
+                        state.onboardRemindedKeys = new Set();
+                        closeModal();
+                        if (staffId) {
+                            toast(`Đã chọn "${staffName}" — sẽ tự động thông báo lịch Onboard cho bạn!`, 'success');
+                            checkMyOnboardNotifications(true);
+                        } else {
+                            toast('Đã tắt liên kết nhân viên Lịch Onboard.', 'info');
+                        }
+                        updateBadges();
+                        if (state.activeView === 'onboard') renderActiveView();
+                    } catch (err) {
+                        toast(err.message || 'Không thể lưu cài đặt.', 'error');
+                        if (btn) { btn.disabled = false; btn.textContent = '💾 Lưu cài đặt'; }
+                    }
+                });
+            }
+        );
+    }
+
+    function openAssignOnboardStaffModal() {
+        if (!isManagerOrAdmin()) return;
+        const resources = state.onboardResources || [];
+        const activeMembers = (state.usersList || [])
+            .filter((u) => ['Admin', 'Manager', 'User'].includes(u.role))
+            .sort((a, b) => (a.nickname || '').localeCompare(b.nickname || '', 'vi'));
+
+        const buildRowsHtml = (filterText = '') => {
+            const q = filterText.trim().toLowerCase();
+            const list = activeMembers.filter((m) =>
+                !q || `${m.nickname} ${m.full_name} ${m.email}`.toLowerCase().includes(q)
+            );
+            if (!list.length) {
+                return `<tr><td colspan="3" style="text-align:center;color:var(--wt-text-muted);padding:20px;">Không tìm thấy thành viên phù hợp.</td></tr>`;
+            }
+            return list.map((m) => {
+                const curId = String(m.ui_preferences?.onboardStaffId || '').trim();
+                return `
+                    <tr>
+                        <td>
+                            <div style="font-weight:700;font-size:13px;">${esc(m.nickname)}</div>
+                            <div style="font-size:11.5px;color:var(--wt-text-muted);">${esc(m.full_name || m.email)}</div>
+                        </td>
+                        <td><span class="wt-role-badge role-${esc(m.role)}">${esc(m.role)}</span></td>
+                        <td>
+                            <select class="wt-select" data-assign-uid="${esc(m.id)}" data-orig-sid="${esc(curId)}" style="min-width:220px;padding:7px 28px 7px 10px;height:auto;line-height:1.4;font-size:13px;">
+                                <option value="">— Chưa gán —</option>
+                                ${resources.map((r) => `
+                                    <option value="${esc(r.id)}" data-sname="${esc(r.title)}" ${String(r.id) === curId ? 'selected' : ''}>${esc(r.title)}</option>
+                                `).join('')}
+                            </select>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        };
+
+        openModal(
+            '🛠 Gán nhân viên Lịch Onboard cho thành viên',
+            `
+                <div class="wt-stack-md">
+                    <div style="font-size:12.5px;color:var(--wt-text-secondary);">
+                        Manager / Admin có thể chọn sẵn cột nhân viên trên Lịch Onboard cho từng thành viên để họ tự động nhận thông báo mà không cần tự cài đặt.
+                    </div>
+                    <input type="text" id="ob-assign-search" class="wt-input" placeholder="🔍 Tìm tên, nickname hoặc email thành viên...">
+                    <div class="wt-table-wrap" style="max-height:62vh;min-height:420px;overflow:auto;">
+                        <table class="wt-table">
+                            <thead>
+                                <tr>
+                                    <th>Thành viên</th>
+                                    <th>Vai trò</th>
+                                    <th>Nhân viên trên Lịch Onboard</th>
+                                </tr>
+                            </thead>
+                            <tbody id="ob-assign-tbody">
+                                ${buildRowsHtml('')}
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="wt-row" style="justify-content:flex-end;">
+                        <button type="button" class="wt-btn" id="ob-assign-cancel">Đóng</button>
+                        <button type="button" class="wt-btn wt-btn-primary" id="ob-assign-save-all" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu tất cả thay đổi</button>
+                    </div>
+                </div>
+            `,
+            () => {
+                document.querySelector('#wt-modal-backdrop .wt-modal')?.classList.add('wt-modal-wide');
+                // Keep track of pending edits across search filtering
+                const pendingChanges = new Map();
+                const bindSelectListeners = () => {
+                    document.querySelectorAll('#ob-assign-tbody [data-assign-uid]').forEach((sel) => {
+                        const uid = sel.getAttribute('data-assign-uid');
+                        if (pendingChanges.has(uid)) {
+                            sel.value = pendingChanges.get(uid).staffId;
+                        }
+                        sel.addEventListener('change', () => {
+                            const orig = sel.getAttribute('data-orig-sid') || '';
+                            const val = sel.value || '';
+                            const opt = sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+                            const sname = val && opt ? (opt.getAttribute('data-sname') || opt.textContent || '').trim() : '';
+                            if (val === orig) {
+                                pendingChanges.delete(uid);
+                            } else {
+                                pendingChanges.set(uid, { staffId: val, staffName: sname });
+                            }
+                        });
+                    });
+                };
+                bindSelectListeners();
+
+                document.getElementById('ob-assign-search')?.addEventListener('input', (e) => {
+                    const tbody = document.getElementById('ob-assign-tbody');
+                    if (tbody) {
+                        tbody.innerHTML = buildRowsHtml(e.target.value);
+                        bindSelectListeners();
+                    }
+                });
+
+                document.getElementById('ob-assign-cancel')?.addEventListener('click', closeModal);
+
+                document.getElementById('ob-assign-save-all')?.addEventListener('click', async () => {
+                    if (pendingChanges.size === 0) {
+                        toast('Chưa có thay đổi nào để lưu.', 'info');
+                        return;
+                    }
+                    const btn = document.getElementById('ob-assign-save-all');
+                    if (btn) { btn.disabled = true; btn.textContent = `Đang lưu (${pendingChanges.size})...`; }
+                    try {
+                        const tasks = [];
+                        pendingChanges.forEach(({ staffId, staffName }, uid) => {
+                            tasks.push(global.WebToolAPI.setMemberOnboardStaff(uid, staffId, staffName));
+                        });
+                        await Promise.all(tasks);
+
+                        // Update local state for current user if self was modified
+                        const myUid = String(state.user?.id || '');
+                        if (pendingChanges.has(myUid)) {
+                            const mine = pendingChanges.get(myUid);
+                            state.user.ui_preferences = Object.assign({}, state.user.ui_preferences || {}, {
+                                onboardStaffId: mine.staffId,
+                                onboardStaffName: mine.staffName
+                            });
+                            state.onboardAlertSnapshot = null;
+                            state.onboardRemindedKeys = new Set();
+                        }
+
+                        await reloadUsers();
+                        updateBadges();
+                        closeModal();
+                        toast(`Đã gán nhân viên Lịch Onboard cho ${pendingChanges.size} thành viên!`, 'success');
+                        if (state.activeView === 'onboard') renderActiveView();
+                    } catch (err) {
+                        toast(err.message || 'Không thể lưu phân công nhân viên.', 'error');
+                        if (btn) { btn.disabled = false; btn.textContent = '💾 Lưu tất cả thay đổi'; }
+                    }
+                });
+            }
+        );
+    }
+
     function openOnboardEventModal(ev) {
         const custName = ev?.customer?.full_name || ev?.title || '—';
         const phone = ev?.customer?.phone || '';
@@ -5689,8 +6143,33 @@
         const searchQ = state.onboardSearch.trim().toLowerCase();
         const statusFilter = state.onboardStatusFilter || 'all';
 
-        // Normalize appointments
-        const normalizedEvents = state.onboardAppointments.map((raw, idx) => {
+        // Separate Block Time events (rendering === 'background' or no customer & no service_id & no status) from real appointments
+        const blockTimesByResource = new Map();
+        const rawAppointments = [];
+
+        state.onboardAppointments.forEach((raw) => {
+            const isBlock =
+                String(raw.rendering || '').toLowerCase() === 'background' ||
+                (!raw.customer && raw.service_id == null && !raw.status);
+            if (isBlock) {
+                const rKey = raw.resourceId != null ? String(raw.resourceId) : '';
+                if (rKey) {
+                    if (!blockTimesByResource.has(rKey)) blockTimesByResource.set(rKey, []);
+                    blockTimesByResource.get(rKey).push({
+                        allDay: Boolean(raw.allDay),
+                        startMin: parseTimeToMinutes(raw.start),
+                        endMin: parseTimeToMinutes(raw.end),
+                        note: String(raw.note || '').trim(),
+                        title: String(raw.title || '').trim()
+                    });
+                }
+            } else {
+                rawAppointments.push(raw);
+            }
+        });
+
+        // Normalize real appointments
+        const normalizedEvents = rawAppointments.map((raw, idx) => {
             const startMin = parseTimeToMinutes(raw.start) ?? (9 * 60);
             const rawEnd = parseTimeToMinutes(raw.end);
             const endMin = rawEnd != null && rawEnd > startMin ? rawEnd : startMin + (Number(raw?.services?.duration) || 30);
@@ -5737,7 +6216,8 @@
             title: r.title || `Staff #${r.id}`,
             color_code: r.color_code || '#4f46e5',
             businessHours: Array.isArray(r.businessHours) ? r.businessHours : [],
-            events: eventsByResource.get(String(r.id)) || []
+            events: eventsByResource.get(String(r.id)) || [],
+            blocks: blockTimesByResource.get(String(r.id)) || []
         }));
 
         if (unassignedEvents.length > 0) {
@@ -5746,7 +6226,8 @@
                 title: 'Chưa phân công / Khác',
                 color_code: '#64748b',
                 businessHours: [],
-                events: unassignedEvents
+                events: unassignedEvents,
+                blocks: []
             });
         }
 
@@ -5784,10 +6265,13 @@
         const externalUrl = buildOnboardExternalUrl();
 
         // Build time ticks
+        const isFitAll = state.onboardFitAll !== false;
         const timeTicksHtml = [];
         for (let h = startHour; h <= endHour; h++) {
             const topPx = (h * 60 - gridStartMin) * PX_PER_MIN;
-            const label = h === 24 ? '12:00 AM' : formatMinutes12h(h * 60);
+            const label = isFitAll
+                ? (h === 24 ? '12A' : `${h % 12 || 12}${h >= 12 ? 'P' : 'A'}`)
+                : (h === 24 ? '12:00 AM' : formatMinutes12h(h * 60));
             timeTicksHtml.push(`<div class="wt-ob-time-tick" style="top:${topPx}px;">${label}</div>`);
         }
 
@@ -5802,14 +6286,19 @@
 
         // Map event lookup for click modal
         const eventLookup = new Map();
+        const myIdentity = getMyOnboardIdentity();
 
         const staffColumnsHtml = columns.map((col) => {
+            const isMyCol = Boolean(myIdentity.staffId && col.id === myIdentity.staffId) ||
+                Boolean(!myIdentity.staffId && myIdentity.staffName && col.title.toLowerCase() === myIdentity.staffName.toLowerCase());
             const dayBh = col.businessHours.find((bh) => Array.isArray(bh.daysOfWeek) && bh.daysOfWeek.includes(dow));
             const bhStart = dayBh ? parseTimeToMinutes(dayBh.startTime) : null;
             const bhEnd = dayBh ? parseTimeToMinutes(dayBh.endTime) : null;
             const bhLabel = (bhStart != null && bhEnd != null)
-                ? `${formatMinutesHHMM(bhStart)} – ${formatMinutesHHMM(bhEnd)}`
-                : 'Không có ca';
+                ? (isFitAll
+                    ? `${Math.floor(bhStart / 60)}–${Math.floor(bhEnd / 60)}`
+                    : `${formatMinutesHHMM(bhStart)} – ${formatMinutesHHMM(bhEnd)}`)
+                : (isFitAll ? 'Off' : 'Không có ca');
 
             // Off-hours shading bands
             let offHoursHtml = '';
@@ -5827,6 +6316,24 @@
                     }
                 }
             }
+
+            const blocksHtml = (col.blocks || []).map((blk) => {
+                const topPx = blk.allDay
+                    ? 0
+                    : Math.max(0, ((blk.startMin ?? gridStartMin) - gridStartMin) * PX_PER_MIN);
+                const heightPx = blk.allDay
+                    ? gridTotalPx
+                    : Math.max(20, ((blk.endMin ?? gridEndMin) - (blk.startMin ?? gridStartMin)) * PX_PER_MIN);
+                const tipText = blk.allDay
+                    ? `Block cả ngày${blk.note ? ' — ' + blk.note : ''}`
+                    : `Block: ${formatMinutes12h(blk.startMin ?? gridStartMin)} – ${formatMinutes12h(blk.endMin ?? gridEndMin)}${blk.note ? ' — ' + blk.note : ''}`;
+                return `
+                    <div class="wt-ob-block-time" style="top:${topPx}px;height:${heightPx}px;" title="${esc(tipText)}">
+                        <span class="wt-ob-block-label">BLOCKED</span>
+                        ${blk.note ? `<span class="wt-ob-block-note">${esc(blk.note)}</span>` : ''}
+                    </div>
+                `;
+            }).join('');
 
             const positioned = layoutColumnEvents(col.events);
             const eventsHtml = positioned.map((ev) => {
@@ -5849,30 +6356,31 @@
                     <button type="button"
                         class="wt-ob-event ${statusClass} ${searchClass}"
                         data-ob-ev="${ev._idx}"
-                        style="top:${topPx}px;height:${heightPx}px;left:calc(${leftPct}% + 3px);width:calc(${widthPct}% - 6px);--ev-color:${esc(evColor)};"
+                        style="top:${topPx}px;height:${heightPx}px;left:calc(${leftPct}% + ${isFitAll ? '1px' : '3px'});width:calc(${widthPct}% - ${isFitAll ? '2px' : '6px'});--ev-color:${esc(evColor)};"
                         title="${esc(`${formatMinutes12h(ev._startMin)} - ${formatMinutes12h(ev._endMin)} | ${displayTitle} | ${serviceLabel}${note ? ' | Note: ' + note : ''}`)}">
                         <div class="wt-ob-ev-head">
-                            <span>${formatMinutesHHMM(ev._startMin)}–${formatMinutesHHMM(ev._endMin)}</span>
+                            <span>${isFitAll ? formatMinutesHHMM(ev._startMin) : `${formatMinutesHHMM(ev._startMin)}–${formatMinutesHHMM(ev._endMin)}`}</span>
                             <span class="wt-ob-ev-status st-${esc(ev._status)}">${esc(ev._status)}</span>
                         </div>
                         <div class="wt-ob-ev-title">${esc(displayTitle)}</div>
-                        ${heightPx >= 46 && serviceLabel ? `<div class="wt-ob-ev-meta">🏷 ${esc(serviceLabel)}</div>` : ''}
-                        ${heightPx >= 64 && (phone || note) ? `<div class="wt-ob-ev-meta">${phone ? `📞 ${esc(phone)}` : ''}${phone && note ? ' • ' : ''}${note ? `📝 ${esc(note)}` : ''}</div>` : ''}
+                        ${!isFitAll && heightPx >= 46 && serviceLabel ? `<div class="wt-ob-ev-meta">🏷 ${esc(serviceLabel)}</div>` : ''}
+                        ${!isFitAll && heightPx >= 64 && (phone || note) ? `<div class="wt-ob-ev-meta">${phone ? `📞 ${esc(phone)}` : ''}${phone && note ? ' • ' : ''}${note ? `📝 ${esc(note)}` : ''}</div>` : ''}
                     </button>
                 `;
             }).join('');
 
             return `
-                <div class="wt-ob-staff-col">
+                <div class="wt-ob-staff-col ${isMyCol ? 'is-my-col' : ''}">
                     <div class="wt-ob-staff-header" style="border-top-color:${esc(col.color_code)};">
                         <div class="wt-ob-staff-top">
-                            <span class="wt-ob-staff-name" title="${esc(col.title)}">${esc(col.title)}</span>
+                            <span class="wt-ob-staff-name" title="${esc(col.title)}">${isMyCol ? '★ ' : ''}${esc(col.title)}</span>
                             <span class="wt-ob-staff-count ${col.events.length ? 'has-appts' : ''}">${col.events.length}</span>
                         </div>
-                        <div class="wt-ob-staff-hours">🕒 ${esc(bhLabel)}</div>
+                        <div class="wt-ob-staff-hours">${isFitAll ? esc(bhLabel) : `🕒 ${esc(bhLabel)}`}</div>
                     </div>
                     <div class="wt-ob-col-body" style="height:${gridTotalPx}px;">
                         ${offHoursHtml}
+                        ${blocksHtml}
                         ${gridLinesStr}
                         ${showNowLine ? `<div class="wt-ob-now-line" style="top:${nowTopPx}px;"></div>` : ''}
                         ${eventsHtml}
@@ -5892,22 +6400,20 @@
                     </div>
 
                     <div class="wt-ob-filters">
-                        <input type="text" id="ob-search-input" class="wt-input" style="width:210px;height:32px;font-size:12.5px;" placeholder="🔍 Tìm #ID, khách, SĐT, NV..." value="${esc(state.onboardSearch)}">
-                        <select id="ob-status-filter" class="wt-select" style="width:auto;height:32px;font-size:12.5px;">
-                            <option value="all" ${statusFilter === 'all' ? 'selected' : ''}>Tất cả trạng thái</option>
-                            <option value="confirmed" ${statusFilter === 'confirmed' ? 'selected' : ''}>Confirmed</option>
-                            <option value="done" ${statusFilter === 'done' ? 'selected' : ''}>Done</option>
-                            <option value="scheduled" ${statusFilter === 'scheduled' ? 'selected' : ''}>Scheduled</option>
-                            <option value="canceled" ${statusFilter === 'canceled' ? 'selected' : ''}>Canceled</option>
-                        </select>
                         <label class="wt-ob-toggle">
                             <input type="checkbox" id="ob-only-busy" ${state.onboardOnlyBusy ? 'checked' : ''}>
                             <span>Chỉ NV có lịch</span>
                         </label>
+                        <button type="button" id="ob-fit-toggle" class="wt-btn wt-btn-sm ${isFitAll ? 'wt-btn-primary' : ''}" title="Chuyển giữa chế độ thấy toàn bộ cột nhân viên trên 1 màn hình và chế độ cột rộng">
+                            ${isFitAll ? '📐 Đủ tất cả cột' : '↔ Cột rộng'}
+                        </button>
                     </div>
 
                     <div class="wt-row">
-                        <button type="button" id="onboard-passcode-btn" class="wt-btn wt-btn-sm">🔑 Passcode: ${esc(state.passcode)}</button>
+                        <button type="button" id="ob-identity-btn" class="wt-btn wt-btn-primary wt-btn-sm" title="Chọn bạn là nhân viên nào để nhận thông báo lịch hẹn">
+                            👤 ${myIdentity.staffName ? `Tôi: ${esc(myIdentity.staffName)}` : 'Tôi là ai?'}
+                        </button>
+                        ${isManagerOrAdmin() ? `<button type="button" id="ob-assign-staff-btn" class="wt-btn wt-btn-sm" style="display:inline-flex;flex-direction:column;align-items:center;line-height:1.15;padding:4px 10px;" title="Gán sẵn nhân viên Lịch Onboard cho các thành viên"><span>🛠 Gán nhân viên</span><span style="font-size:9.5px;font-weight:500;color:var(--wt-text-muted);">Chỉ Admin &amp; Manager thấy</span></button>` : ''}
                         <button type="button" id="onboard-reload-btn" class="wt-btn wt-btn-sm" ${state.onboardLoading ? 'disabled' : ''}>🔄 Làm mới</button>
                         <button type="button" id="onboard-open-newtab" class="wt-btn wt-btn-primary wt-btn-sm" ${!hasApiConfig && !externalUrl ? 'disabled' : ''}>Mở GoBooking (Tab mới) ↗</button>
                     </div>
@@ -5917,9 +6423,6 @@
                     <div class="wt-ob-pills">
                         <span class="wt-ob-pill">👥 <strong>${columns.length}</strong> / ${state.onboardResources.length} nhân viên</span>
                         <span class="wt-ob-pill">📅 <strong>${counts.total}</strong> lịch hẹn</span>
-                        <span class="wt-ob-pill"><span class="wt-ob-pill-dot" style="background:#10b981;"></span>Confirmed: <strong>${counts.confirmed}</strong></span>
-                        <span class="wt-ob-pill"><span class="wt-ob-pill-dot" style="background:#3a87ad;"></span>Done: <strong>${counts.done}</strong></span>
-                        <span class="wt-ob-pill"><span class="wt-ob-pill-dot" style="background:#ef4444;"></span>Canceled: <strong>${counts.canceled}</strong></span>
                     </div>
                     <div>
                         <span>Chế độ <strong>Chỉ xem</strong> • Múi giờ <strong>Central Time (CT)</strong>${state.onboardLastUpdated ? ` • Cập nhật ${esc(state.onboardLastUpdated)}` : ''}</span>
@@ -5939,7 +6442,7 @@
                             : columns.length === 0
                                 ? `<div class="wt-card" style="text-align:center;padding:36px;color:var(--wt-text-muted);">Không có cột nhân viên nào phù hợp với bộ lọc hiện tại.</div>`
                                 : `<div class="wt-ob-board-wrap" id="wt-ob-board-wrap">
-                                        <div class="wt-ob-grid">
+                                        <div class="wt-ob-grid ${isFitAll ? 'is-fit-all' : ''}">
                                             <div class="wt-ob-time-col">
                                                 <div class="wt-ob-corner"><span>CT</span></div>
                                                 <div class="wt-ob-time-body" style="height:${gridTotalPx}px;">
@@ -5982,6 +6485,16 @@
         document.getElementById('ob-only-busy')?.addEventListener('change', (e) => {
             state.onboardOnlyBusy = e.target.checked;
             renderOnboardView(el);
+        });
+        document.getElementById('ob-fit-toggle')?.addEventListener('click', () => {
+            state.onboardFitAll = !(state.onboardFitAll !== false);
+            renderOnboardView(el);
+        });
+        document.getElementById('ob-identity-btn')?.addEventListener('click', () => {
+            openOnboardIdentityModal();
+        });
+        document.getElementById('ob-assign-staff-btn')?.addEventListener('click', () => {
+            openAssignOnboardStaffModal();
         });
         document.getElementById('onboard-passcode-btn')?.addEventListener('click', async () => {
             await fetchGoBookingPasscode();
@@ -6305,6 +6818,132 @@
     // VIEW 8: USER MANAGEMENT (STRICT ADMIN > MANAGER > USER + PENDING APPROVAL)
     // ========================================================================
 
+    const SESSION_ONLINE_WINDOW_MS = 150000; // 2.5 minutes (heartbeat is 60s)
+
+    function isSessionOnline(sess) {
+        if (!sess || !sess.is_online || !sess.last_seen_at) return false;
+        const ts = Date.parse(sess.last_seen_at);
+        return Number.isFinite(ts) && (Date.now() - ts) <= SESSION_ONLINE_WINDOW_MS;
+    }
+
+    function formatRelativeTimeVN(isoStr) {
+        if (!isoStr) return 'Chưa ghi nhận';
+        const ts = Date.parse(isoStr);
+        if (!Number.isFinite(ts)) return 'Chưa ghi nhận';
+        const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+        if (diffSec < 60) return 'Vừa xong';
+        const diffMin = Math.floor(diffSec / 60);
+        if (diffMin < 60) return `${diffMin} phút trước`;
+        const diffHr = Math.floor(diffMin / 60);
+        if (diffHr < 24) return `${diffHr} giờ trước`;
+        const diffDay = Math.floor(diffHr / 24);
+        if (diffDay < 30) return `${diffDay} ngày trước`;
+        return formatDateTimeVN(isoStr);
+    }
+
+    function formatDateTimeVN(isoStr) {
+        if (!isoStr) return '—';
+        const d = new Date(isoStr);
+        if (Number.isNaN(d.getTime())) return String(isoStr);
+        return d.toLocaleString('vi-VN', {
+            day: '2-digit', month: '2-digit', year: 'numeric',
+            hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+    }
+
+    function getSessionsForEmail(email) {
+        const key = String(email || '').trim().toLowerCase();
+        return (state.userSessions || []).filter((s) => String(s.user_email || '').trim().toLowerCase() === key);
+    }
+
+    function openUserDevicesModal(acc) {
+        const list = getSessionsForEmail(acc.email);
+        const onlineList = list.filter(isSessionOnline);
+        const whitelistSet = new Set((state.ipWhitelist?.ips || []).map((x) => String(x.ip || '').trim().toLowerCase()));
+
+        openModal(
+            `📱 Thiết bị & Hoạt động — ${acc.nickname}`,
+            `
+                <div class="wt-stack-md">
+                    <div style="font-size:13px;color:var(--wt-text-secondary);">
+                        Tài khoản: <b>${esc(acc.email)}</b> • Vai trò: <span class="wt-role-badge role-${esc(acc.role)}">${esc(acc.role)}</span> • Đang mở: <strong style="color:var(--wt-success);">${onlineList.length} thiết bị</strong>
+                    </div>
+                    ${list.length === 0
+                        ? `<div style="padding:20px;text-align:center;color:var(--wt-text-muted);background:var(--wt-bg-subtle);border-radius:10px;">Chưa có dữ liệu thiết bị nào cho tài khoản này.</div>`
+                        : `<div class="wt-table-wrap" style="max-height:360px;overflow:auto;">
+                                <table class="wt-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Thiết bị</th>
+                                            <th>Địa chỉ IP</th>
+                                            <th>Trạng thái</th>
+                                            <th>Lần hoạt động cuối</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        ${list.map((s) => {
+                                            const online = isSessionOnline(s);
+                                            const ip = String(s.ip_address || '').trim();
+                                            const inWl = ip && whitelistSet.has(ip.toLowerCase());
+                                            return `
+                                                <tr>
+                                                    <td>
+                                                        <div style="font-weight:600;">${esc(s.device_label || 'Thiết bị')}</div>
+                                                        <div style="font-size:11px;color:var(--wt-text-muted);font-family:monospace;">${esc(s.device_id)}</div>
+                                                    </td>
+                                                    <td style="font-family:monospace;font-size:12px;">
+                                                        <div>${ip ? esc(ip) : '—'}</div>
+                                                        ${ip && !inWl ? `<button type="button" class="wt-btn wt-btn-sm" data-quick-wl-ip="${esc(ip)}" data-quick-wl-label="${esc(acc.nickname)}" style="margin-top:4px;padding:2px 7px;font-size:11px;">+ Whitelist IP</button>` : ''}
+                                                    </td>
+                                                    <td>
+                                                        ${online
+                                                            ? `<span style="color:var(--wt-success);font-weight:700;font-size:12px;">🟢 Đang mở</span>`
+                                                            : `<span style="color:var(--wt-text-muted);font-size:12px;">⚪ Offline</span>`}
+                                                    </td>
+                                                    <td style="font-size:12px;">
+                                                        <div style="font-weight:600;">${esc(formatRelativeTimeVN(s.last_seen_at))}</div>
+                                                        <div style="font-size:11px;color:var(--wt-text-muted);">${esc(formatDateTimeVN(s.last_seen_at))}</div>
+                                                    </td>
+                                                </tr>
+                                            `;
+                                        }).join('')}
+                                    </tbody>
+                                </table>
+                           </div>`}
+                    <div class="wt-row" style="justify-content:flex-end;">
+                        <button type="button" class="wt-btn wt-btn-primary wt-btn-sm" id="ud-close">Đóng</button>
+                    </div>
+                </div>
+            `,
+            () => {
+                document.getElementById('ud-close')?.addEventListener('click', closeModal);
+                document.querySelectorAll('[data-quick-wl-ip]').forEach((btn) => {
+                    btn.addEventListener('click', async () => {
+                        const ip = btn.getAttribute('data-quick-wl-ip');
+                        const lbl = btn.getAttribute('data-quick-wl-label') || '';
+                        try {
+                            const nextIps = [...(state.ipWhitelist?.ips || [])];
+                            if (!nextIps.some((x) => x.ip.toLowerCase() === ip.toLowerCase())) {
+                                nextIps.push({
+                                    ip,
+                                    label: lbl ? `IP của ${lbl}` : '',
+                                    addedBy: state.user?.email || '',
+                                    addedAt: new Date().toISOString()
+                                });
+                            }
+                            state.ipWhitelist = await global.WebToolAPI.saveIpWhitelistConfig({
+                                enabled: Boolean(state.ipWhitelist?.enabled),
+                                ips: nextIps
+                            });
+                            toast(`Đã thêm ${ip} vào IP Whitelist!`, 'success');
+                            openUserDevicesModal(acc);
+                        } catch (err) { toast(err.message, 'error'); }
+                    });
+                });
+            }
+        );
+    }
+
     function renderUsersView(el) {
         if (!isManagerOrAdmin()) {
             el.innerHTML = `<div class="wt-card">Bạn không có quyền truy cập mục này.</div>`;
@@ -6314,6 +6953,7 @@
         const pendingCount = state.usersList.filter((u) => u.role === 'Pending').length;
         const activeCount = state.usersList.filter((u) => ['Admin', 'Manager', 'User'].includes(u.role)).length;
         const inactiveCount = state.usersList.filter((u) => u.role === 'Inactive').length;
+        const ipWl = state.ipWhitelist || { enabled: false, ips: [] };
 
         const q = state.userSearch.trim().toLowerCase();
         const filtered = state.usersList.filter((u) => {
@@ -6323,6 +6963,11 @@
             if (q && !(u.nickname + ' ' + u.full_name + ' ' + u.email + ' ' + u.role).toLowerCase().includes(q)) return false;
             return true;
         });
+
+        const totalOnlineDevices = (state.userSessions || []).filter(isSessionOnline).length;
+        const totalOnlineUsers = new Set(
+            (state.userSessions || []).filter(isSessionOnline).map((s) => String(s.user_email || '').toLowerCase())
+        ).size;
 
         el.innerHTML = `
             <div class="wt-stack-lg">
@@ -6335,102 +6980,306 @@
                         </button>
                         <button type="button" class="wt-subtab-btn ${state.userSubtab === 'active' ? 'active' : ''}" data-u-tab="active">Đang hoạt động (${activeCount})</button>
                         <button type="button" class="wt-subtab-btn ${state.userSubtab === 'inactive' ? 'active' : ''}" data-u-tab="inactive">Tạm ngưng (${inactiveCount})</button>
+                        <button type="button" class="wt-subtab-btn ${state.userSubtab === 'ip_whitelist' ? 'active' : ''}" data-u-tab="ip_whitelist">
+                            🛡 IP Whitelist (${ipWl.enabled ? `Bật • ${ipWl.ips.length}` : 'Tắt'})
+                        </button>
                     </div>
                     <div class="wt-row">
+                        <button type="button" id="um-refresh-sessions" class="wt-btn" title="Tải lại danh sách thành viên & trạng thái thiết bị">🔄 Làm mới</button>
                         <button type="button" id="um-push-refresh" class="wt-btn">⚡ Push Refresh toàn hệ thống</button>
                         <button type="button" id="um-add-btn" class="wt-btn wt-btn-primary">+ Thêm thành viên</button>
                     </div>
                 </div>
 
-                <div class="wt-card" style="padding:12px 16px;">
-                    <div class="wt-row-between">
-                        <input id="um-search-input" class="wt-input" style="max-width:340px;" type="text" placeholder="🔍 Tìm theo tên, nickname, email..." value="${esc(state.userSearch)}">
-                        <div style="font-size:12px;color:var(--wt-text-muted);">
-                            Phân cấp quyền: <b>Admin &gt; Manager &gt; User</b> (${callerIsAdmin ? 'Bạn là Admin: toàn quyền quản trị' : 'Bạn là Manager: duyệt & quản lý User'})
+                ${state.userSubtab === 'ip_whitelist' ? `
+                    <section class="wt-card wt-stack-md">
+                        <div class="wt-row-between" style="flex-wrap:wrap;gap:12px;">
+                            <div>
+                                <h3 class="wt-card-title">🛡 Kiểm soát truy cập theo IP Whitelist</h3>
+                                <div style="font-size:12.5px;color:var(--wt-text-muted);margin-top:4px;">
+                                    Khi bật, <strong>chỉ tài khoản vai trò User</strong> mới bị kiểm tra IP. Tài khoản <strong>Admin</strong> và <strong>Manager</strong> luôn được truy cập từ mọi IP. Hỗ trợ IP chính xác (<code>118.69.123.45</code>) hoặc wildcard (<code>118.69.123.*</code>).
+                                </div>
+                            </div>
+                            <label class="wt-ob-toggle" style="padding:8px 14px;font-size:13px;">
+                                <input type="checkbox" id="ipwl-enabled-toggle" ${ipWl.enabled ? 'checked' : ''}>
+                                <span>${ipWl.enabled ? '🟢 Đang BẬT chặn IP cho User' : '⚪ Đang TẮT'}</span>
+                            </label>
+                        </div>
+
+                        <div style="padding:12px 14px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                            <div style="font-size:13px;">
+                                IP hiện tại của bạn: <strong style="font-family:monospace;">${esc(state.myPublicIp || 'Đang dò...')}</strong>
+                            </div>
+                            <button type="button" id="ipwl-add-my-ip" class="wt-btn wt-btn-sm wt-btn-primary" ${state.myPublicIp ? '' : 'disabled'}>+ Thêm IP hiện tại của tôi</button>
+                        </div>
+
+                        <form id="ipwl-add-form" class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                            <input id="ipwl-ip-input" class="wt-input" style="flex:1;min-width:200px;font-family:monospace;" type="text" placeholder="Nhập IP (VD: 118.69.123.45 hoặc 118.69.123.*)" required>
+                            <input id="ipwl-label-input" class="wt-input" style="flex:1;min-width:200px;" type="text" placeholder="Ghi chú (VD: Văn phòng HCM, Mạng công ty...)" maxlength="80">
+                            <button type="submit" class="wt-btn wt-btn-primary">+ Thêm IP</button>
+                        </form>
+
+                        <div class="wt-table-wrap">
+                            <table class="wt-table">
+                                <thead>
+                                    <tr>
+                                        <th>Địa chỉ IP / Quy tắc</th>
+                                        <th>Ghi chú</th>
+                                        <th>Người thêm</th>
+                                        <th>Thao tác</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${ipWl.ips.length === 0
+                                        ? `<tr><td colspan="4" style="text-align:center;color:var(--wt-text-muted);padding:24px;">Chưa có IP nào trong Whitelist. Hãy thêm IP văn phòng trước khi bật.</td></tr>`
+                                        : ipWl.ips.map((entry, idx) => `
+                                            <tr>
+                                                <td style="font-family:monospace;font-weight:700;">${esc(entry.ip)}</td>
+                                                <td>${esc(entry.label || '—')}</td>
+                                                <td style="font-size:12px;color:var(--wt-text-muted);">${esc(entry.addedBy || '—')}${entry.addedAt ? `<br>${esc(formatDateTimeVN(entry.addedAt))}` : ''}</td>
+                                                <td>
+                                                    <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-ipwl-del="${idx}">🗑 Xóa</button>
+                                                </td>
+                                            </tr>
+                                        `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                ` : `
+                    <div class="wt-card" style="padding:12px 16px;">
+                        <div class="wt-row-between" style="flex-wrap:wrap;gap:10px;">
+                            <input id="um-search-input" class="wt-input" style="max-width:320px;" type="text" placeholder="🔍 Tìm theo tên, nickname, email..." value="${esc(state.userSearch)}">
+                            <div style="font-size:12px;color:var(--wt-text-muted);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                                <span>🟢 Đang trực tuyến: <b>${totalOnlineUsers}</b> người (<b>${totalOnlineDevices}</b> thiết bị)</span>
+                                <span>•</span>
+                                <span>Phân cấp: <b>Admin &gt; Manager &gt; User</b></span>
+                            </div>
                         </div>
                     </div>
-                </div>
 
-                <div class="wt-table-wrap">
-                    <table class="wt-table">
-                        <thead>
-                            <tr>
-                                <th>Thành viên</th>
-                                <th>Email Google</th>
-                                <th>Vai trò</th>
-                                <th>Thao tác</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${filtered.length === 0
-                ? `<tr><td colspan="4" style="text-align:center;color:var(--wt-text-muted);padding:24px;">Không có thành viên nào trong mục này.</td></tr>`
-                : filtered.map((acc) => {
-                    const isSelf = acc.email === state.user.email;
-                    const isGuestAcc = acc.email === 'guest@softwaresupport.net';
-                    // Strict hierarchy: Admin > Manager > User
-                    const canTouch = !isSelf && (callerIsAdmin || !['Admin', 'Manager'].includes(acc.role));
-                    let actions = '';
+                    <div class="wt-table-wrap">
+                        <table class="wt-table">
+                            <thead>
+                                <tr>
+                                    <th>Thành viên</th>
+                                    <th>Email</th>
+                                    <th>Vai trò</th>
+                                    <th>Hoạt động &amp; Thiết bị</th>
+                                    <th>Thao tác</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${filtered.length === 0
+                    ? `<tr><td colspan="5" style="text-align:center;color:var(--wt-text-muted);padding:24px;">Không có thành viên nào trong mục này.</td></tr>`
+                    : filtered.map((acc) => {
+                        const isSelf = acc.email === state.user.email;
+                        const isGuestAcc = acc.email === 'guest@softwaresupport.net';
+                        // Strict hierarchy: Admin > Manager > User
+                        const canTouch = !isSelf && (callerIsAdmin || !['Admin', 'Manager'].includes(acc.role));
+                        let actions = '';
 
-                    const viewAsBtn = (isRealAdmin() && !isSelf)
-                        ? `<button type="button" class="wt-btn wt-btn-sm" data-u-viewas="${acc.id}" title="Xem Web-Tools dưới góc nhìn của ${esc(acc.nickname)}">👁 Xem</button>`
-                        : '';
-                    const guestPwdBtn = (isGuestAcc && !isSelf)
-                        ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-u-guest-pwd="1" title="Đổi mật khẩu đăng nhập tài khoản Guest">🔑 Đổi mật khẩu</button>`
-                        : '';
+                        const viewAsBtn = (isRealAdmin() && !isSelf)
+                            ? `<button type="button" class="wt-btn wt-btn-sm" data-u-viewas="${acc.id}" title="Xem Web-Tools dưới góc nhìn của ${esc(acc.nickname)}">👁 Xem</button>`
+                            : '';
+                        const guestPwdBtn = (isGuestAcc && !isSelf)
+                            ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-u-guest-pwd="1" title="Đổi mật khẩu đăng nhập tài khoản Guest">🔑 Đổi mật khẩu</button>`
+                            : '';
 
-                    if (isSelf) {
-                        actions = `<span style="font-size:12px;color:var(--wt-text-muted);font-style:italic;">Tài khoản của bạn</span>`;
-                    } else if (!canTouch) {
-                        actions = `${viewAsBtn}<span style="font-size:12px;color:var(--wt-text-muted);font-style:italic;">🔒 Chỉ Admin được quản lý</span>`;
-                    } else if (acc.role === 'Pending') {
-                        actions = `
-                                            ${viewAsBtn}
-                                            <button type="button" class="wt-btn wt-btn-sm wt-btn-success" data-u-role="User" data-u-id="${acc.id}">✓ Duyệt User</button>
-                                            ${callerIsAdmin ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-u-role="Manager" data-u-id="${acc.id}">✓ Duyệt Manager</button>` : ''}
-                                            <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">✕ Từ chối</button>
+                        if (isSelf) {
+                            actions = `<span style="font-size:12px;color:var(--wt-text-muted);font-style:italic;">Tài khoản của bạn</span>`;
+                        } else if (!canTouch) {
+                            actions = `${viewAsBtn}<span style="font-size:12px;color:var(--wt-text-muted);font-style:italic;">🔒 Chỉ Admin được quản lý</span>`;
+                        } else if (acc.role === 'Pending') {
+                            actions = `
+                                                ${viewAsBtn}
+                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-success" data-u-role="User" data-u-id="${acc.id}">✓ Duyệt User</button>
+                                                ${callerIsAdmin ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-u-role="Manager" data-u-id="${acc.id}">✓ Duyệt Manager</button>` : ''}
+                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">✕ Từ chối</button>
+                                            `;
+                        } else if (acc.role === 'Inactive') {
+                            actions = `
+                                                ${viewAsBtn}
+                                                ${guestPwdBtn}
+                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-success" data-u-role="User" data-u-id="${acc.id}">Kích hoạt User</button>
+                                                ${callerIsAdmin ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Kích hoạt Manager</button>` : ''}
+                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">🗑 Xóa</button>
+                                            `;
+                        } else {
+                            actions = `
+                                                ${viewAsBtn}
+                                                ${guestPwdBtn}
+                                                ${callerIsAdmin && acc.role !== 'Admin' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Admin" data-u-id="${acc.id}">Lên Admin</button>` : ''}
+                                                ${callerIsAdmin && acc.role !== 'Manager' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Đổi Manager</button>` : ''}
+                                                ${callerIsAdmin && acc.role !== 'User' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="User" data-u-id="${acc.id}">Hạ User</button>` : ''}
+                                                <button type="button" class="wt-btn wt-btn-sm" data-u-role="Inactive" data-u-id="${acc.id}">Tạm ngưng</button>
+                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">🗑 Xóa</button>
+                                            `;
+                        }
+
+                        const accSessions = getSessionsForEmail(acc.email);
+                        const onlineDevices = accSessions.filter(isSessionOnline);
+                        const latestSess = accSessions[0] || null;
+
+                        return `
+                                            <tr>
+                                                <td>
+                                                    <div style="font-weight:700;">${esc(acc.nickname)}</div>
+                                                    <div style="font-size:12px;color:var(--wt-text-muted);">${esc(acc.full_name || '—')}${acc.staff_code ? ` • #${esc(acc.staff_code)}` : ''}</div>
+                                                </td>
+                                                <td style="font-family:monospace;font-size:12.5px;">${esc(acc.email)}</td>
+                                                <td><span class="wt-role-badge role-${esc(acc.role)}">${esc(acc.role)}</span></td>
+                                                <td>
+                                                    <div style="display:flex;flex-direction:column;gap:3px;">
+                                                        <div>
+                                                            <button type="button" class="wt-btn wt-btn-sm" data-u-devices="${acc.id}" style="padding:2px 8px;font-size:11.5px;">
+                                                                ${onlineDevices.length > 0
+                                                                    ? `<span style="color:var(--wt-success);font-weight:700;">🟢 Đang mở (${onlineDevices.length} thiết bị)</span>`
+                                                                    : `<span style="color:var(--wt-text-muted);">⚪ Offline${accSessions.length ? ` (${accSessions.length} TB)` : ''}</span>`}
+                                                            </button>
+                                                        </div>
+                                                        <div style="font-size:11.5px;color:var(--wt-text-muted);" title="${esc(latestSess ? formatDateTimeVN(latestSess.last_seen_at) : '')}">
+                                                            Lần cuối: <b>${esc(latestSess ? formatRelativeTimeVN(latestSess.last_seen_at) : 'Chưa ghi nhận')}</b>
+                                                            ${latestSess?.ip_address ? ` • <span style="font-family:monospace;">${esc(latestSess.ip_address)}</span>` : ''}
+                                                        </div>
+                                                    </div>
+                                                </td>
+                                                <td><div class="wt-row" style="gap:6px;">${actions}</div></td>
+                                            </tr>
                                         `;
-                    } else if (acc.role === 'Inactive') {
-                        actions = `
-                                            ${viewAsBtn}
-                                            ${guestPwdBtn}
-                                            <button type="button" class="wt-btn wt-btn-sm wt-btn-success" data-u-role="User" data-u-id="${acc.id}">Kích hoạt User</button>
-                                            ${callerIsAdmin ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Kích hoạt Manager</button>` : ''}
-                                            <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">🗑 Xóa</button>
-                                        `;
-                    } else {
-                        actions = `
-                                            ${viewAsBtn}
-                                            ${guestPwdBtn}
-                                            ${callerIsAdmin && acc.role !== 'Admin' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Admin" data-u-id="${acc.id}">Lên Admin</button>` : ''}
-                                            ${callerIsAdmin && acc.role !== 'Manager' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Đổi Manager</button>` : ''}
-                                            ${callerIsAdmin && acc.role !== 'User' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="User" data-u-id="${acc.id}">Hạ User</button>` : ''}
-                                            <button type="button" class="wt-btn wt-btn-sm" data-u-role="Inactive" data-u-id="${acc.id}">Tạm ngưng</button>
-                                            <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">🗑 Xóa</button>
-                                        `;
-                    }
-
-                    return `
-                                        <tr>
-                                            <td>
-                                                <div style="font-weight:700;">${esc(acc.nickname)}</div>
-                                                <div style="font-size:12px;color:var(--wt-text-muted);">${esc(acc.full_name || '—')}${acc.staff_code ? ` • #${esc(acc.staff_code)}` : ''}</div>
-                                            </td>
-                                            <td style="font-family:monospace;font-size:12.5px;">${esc(acc.email)}</td>
-                                            <td><span class="wt-role-badge role-${esc(acc.role)}">${esc(acc.role)}</span></td>
-                                            <td><div class="wt-row" style="gap:6px;">${actions}</div></td>
-                                        </tr>
-                                    `;
-                }).join('')}
-                        </tbody>
-                    </table>
-                </div>
+                    }).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                `}
             </div>
         `;
 
         el.querySelectorAll('[data-u-tab]').forEach((b) => {
             b.addEventListener('click', () => {
                 state.userSubtab = b.getAttribute('data-u-tab');
+                if (state.userSubtab === 'ip_whitelist' && !state.myPublicIp) {
+                    global.WebToolAPI.getClientPublicIp(true).then((ip) => {
+                        state.myPublicIp = ip || '';
+                        if (state.activeView === 'users') renderUsersView(el);
+                    }).catch(() => {});
+                }
                 renderUsersView(el);
+            });
+        });
+
+        document.getElementById('um-refresh-sessions')?.addEventListener('click', async () => {
+            try {
+                await reloadUsers();
+                toast('Đã cập nhật danh sách thành viên & thiết bị!', 'success');
+            } catch (err) { toast(err.message, 'error'); }
+        });
+
+        // IP Whitelist bindings
+        document.getElementById('ipwl-enabled-toggle')?.addEventListener('change', async (e) => {
+            const wantEnable = e.target.checked;
+            if (wantEnable && (!ipWl.ips || ipWl.ips.length === 0)) {
+                const ok = await openConfirmDialog({
+                    title: 'Danh sách IP Whitelist đang trống',
+                    message: 'Bạn chưa thêm IP nào vào Whitelist. Nếu bật ngay bây giờ, tất cả tài khoản User sẽ bị chặn cho tới khi bạn thêm IP. Bạn có chắc chắn muốn bật?',
+                    confirmText: 'Vẫn bật',
+                    variant: 'warning'
+                });
+                if (!ok) {
+                    e.target.checked = false;
+                    return;
+                }
+            }
+            try {
+                state.ipWhitelist = await global.WebToolAPI.saveIpWhitelistConfig({
+                    enabled: wantEnable,
+                    ips: ipWl.ips || []
+                });
+                toast(wantEnable ? 'Đã BẬT kiểm tra IP Whitelist cho User!' : 'Đã TẮT kiểm tra IP Whitelist.', 'success');
+                renderUsersView(el);
+            } catch (err) {
+                e.target.checked = !wantEnable;
+                toast(err.message, 'error');
+            }
+        });
+
+        document.getElementById('ipwl-add-my-ip')?.addEventListener('click', async () => {
+            if (!state.myPublicIp) return;
+            const ip = state.myPublicIp.trim();
+            if ((ipWl.ips || []).some((x) => x.ip.toLowerCase() === ip.toLowerCase())) {
+                toast('IP hiện tại của bạn đã có trong Whitelist rồi.', 'info');
+                return;
+            }
+            try {
+                const nextIps = [...(ipWl.ips || []), {
+                    ip,
+                    label: `IP của ${state.user?.nickname || 'Admin'}`,
+                    addedBy: state.user?.email || '',
+                    addedAt: new Date().toISOString()
+                }];
+                state.ipWhitelist = await global.WebToolAPI.saveIpWhitelistConfig({
+                    enabled: Boolean(ipWl.enabled),
+                    ips: nextIps
+                });
+                toast(`Đã thêm ${ip} vào IP Whitelist!`, 'success');
+                renderUsersView(el);
+            } catch (err) { toast(err.message, 'error'); }
+        });
+
+        document.getElementById('ipwl-add-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const ip = (document.getElementById('ipwl-ip-input')?.value || '').trim();
+            const label = (document.getElementById('ipwl-label-input')?.value || '').trim();
+            if (!ip) return;
+            if ((ipWl.ips || []).some((x) => x.ip.toLowerCase() === ip.toLowerCase())) {
+                toast('Địa chỉ IP này đã có trong danh sách.', 'warning');
+                return;
+            }
+            try {
+                const nextIps = [...(ipWl.ips || []), {
+                    ip,
+                    label,
+                    addedBy: state.user?.email || '',
+                    addedAt: new Date().toISOString()
+                }];
+                state.ipWhitelist = await global.WebToolAPI.saveIpWhitelistConfig({
+                    enabled: Boolean(ipWl.enabled),
+                    ips: nextIps
+                });
+                toast(`Đã thêm ${ip} vào IP Whitelist!`, 'success');
+                renderUsersView(el);
+            } catch (err) { toast(err.message, 'error'); }
+        });
+
+        el.querySelectorAll('[data-ipwl-del]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const idx = Number(btn.getAttribute('data-ipwl-del'));
+                const target = (ipWl.ips || [])[idx];
+                if (!target) return;
+                const ok = await openConfirmDialog({
+                    title: 'Xóa IP khỏi Whitelist',
+                    message: `Xóa IP "${target.ip}"${target.label ? ` (${target.label})` : ''} khỏi danh sách cho phép?`,
+                    confirmText: 'Xóa IP',
+                    variant: 'danger'
+                });
+                if (!ok) return;
+                try {
+                    const nextIps = (ipWl.ips || []).filter((_, i) => i !== idx);
+                    state.ipWhitelist = await global.WebToolAPI.saveIpWhitelistConfig({
+                        enabled: Boolean(ipWl.enabled),
+                        ips: nextIps
+                    });
+                    toast(`Đã xóa IP ${target.ip}.`, 'success');
+                    renderUsersView(el);
+                } catch (err) { toast(err.message, 'error'); }
+            });
+        });
+
+        el.querySelectorAll('[data-u-devices]').forEach((b) => {
+            b.addEventListener('click', () => {
+                const uid = b.getAttribute('data-u-devices');
+                const acc = state.usersList.find((x) => String(x.id) === String(uid));
+                if (acc) openUserDevicesModal(acc);
             });
         });
         const sInput = document.getElementById('um-search-input');
@@ -6877,13 +7726,25 @@
 
     async function reloadUsers() {
         if (!isManagerOrAdmin()) return;
-        state.usersList = await global.WebToolAPI.listUsers();
+        const [users, sessions, ipWl] = await Promise.all([
+            global.WebToolAPI.listUsers(),
+            global.WebToolAPI.listUserSessions().catch(() => []),
+            global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] }))
+        ]);
+        state.usersList = users;
+        state.userSessions = sessions;
+        state.ipWhitelist = ipWl;
         updateBadges();
         if (state.activeView === 'users' || state.activeView === 'dashboard') renderActiveView();
     }
 
     async function loadInitialData() {
-        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users] = await Promise.all([
+        // Record initial device heartbeat immediately (non-blocking)
+        global.WebToolAPI.sendHeartbeat().then((hb) => {
+            if (hb && hb.ip) state.myPublicIp = hb.ip;
+        }).catch(() => {});
+
+        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users, sessions, ipWl] = await Promise.all([
             global.WebToolAPI.initMainInterface(),
             global.WebToolAPI.getMoreDocuments(),
             global.WebToolAPI.getDocumentTags(),
@@ -6892,7 +7753,9 @@
             global.WebToolAPI.getRefreshTimestamp(),
             global.WebToolAPI.getPrivateAppConfig().catch(() => ({})),
             isManagerOrAdmin() ? global.WebToolAPI.getAllDocumentRequestsDetailed() : Promise.resolve([]),
-            isManagerOrAdmin() ? global.WebToolAPI.listUsers() : Promise.resolve([])
+            isManagerOrAdmin() ? global.WebToolAPI.listUsers() : Promise.resolve([]),
+            isManagerOrAdmin() ? global.WebToolAPI.listUserSessions().catch(() => []) : Promise.resolve([]),
+            isManagerOrAdmin() ? global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] })) : Promise.resolve({ enabled: false, ips: [] })
         ]);
 
         state.profileLinks = mainRes.profile || [];
@@ -6905,6 +7768,8 @@
         state.privateConfig = privateConfig || {};
         state.docRequests = reqs;
         state.usersList = users;
+        state.userSessions = sessions;
+        state.ipWhitelist = ipWl;
         state.personalSmsList = parsePersonalSms(state.user.personal_sms || '');
         state.favoriteIds = new Set(
             String(state.user.favorite_doc_ids || '')
@@ -6921,6 +7786,9 @@
         updateBadges();
         renderCustomDock();
         renderActiveView();
+
+        // Start personal Onboard notification baseline if user has linked their staff name
+        checkMyOnboardNotifications(true);
     }
 
     function startRealtimeAndTimers() {
@@ -6947,12 +7815,37 @@
             }
         });
 
-        // 60s fallback check for 30-day session expiry + refresh timestamp
+        // 60s heartbeat + IP whitelist check (for User role) + 30-day session expiry + refresh timestamp
         state.pollTimer = setInterval(async () => {
             if (global.WebToolAPI.isSessionExpired()) {
                 if (state.callbacks.onSessionExpired) state.callbacks.onSessionExpired();
                 return;
             }
+            try {
+                const hb = await global.WebToolAPI.sendHeartbeat();
+                if (hb && hb.ip) state.myPublicIp = hb.ip;
+            } catch (_) { }
+            // Re-verify IP Whitelist for User role periodically
+            if (state.realUser && state.realUser.role === 'User') {
+                try {
+                    const ipCheck = await global.WebToolAPI.checkUserIpAllowed(true);
+                    if (!ipCheck.allowed) {
+                        if (state.callbacks.onSessionExpired) state.callbacks.onSessionExpired();
+                        return;
+                    }
+                } catch (_) { }
+            }
+            // Refresh live device sessions when viewing Users tab
+            if (isManagerOrAdmin() && state.activeView === 'users') {
+                try {
+                    state.userSessions = await global.WebToolAPI.listUserSessions();
+                    renderActiveView();
+                } catch (_) { }
+            }
+            // Check personal Onboard appointment reminders & changes every 60s
+            try {
+                await checkMyOnboardNotifications(true);
+            } catch (_) { }
             try {
                 const r = await global.WebToolAPI.getRefreshTimestamp();
                 if (state.lastRefreshTs && r?.refresh && r.refresh !== state.lastRefreshTs) {
@@ -7011,6 +7904,11 @@
             };
         document.addEventListener('keydown', state.keydownHandler);
 
+        state.pagehideHandler = () => {
+            global.WebToolAPI?.markDeviceOffline?.();
+        };
+        global.addEventListener('pagehide', state.pagehideHandler);
+
         try {
             await loadInitialData();
                 startRealtimeAndTimers();
@@ -7028,6 +7926,7 @@
         if (typeof state.unsubTheme === 'function') { state.unsubTheme(); state.unsubTheme = null; }
         if (state.keydownHandler) { document.removeEventListener('keydown', state.keydownHandler); state.keydownHandler = null; }
         if (state.hashchangeHandler) { global.removeEventListener('hashchange', state.hashchangeHandler); state.hashchangeHandler = null; }
+        if (state.pagehideHandler) { global.removeEventListener('pagehide', state.pagehideHandler); state.pagehideHandler = null; }
         if (state.clipFocusHandler) { global.removeEventListener('focus', state.clipFocusHandler); state.clipFocusHandler = null; }
         closeConfirmDialog(false);
         closeModal();
@@ -7041,6 +7940,8 @@
         state.profileLinks = [];
         state.otherLinks = [];
         state.usersList = [];
+        state.userSessions = [];
+        state.ipWhitelist = { enabled: false, ips: [] };
         state.docRequests = [];
         state.privateConfig = {};
         state.onboardAuth = null;
@@ -7048,6 +7949,9 @@
         state.onboardAppointments = [];
         state.onboardLoadedDate = '';
         state.onboardError = '';
+        state.myOnboardAlerts = [];
+        state.onboardAlertSnapshot = null;
+        state.onboardRemindedKeys = new Set();
         state.passcode = '...';
         state.lichTrucSheets = [];
         state.lichTrucRows = [];

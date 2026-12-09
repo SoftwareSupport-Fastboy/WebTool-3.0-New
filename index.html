@@ -169,6 +169,30 @@
                     <button type="button" id="btn-logout-inactive" class="btn-danger-full">Đăng xuất &amp; đổi tài khoản</button>
                 </div>
             </section>
+
+            <!-- 4. IP Blocked Panel (User role outside IP Whitelist) -->
+            <section id="auth-ip-blocked-panel" class="auth-panel hidden-el">
+                <div class="status-icon-circle status-icon-denied">🛡</div>
+                <div class="auth-header" style="margin-bottom: 12px;">
+                    <h1 class="auth-heading">Địa chỉ IP chưa được cấp phép</h1>
+                    <p class="auth-desc">
+                        Tài khoản vai trò <strong>User</strong> chỉ được phép truy cập từ địa chỉ IP nằm trong danh sách Whitelist. Vui lòng gửi IP bên dưới cho Admin hoặc Manager để được thêm vào hệ thống.
+                    </p>
+                </div>
+
+                <div class="auth-info-box">
+                    <div class="auth-info-row"><span>Tài khoản</span><strong id="ipblock-email">—</strong></div>
+                    <div class="auth-info-row"><span>IP hiện tại của bạn</span><strong id="ipblock-ip" style="font-family:monospace;">—</strong></div>
+                </div>
+
+                <div id="ipblock-feedback" class="auth-alert hidden-el"></div>
+
+                <div class="auth-stack">
+                    <button type="button" id="btn-copy-blocked-ip" class="btn-primary-full">📋 Copy địa chỉ IP này</button>
+                    <button type="button" id="btn-recheck-ip" class="btn-secondary-full">🔄 Kiểm tra lại quyền truy cập</button>
+                    <button type="button" id="btn-logout-ipblock" class="btn-danger-full">Đăng xuất &amp; đổi tài khoản</button>
+                </div>
+            </section>
         </main>
 
         <footer class="auth-footer">

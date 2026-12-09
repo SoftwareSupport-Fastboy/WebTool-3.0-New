@@ -69,6 +69,7 @@
         $('auth-login-panel')?.classList.toggle('hidden-el', which !== 'login');
         $('auth-pending-panel')?.classList.toggle('hidden-el', which !== 'pending');
         $('auth-unauth-panel')?.classList.toggle('hidden-el', which !== 'unauth');
+        $('auth-ip-blocked-panel')?.classList.toggle('hidden-el', which !== 'ip_blocked');
 
         const configured = Boolean(global.WebToolAPI && global.WebToolAPI.isConfigured());
         $('auth-config-warning')?.classList.toggle('hidden-el', configured);
@@ -172,7 +173,7 @@
                 const link = document.createElement('link');
                 link.id = 'wt-workspace-css';
                 link.rel = 'stylesheet';
-                link.href = 'app-workspace.css?v=5';
+                link.href = 'app-workspace.css?v=8';
                 document.head.appendChild(link);
             }
 
@@ -185,7 +186,7 @@
             }
             const script = document.createElement('script');
             script.id = 'wt-workspace-js';
-            script.src = 'app-workspace.js?v=8';
+            script.src = 'app-workspace.js?v=19';
             script.onload = () => {
                 workspaceAssetsLoaded = true;
                 resolve();
@@ -238,6 +239,15 @@
                         $('pending-nickname').textContent = u.nickname || '—';
                         $('pending-email').textContent = u.email || email || '—';
                         showAuthPanel('pending');
+                        return;
+                    }
+
+                    if (session.reason === 'ip_blocked') {
+                        const u = session.user || {};
+                        $('ipblock-email').textContent = u.email || email || '—';
+                        $('ipblock-ip').textContent = session.currentIp || 'Không xác định được IP';
+                        showFeedback('ipblock-feedback', 'error', '');
+                        showAuthPanel('ip_blocked');
                         return;
                     }
 
@@ -432,6 +442,21 @@
         $('btn-logout-pending')?.addEventListener('click', handleSignOut);
         $('btn-logout-unauth')?.addEventListener('click', handleSignOut);
         $('btn-logout-inactive')?.addEventListener('click', handleSignOut);
+        $('btn-recheck-ip')?.addEventListener('click', () => syncSession());
+        $('btn-logout-ipblock')?.addEventListener('click', handleSignOut);
+        $('btn-copy-blocked-ip')?.addEventListener('click', async () => {
+            const ipText = ($('ipblock-ip')?.textContent || '').trim();
+            if (!ipText || ipText === '—' || ipText.startsWith('Không xác định')) {
+                showFeedback('ipblock-feedback', 'warning', 'Không có địa chỉ IP để copy.');
+                return;
+            }
+            try {
+                await navigator.clipboard.writeText(ipText);
+                showFeedback('ipblock-feedback', 'success', `Đã copy IP: ${ipText}`);
+            } catch (_) {
+                showFeedback('ipblock-feedback', 'warning', `IP của bạn là: ${ipText} (hãy bôi đen để copy).`);
+            }
+        });
 
         if (global.WebToolAPI && typeof global.WebToolAPI.onAuthStateChange === 'function') {
             global.WebToolAPI.onAuthStateChange((event, supaSession) => {

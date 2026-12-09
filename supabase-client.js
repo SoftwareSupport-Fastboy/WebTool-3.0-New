@@ -18,16 +18,21 @@
         miniAnnouncements: 'wt3_mini_announcements',
         announcements: 'wt3_announcements',
         sharedSms: 'wt3_shared_sms',
-        appSettings: 'wt3_app_settings'
+        appSettings: 'wt3_app_settings',
+        userSessions: 'wt3_user_sessions'
     };
 
     const RPC = {
         approveMoreDocRequest: 'wt3_approve_more_document_request',
         registerAccount: 'wt3_register_account',
-        updateGuestPassword: 'wt3_update_guest_password'
+        updateGuestPassword: 'wt3_update_guest_password',
+        heartbeat: 'wt3_heartbeat',
+        deviceOffline: 'wt3_device_offline',
+        setMemberOnboardStaff: 'wt3_set_member_onboard_staff'
     };
 
     const GUEST_EMAIL = 'guest@softwaresupport.net';
+    const DEVICE_ID_STORAGE_KEY = 'wt4_device_id_v1';
 
     const AUTH_STORAGE_KEY = 'webtool3-supabase-auth';
     const LOGIN_TIMESTAMP_KEY = 'webtool3_auth_login_at';
@@ -80,6 +85,116 @@
 
     let currentUserCache = null;
     let realtimeSeq = 0;
+    let cachedPublicIp = '';
+    let cachedPublicIpAt = 0;
+
+    function getOrCreateDeviceId() {
+        try {
+            let id = global.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+            if (!id) {
+                id = 'dev_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+                global.localStorage.setItem(DEVICE_ID_STORAGE_KEY, id);
+            }
+            return id;
+        } catch (_) {
+            return 'dev_mem_' + Math.random().toString(36).slice(2, 10);
+        }
+    }
+
+    function detectDeviceLabel() {
+        const ua = (global.navigator && global.navigator.userAgent) || '';
+        let browser = 'Browser';
+        if (/Edg\//i.test(ua)) browser = 'Edge';
+        else if (/OPR\//i.test(ua) || /Opera/i.test(ua)) browser = 'Opera';
+        else if (/Chrome\//i.test(ua)) browser = 'Chrome';
+        else if (/Firefox\//i.test(ua)) browser = 'Firefox';
+        else if (/Safari\//i.test(ua)) browser = 'Safari';
+
+        let os = 'Desktop';
+        if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS';
+        else if (/Android/i.test(ua)) os = 'Android';
+        else if (/Windows/i.test(ua)) os = 'Windows';
+        else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
+        else if (/Linux/i.test(ua)) os = 'Linux';
+
+        return `${browser} • ${os}`;
+    }
+
+    async function fetchClientPublicIp(forceRefresh = false) {
+        if (!forceRefresh && cachedPublicIp && Date.now() - cachedPublicIpAt < 45000) {
+            return cachedPublicIp;
+        }
+        const endpoints = [
+            { url: 'https://api.ipify.org?format=json', parse: (d) => d?.ip },
+            { url: 'https://api64.ipify.org?format=json', parse: (d) => d?.ip },
+            { url: 'https://ipwho.is/', parse: (d) => d?.ip }
+        ];
+        for (const ep of endpoints) {
+            try {
+                const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const timer = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
+                const res = await fetch(ep.url, ctrl ? { signal: ctrl.signal } : undefined);
+                if (timer) clearTimeout(timer);
+                if (!res.ok) continue;
+                const json = await res.json();
+                const ip = String(ep.parse(json) || '').trim();
+                if (ip) {
+                    cachedPublicIp = ip;
+                    cachedPublicIpAt = Date.now();
+                    return ip;
+                }
+            } catch (_) {
+                // try next endpoint
+            }
+        }
+        return cachedPublicIp || '';
+    }
+
+    function matchIpRule(clientIp, ruleIp) {
+        const ip = String(clientIp || '').trim().toLowerCase();
+        const rule = String(ruleIp || '').trim().toLowerCase();
+        if (!ip || !rule) return false;
+        if (rule === '*') return true;
+        if (rule.includes('*')) {
+            const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+            try {
+                return new RegExp(`^${escaped}$`, 'i').test(ip);
+            } catch (_) {
+                return false;
+            }
+        }
+        return ip === rule;
+    }
+
+    function normalizeIpWhitelistConfig(rawValue) {
+        const fallback = { enabled: false, ips: [] };
+        if (!rawValue) return fallback;
+        try {
+            const parsed = typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue;
+            if (!parsed || typeof parsed !== 'object') return fallback;
+            const ips = Array.isArray(parsed.ips)
+                ? parsed.ips
+                    .map((item) => {
+                        if (typeof item === 'string') {
+                            return { ip: item.trim(), label: '', addedBy: '', addedAt: '' };
+                        }
+                        if (item && item.ip) {
+                            return {
+                                ip: String(item.ip).trim(),
+                                label: String(item.label || '').trim(),
+                                addedBy: String(item.addedBy || '').trim(),
+                                addedAt: String(item.addedAt || '').trim()
+                            };
+                        }
+                        return null;
+                    })
+                    .filter((x) => x && x.ip)
+                : [];
+            return { enabled: Boolean(parsed.enabled), ips };
+        } catch (_) {
+            return fallback;
+        }
+    }
 
     function requireClient() {
         if (!supabaseClient || !isSupabaseConfigured) {
@@ -260,7 +375,26 @@
             return data || { status: 'ok', message: 'Đã cập nhật mật khẩu cho tài khoản Guest.' };
         },
 
+        async setMemberOnboardStaff(userId, staffId, staffName) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể gán nhân viên.');
+            const client = requireClient();
+            const { data, error } = await client.rpc(RPC.setMemberOnboardStaff, {
+                p_user_id: Number(userId),
+                p_staff_id: String(staffId || '').trim(),
+                p_staff_name: String(staffName || '').trim()
+            });
+            if (error) {
+                throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền gán nhân viên Lịch Onboard.');
+            }
+            return data || { status: 'ok' };
+        },
+
         async signOut() {
+            try {
+                if (supabaseClient && currentUserCache) {
+                    await this.markDeviceOffline();
+                }
+            } catch (_) {}
             currentUserCache = null;
             clearLoginTimestamp();
             if (!supabaseClient) return;
@@ -354,6 +488,23 @@
                     user,
                     configured: true
                 };
+            }
+
+            // IP Whitelist check: ONLY applies to 'User' role; Admin & Manager always bypass
+            if (user.role === 'User') {
+                const ipCheck = await this.checkUserIpAllowed(true);
+                if (!ipCheck.allowed) {
+                    currentUserCache = null;
+                    return {
+                        authenticated: true,
+                        authorized: false,
+                        reason: 'ip_blocked',
+                        currentIp: ipCheck.ip || '',
+                        googleProfile,
+                        user,
+                        configured: true
+                    };
+                }
             }
 
             // Sync Google avatar URL silently if changed
@@ -720,6 +871,107 @@
                 }
             });
             return map;
+        },
+
+        // ====================================================================
+        // IP WHITELIST & ACTIVE DEVICE / LAST-SEEN TRACKING
+        // ====================================================================
+
+        getDeviceId() {
+            return getOrCreateDeviceId();
+        },
+
+        getDeviceLabel() {
+            return detectDeviceLabel();
+        },
+
+        async getClientPublicIp(forceRefresh = false) {
+            return fetchClientPublicIp(forceRefresh);
+        },
+
+        async getIpWhitelistConfig() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.appSettings)
+                .select('value')
+                .eq('key', 'ip_whitelist_config')
+                .maybeSingle();
+
+            if (error || !data || !data.value) {
+                return { enabled: false, ips: [] };
+            }
+            return normalizeIpWhitelistConfig(data.value);
+        },
+
+        async saveIpWhitelistConfig(config) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể chỉnh sửa IP Whitelist.');
+            const client = requireClient();
+            const user = currentUserCache;
+            const normalized = normalizeIpWhitelistConfig(config);
+            const { error } = await client
+                .from(TABLES.appSettings)
+                .upsert({
+                    key: 'ip_whitelist_config',
+                    value: JSON.stringify(normalized),
+                    updated_by_email: user ? user.email : null
+                }, { onConflict: 'key' });
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền cập nhật IP Whitelist.');
+            return normalized;
+        },
+
+        async checkUserIpAllowed(forceRefreshIp = false) {
+            const cfg = await this.getIpWhitelistConfig();
+            if (!cfg.enabled) {
+                return { allowed: true, enabled: false, ip: cachedPublicIp || '' };
+            }
+            const ip = await fetchClientPublicIp(forceRefreshIp);
+            if (!ip) {
+                return { allowed: false, enabled: true, ip: '' };
+            }
+            const matched = cfg.ips.some((entry) => matchIpRule(ip, entry.ip));
+            return { allowed: matched, enabled: true, ip };
+        },
+
+        async sendHeartbeat() {
+            if (previewModeActive || !supabaseClient || !currentUserCache) return;
+            const ip = await fetchClientPublicIp(false);
+            const { error } = await supabaseClient.rpc(RPC.heartbeat, {
+                p_device_id: getOrCreateDeviceId(),
+                p_ip: ip || '',
+                p_device_label: detectDeviceLabel()
+            });
+            if (error) {
+                // Silently ignore if SQL migration not yet applied
+                if (error.code !== 'PGRST202' && error.code !== '42883') {
+                    console.warn('Heartbeat warning:', error.message);
+                }
+            }
+            return { ip };
+        },
+
+        async markDeviceOffline() {
+            if (previewModeActive || !supabaseClient) return;
+            try {
+                await supabaseClient.rpc(RPC.deviceOffline, {
+                    p_device_id: getOrCreateDeviceId()
+                });
+            } catch (_) {}
+        },
+
+        async listUserSessions() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.userSessions)
+                .select('user_email, device_id, device_label, ip_address, is_online, last_seen_at, created_at')
+                .order('last_seen_at', { ascending: false });
+
+            if (error) {
+                // Gracefully return empty if table hasn't been created yet
+                if (error.code === '42P01' || error.code === 'PGRST205') return [];
+                throw mapSupabaseError(error, 'Không thể tải danh sách thiết bị đang hoạt động.');
+            }
+            return data || [];
         },
 
         async getSharedSMS() {
