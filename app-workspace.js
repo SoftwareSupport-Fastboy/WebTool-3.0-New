@@ -6366,12 +6366,16 @@
                 ? `<tr><td colspan="4" style="text-align:center;color:var(--wt-text-muted);padding:24px;">Không có thành viên nào trong mục này.</td></tr>`
                 : filtered.map((acc) => {
                     const isSelf = acc.email === state.user.email;
+                    const isGuestAcc = acc.email === 'guest@softwaresupport.net';
                     // Strict hierarchy: Admin > Manager > User
                     const canTouch = !isSelf && (callerIsAdmin || !['Admin', 'Manager'].includes(acc.role));
                     let actions = '';
 
                     const viewAsBtn = (isRealAdmin() && !isSelf)
                         ? `<button type="button" class="wt-btn wt-btn-sm" data-u-viewas="${acc.id}" title="Xem Web-Tools dưới góc nhìn của ${esc(acc.nickname)}">👁 Xem</button>`
+                        : '';
+                    const guestPwdBtn = (isGuestAcc && !isSelf)
+                        ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-u-guest-pwd="1" title="Đổi mật khẩu đăng nhập tài khoản Guest">🔑 Đổi mật khẩu</button>`
                         : '';
 
                     if (isSelf) {
@@ -6388,6 +6392,7 @@
                     } else if (acc.role === 'Inactive') {
                         actions = `
                                             ${viewAsBtn}
+                                            ${guestPwdBtn}
                                             <button type="button" class="wt-btn wt-btn-sm wt-btn-success" data-u-role="User" data-u-id="${acc.id}">Kích hoạt User</button>
                                             ${callerIsAdmin ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Kích hoạt Manager</button>` : ''}
                                             <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">🗑 Xóa</button>
@@ -6395,6 +6400,7 @@
                     } else {
                         actions = `
                                             ${viewAsBtn}
+                                            ${guestPwdBtn}
                                             ${callerIsAdmin && acc.role !== 'Admin' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Admin" data-u-id="${acc.id}">Lên Admin</button>` : ''}
                                             ${callerIsAdmin && acc.role !== 'Manager' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Đổi Manager</button>` : ''}
                                             ${callerIsAdmin && acc.role !== 'User' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="User" data-u-id="${acc.id}">Hạ User</button>` : ''}
@@ -6451,6 +6457,10 @@
             } catch (err) { toast(err.message, 'error'); }
         });
 
+        el.querySelectorAll('[data-u-guest-pwd]').forEach((b) => {
+            b.addEventListener('click', openGuestPasswordModal);
+        });
+
         el.querySelectorAll('[data-u-viewas]').forEach((b) => {
             b.addEventListener('click', () => {
                 const uid = b.getAttribute('data-u-viewas');
@@ -6499,6 +6509,68 @@
                 } catch (err) { toast(err.message, 'error'); }
             });
         });
+    }
+
+    function openGuestPasswordModal() {
+        openModal(
+            '🔑 Đổi mật khẩu tài khoản Guest',
+            `
+                <form id="wt-guest-pwd-form" class="wt-stack-md">
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tài khoản Guest</label>
+                        <input class="wt-input" value="guest@softwaresupport.net" disabled>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Mật khẩu mới * (tối thiểu 6 ký tự)</label>
+                        <input id="gp-new-pwd" class="wt-input" type="password" minlength="6" maxlength="100" placeholder="Nhập mật khẩu mới..." required>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Xác nhận mật khẩu mới *</label>
+                        <input id="gp-confirm-pwd" class="wt-input" type="password" minlength="6" maxlength="100" placeholder="Nhập lại mật khẩu mới..." required>
+                    </div>
+                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--wt-text-secondary);cursor:pointer;">
+                        <input type="checkbox" id="gp-show-pwd"> Hiện mật khẩu
+                    </label>
+                    <div class="wt-row" style="justify-content:flex-end;">
+                        <button type="button" class="wt-btn" id="gp-cancel">Hủy</button>
+                        <button type="submit" class="wt-btn wt-btn-primary" id="gp-save">💾 Lưu mật khẩu mới</button>
+                    </div>
+                </form>
+            `,
+            () => {
+                document.getElementById('gp-cancel')?.addEventListener('click', closeModal);
+                document.getElementById('gp-show-pwd')?.addEventListener('change', (e) => {
+                    const t = e.target.checked ? 'text' : 'password';
+                    const p1 = document.getElementById('gp-new-pwd');
+                    const p2 = document.getElementById('gp-confirm-pwd');
+                    if (p1) p1.type = t;
+                    if (p2) p2.type = t;
+                });
+                document.getElementById('wt-guest-pwd-form')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const p1 = document.getElementById('gp-new-pwd').value;
+                    const p2 = document.getElementById('gp-confirm-pwd').value;
+                    if (p1.trim().length < 6) {
+                        toast('Mật khẩu mới phải có tối thiểu 6 ký tự.', 'error');
+                        return;
+                    }
+                    if (p1 !== p2) {
+                        toast('Mật khẩu xác nhận không khớp.', 'error');
+                        return;
+                    }
+                    const btn = document.getElementById('gp-save');
+                    if (btn) { btn.disabled = true; btn.textContent = 'Đang lưu...'; }
+                    try {
+                        await global.WebToolAPI.updateGuestPassword(p1);
+                        closeModal();
+                        toast('Đã đổi mật khẩu cho guest@softwaresupport.net thành công!', 'success');
+                    } catch (err) {
+                        toast(err.message || 'Không thể đổi mật khẩu.', 'error');
+                        if (btn) { btn.disabled = false; btn.textContent = '💾 Lưu mật khẩu mới'; }
+                    }
+                });
+            }
+        );
     }
 
     function openAddUserModal() {
@@ -6670,8 +6742,8 @@
                         </div>
                         <div class="wt-grid-2">
                             <div>
-                                <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Họ và tên</label>
-                                <input id="pf-fullname" class="wt-input" value="${esc(u.full_name)}" maxlength="100">
+                                <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Họ và tên *</label>
+                                <input id="pf-fullname" class="wt-input" value="${esc(u.full_name)}" maxlength="100" required>
                             </div>
                             <div>
                                 <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Mã nhân viên</label>

@@ -12,6 +12,9 @@
     let workspaceAssetPromise = null;
     let authSyncPromise = null;
     let mountedUserEmail = null;
+    let secretClickCount = 0;
+    let secretClickLastAt = 0;
+    const GUEST_EMAIL = 'guest@softwaresupport.net';
 
     const $ = (id) => document.getElementById(id);
 
@@ -77,11 +80,75 @@
 
     function switchAuthTab(tab) {
         const isLogin = tab === 'login';
+        $('auth-guest-panel')?.classList.add('hidden-el');
+        document.querySelector('#auth-login-panel .auth-tabs')?.classList.remove('hidden-el');
         $('tab-btn-login')?.classList.toggle('active', isLogin);
         $('tab-btn-register')?.classList.toggle('active', !isLogin);
         $('auth-tab-login')?.classList.toggle('hidden-el', !isLogin);
         $('auth-tab-register')?.classList.toggle('hidden-el', isLogin);
         showFeedback('auth-feedback-box', 'error', '');
+    }
+
+    function openGuestLoginPanel() {
+        document.querySelector('#auth-login-panel .auth-tabs')?.classList.add('hidden-el');
+        $('auth-tab-login')?.classList.add('hidden-el');
+        $('auth-tab-register')?.classList.add('hidden-el');
+        $('auth-guest-panel')?.classList.remove('hidden-el');
+        showFeedback('auth-feedback-box', 'error', '');
+        const emailEl = $('guest-email');
+        if (emailEl) emailEl.focus();
+    }
+
+    function handleSecretTriggerClick() {
+        const now = Date.now();
+        if (now - secretClickLastAt > 2000) {
+            secretClickCount = 0;
+        }
+        secretClickLastAt = now;
+        secretClickCount += 1;
+        if (secretClickCount >= 5) {
+            secretClickCount = 0;
+            const panel = $('auth-guest-panel');
+            if (panel && panel.classList.contains('hidden-el')) {
+                openGuestLoginPanel();
+            } else {
+                switchAuthTab('login');
+            }
+        }
+    }
+
+    async function handleGuestLoginSubmit(e) {
+        e.preventDefault();
+        const email = ($('guest-email')?.value || '').trim().toLowerCase();
+        const password = $('guest-password')?.value || '';
+        const btn = $('btn-guest-signin');
+
+        showFeedback('auth-feedback-box', 'error', '');
+        if (email !== GUEST_EMAIL) {
+            showFeedback('auth-feedback-box', 'error', `Khu vực này chỉ hỗ trợ duy nhất tài khoản ${GUEST_EMAIL}.`);
+            return;
+        }
+        if (!password) {
+            showFeedback('auth-feedback-box', 'error', 'Vui lòng nhập mật khẩu.');
+            return;
+        }
+
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Đang đăng nhập...';
+        }
+        try {
+            await global.WebToolAPI.signInGuestWithPassword(email, password);
+            $('auth-guest-panel')?.reset();
+            await syncSession();
+        } catch (err) {
+            showFeedback('auth-feedback-box', 'error', err.message || 'Không thể đăng nhập.');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = 'Đăng nhập';
+            }
+        }
     }
 
     function destroyPostLoginWorkspace() {
@@ -118,7 +185,7 @@
             }
             const script = document.createElement('script');
             script.id = 'wt-workspace-js';
-            script.src = 'app-workspace.js?v=6';
+            script.src = 'app-workspace.js?v=8';
             script.onload = () => {
                 workspaceAssetsLoaded = true;
                 resolve();
@@ -329,6 +396,7 @@
             await global.WebToolAPI.signOut();
         } finally {
             destroyPostLoginWorkspace();
+            $('auth-guest-panel')?.reset();
             showFeedback('auth-feedback-box', 'error', '');
             switchAuthTab('login');
             showAuthPanel('login');
@@ -350,6 +418,12 @@
 
         $('tab-btn-login')?.addEventListener('click', () => switchAuthTab('login'));
         $('tab-btn-register')?.addEventListener('click', () => switchAuthTab('register'));
+        $('auth-secret-trigger')?.addEventListener('click', handleSecretTriggerClick);
+        $('auth-guest-panel')?.addEventListener('submit', handleGuestLoginSubmit);
+        $('btn-guest-cancel')?.addEventListener('click', () => {
+            $('auth-guest-panel')?.reset();
+            switchAuthTab('login');
+        });
         $('btn-google-signin')?.addEventListener('click', handleGoogleLogin);
         $('auth-tab-register')?.addEventListener('submit', handleRegisterSubmit);
         $('unauth-quick-reg-form')?.addEventListener('submit', handleQuickRegisterSubmit);

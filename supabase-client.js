@@ -23,8 +23,11 @@
 
     const RPC = {
         approveMoreDocRequest: 'wt3_approve_more_document_request',
-        registerAccount: 'wt3_register_account'
+        registerAccount: 'wt3_register_account',
+        updateGuestPassword: 'wt3_update_guest_password'
     };
+
+    const GUEST_EMAIL = 'guest@softwaresupport.net';
 
     const AUTH_STORAGE_KEY = 'webtool3-supabase-auth';
     const LOGIN_TIMESTAMP_KEY = 'webtool3_auth_login_at';
@@ -54,13 +57,13 @@
     function writeLoginTimestamp(ts) {
         try {
             global.localStorage.setItem(LOGIN_TIMESTAMP_KEY, String(ts));
-        } catch (_) {}
+        } catch (_) { }
     }
 
     function clearLoginTimestamp() {
         try {
             global.localStorage.removeItem(LOGIN_TIMESTAMP_KEY);
-        } catch (_) {}
+        } catch (_) { }
     }
 
     let supabaseClient = null;
@@ -215,6 +218,48 @@
             }
         },
 
+        async signInGuestWithPassword(email, password) {
+            const client = requireClient();
+            const cleanedEmail = String(email || '').trim().toLowerCase();
+            const rawPassword = String(password || '');
+            if (cleanedEmail !== GUEST_EMAIL) {
+                throw new Error(`Khu vực này chỉ hỗ trợ duy nhất tài khoản ${GUEST_EMAIL}.`);
+            }
+            if (!rawPassword) {
+                throw new Error('Vui lòng nhập mật khẩu.');
+            }
+            clearLoginTimestamp();
+            const { data, error } = await client.auth.signInWithPassword({
+                email: cleanedEmail,
+                password: rawPassword
+            });
+            if (error) {
+                const msg = String(error.message || '').toLowerCase();
+                if (msg.includes('invalid login credentials') || msg.includes('invalid_credentials')) {
+                    throw new Error('Sai mật khẩu cho tài khoản guest@softwaresupport.net.');
+                }
+                throw mapSupabaseError(error, 'Không thể đăng nhập bằng mật khẩu.');
+            }
+            writeLoginTimestamp(Date.now());
+            return data;
+        },
+
+        async updateGuestPassword(newPassword) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể đổi mật khẩu.');
+            const client = requireClient();
+            const pwd = String(newPassword || '');
+            if (pwd.trim().length < 6) {
+                throw new Error('Mật khẩu mới phải có tối thiểu 6 ký tự.');
+            }
+            const { data, error } = await client.rpc(RPC.updateGuestPassword, {
+                p_new_password: pwd
+            });
+            if (error) {
+                throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền đổi mật khẩu tài khoản Guest.');
+            }
+            return data || { status: 'ok', message: 'Đã cập nhật mật khẩu cho tài khoản Guest.' };
+        },
+
         async signOut() {
             currentUserCache = null;
             clearLoginTimestamp();
@@ -317,7 +362,7 @@
                     .from(TABLES.users)
                     .update({ avatar_url: picture })
                     .eq('id', user.id)
-                    .then(() => {});
+                    .then(() => { });
                 user.avatar_url = picture;
             }
 
@@ -333,7 +378,7 @@
         },
 
         onAuthStateChange(callback) {
-            if (!supabaseClient) return () => {};
+            if (!supabaseClient) return () => { };
             const { data } = supabaseClient.auth.onAuthStateChange((event, session) => {
                 callback(event, session);
             });
@@ -368,7 +413,11 @@
                 if (!c) throw new Error('Nickname không được để trống.');
                 body.nickname = c;
             }
-            if (full_name !== undefined) body.full_name = String(full_name).trim();
+            if (full_name !== undefined) {
+                const f = String(full_name).trim();
+                if (!f) throw new Error('Họ và tên không được để trống.');
+                body.full_name = f;
+            }
             if (staff_code !== undefined) body.staff_code = String(staff_code).trim();
 
             const { data, error } = await client
@@ -1082,7 +1131,7 @@
             onAnnouncementsChanged,
             onUsersChanged
         } = {}) {
-            if (!supabaseClient) return () => {};
+            if (!supabaseClient) return () => { };
             const channelName = `webtool4-realtime-${++realtimeSeq}`;
             let channel = supabaseClient.channel(channelName);
 
@@ -1145,7 +1194,7 @@
             return () => {
                 try {
                     supabaseClient.removeChannel(channel);
-                } catch (_) {}
+                } catch (_) { }
             };
         }
     };

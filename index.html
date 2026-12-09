@@ -41,7 +41,7 @@
             <section id="auth-login-panel" class="auth-panel">
                 <div class="auth-header">
                     <img src="image/logo icon/Logo192.jpg" alt="Web-Tools Logo" class="auth-logo-lg">
-                    <div><span class="auth-pill">Fastboy • Software Support</span></div>
+                    <div><span id="auth-secret-trigger" class="auth-pill">Fastboy • Software Support</span></div>
                     <h1 class="auth-heading">Không gian làm việc Web-Tools</h1>
                     <p class="auth-desc">Đăng nhập bằng tài khoản Google hoặc gửi đăng ký thành viên mới để chờ duyệt.</p>
                 </div>
@@ -75,6 +75,22 @@
                         <div>Chỉ tài khoản đã được Admin / Manager phê duyệt mới có thể truy cập.</div>
                     </div>
                 </div>
+
+                <!-- Hidden Guest Login (triggered by 5 consecutive clicks on Fastboy • Software Support) -->
+                <form id="auth-guest-panel" class="hidden-el" novalidate>
+                    <div class="auth-field">
+                        <label for="guest-email">Email *</label>
+                        <input id="guest-email" type="email" placeholder="Nhập email..." autocomplete="username" maxlength="120" required>
+                    </div>
+                    <div class="auth-field">
+                        <label for="guest-password">Mật khẩu *</label>
+                        <input id="guest-password" type="password" placeholder="Nhập mật khẩu..." autocomplete="current-password" maxlength="100" required>
+                    </div>
+                    <div class="auth-stack">
+                        <button type="submit" id="btn-guest-signin" class="btn-primary-full">Đăng nhập</button>
+                        <button type="button" id="btn-guest-cancel" class="btn-secondary-full">Quay lại</button>
+                    </div>
+                </form>
 
                 <!-- Tab 2: New Member Self-Registration -->
                 <form id="auth-tab-register" class="hidden-el" novalidate>
