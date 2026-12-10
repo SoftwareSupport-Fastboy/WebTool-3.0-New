@@ -171,6 +171,7 @@
         onboardFetchTab: 'history', // 'history' | 'by_user'
         onboardFetchUserFilter: '', // '' = all users; lowercase email = single user
         onboardFetchRenderLimit: 200,
+        onboardIntervalDraft: null, // unsaved preset/input value while user is picking a new interval
         onboardMonitorOpen: true,
         onboardMonitorCollapsed: false,
         passcode: '...',
@@ -6504,7 +6505,7 @@
             document.querySelectorAll('[data-ob-staff-win]').forEach((badge) => {
                 const emailKey = badge.getAttribute('data-ob-staff-win');
                 const found = staffRows.find((s) => (s.email || s.name) === emailKey);
-                badge.textContent = `${found ? found.inWindow : 0} / ${winLbl}`;
+                badge.textContent = `${found ? found.inWindow : 0} lần fetch / ${winLbl}`;
             });
         }
     }
@@ -6561,12 +6562,18 @@
                 : 'Đang áp dụng mặc định cho toàn bộ user';
         }
 
+        const displaySelectedSec = state.onboardIntervalDraft !== null ? state.onboardIntervalDraft : sec;
         if (inp && document.activeElement !== inp) {
-            inp.value = String(sec);
+            inp.value = String(displaySelectedSec);
         }
         box.querySelectorAll('[data-ob-mon-preset]').forEach((b) => {
-            b.classList.toggle('wt-btn-primary', Number(b.getAttribute('data-ob-mon-preset')) === sec);
+            b.classList.toggle('wt-btn-primary', Number(b.getAttribute('data-ob-mon-preset')) === displaySelectedSec);
         });
+        const saveBtnEl = box.querySelector('#wt-ob-mon-save-interval');
+        if (saveBtnEl && !saveBtnEl.disabled) {
+            const isDirty = state.onboardIntervalDraft !== null && state.onboardIntervalDraft !== sec;
+            saveBtnEl.textContent = isDirty ? '💾 Lưu tất cả *' : '💾 Lưu tất cả';
+        }
 
         box.querySelectorAll('[data-ob-mon-tab]').forEach((b) => {
             b.classList.toggle('active', b.getAttribute('data-ob-mon-tab') === state.onboardFetchTab);
@@ -6616,7 +6623,7 @@
                                 <div class="wt-ob-mon-staff-top">
                                     <span class="wt-ob-mon-idx">#${idx + 1}</span>
                                     <span class="wt-ob-mon-staff-name">${esc(st.name)}</span>
-                                    <span class="wt-ob-mon-staff-win" data-ob-staff-win="${esc(staffKey)}">${st.inWindow} / ${esc(winLbl)}</span>
+                                    <span class="wt-ob-mon-staff-win" data-ob-staff-win="${esc(staffKey)}">${st.inWindow} lần fetch / ${esc(winLbl)}</span>
                                     <span class="wt-ob-mon-staff-total">${st.total} lượt</span>
                                 </div>
                                 <div class="wt-ob-mon-staff-sub">
@@ -6867,19 +6874,29 @@
             });
         });
 
-        // Presets populate input & immediately update rolling-window stat box
+        // Presets populate input & immediately update rolling-window stat box (preserved until Save)
         box.querySelectorAll('[data-ob-mon-preset]').forEach((b) => {
             b.addEventListener('click', () => {
                 const val = Number(b.getAttribute('data-ob-mon-preset'));
+                state.onboardIntervalDraft = val;
                 const inp = box.querySelector('#wt-ob-mon-interval-input');
                 if (inp) inp.value = String(val);
-                box.querySelectorAll('[data-ob-mon-preset]').forEach((x) => x.classList.toggle('wt-btn-primary', x === b));
-                updateOnboardMonCountdownText();
+                updateOnboardFetchMonitorUI();
                 scheduleOnboardSummaryRefresh(250);
             });
         });
 
-        box.querySelector('#wt-ob-mon-interval-input')?.addEventListener('input', () => {
+        box.querySelector('#wt-ob-mon-interval-input')?.addEventListener('input', (e) => {
+            const v = Number(e.target.value);
+            state.onboardIntervalDraft = e.target.value.trim() === '' || !Number.isFinite(v) ? null : v;
+            const curSec = Number(state.onboardFetchConfig?.intervalSeconds) || 0;
+            box.querySelectorAll('[data-ob-mon-preset]').forEach((x) => {
+                x.classList.toggle('wt-btn-primary', Number(x.getAttribute('data-ob-mon-preset')) === v);
+            });
+            const saveBtnEl = box.querySelector('#wt-ob-mon-save-interval');
+            if (saveBtnEl && !saveBtnEl.disabled) {
+                saveBtnEl.textContent = (state.onboardIntervalDraft !== null && state.onboardIntervalDraft !== curSec) ? '💾 Lưu tất cả *' : '💾 Lưu tất cả';
+            }
             updateOnboardMonCountdownText();
             scheduleOnboardSummaryRefresh(450);
         });
@@ -6897,6 +6914,7 @@
             try {
                 const saved = await global.WebToolAPI.setOnboardFetchConfig(rawVal);
                 state.onboardFetchConfig = saved;
+                state.onboardIntervalDraft = null;
                 startOnboardAutoFetchTimer();
                 updateOnboardFetchMonitorUI();
                 toast(
@@ -11825,6 +11843,7 @@
                 if (!newCfg) return;
                 const prevSec = state.onboardFetchConfig?.intervalSeconds;
                 state.onboardFetchConfig = newCfg;
+                state.onboardIntervalDraft = null;
                 startOnboardAutoFetchTimer();
                 updateOnboardFetchMonitorUI();
                 if (prevSec !== undefined && prevSec !== newCfg.intervalSeconds) {
@@ -11998,6 +12017,7 @@
             state.onboardFetchServerSummary = null;
             state.onboardFetchHasMore = false;
             state.onboardFetchUserFilter = '';
+            state.onboardIntervalDraft = null;
             try { sessionStorage.removeItem(ONBOARD_AUTH_SESSION_KEY); } catch (_) { }
             removeOnboardFetchMonitor();
             if (typeof state.unsubRealtime === 'function') { state.unsubRealtime(); state.unsubRealtime = null; }
