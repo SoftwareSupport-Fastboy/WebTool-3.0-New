@@ -164,11 +164,13 @@
         onboardNextFetchAt: 0,
         onboardMonCountdownTimer: null,
         onboardFetchStats: null,
+        onboardFetchServerSummary: null, // { total, inWindow, windowSeconds, byUser: [] } from RPC over up to 10,000 rows
+        onboardFetchHasMore: false,
         onboardFetchTableReady: false,
         onboardFetchTableMissing: false,
         onboardFetchTab: 'history', // 'history' | 'by_user'
         onboardFetchUserFilter: '', // '' = all users; lowercase email = single user
-        onboardFetchRenderLimit: 150,
+        onboardFetchRenderLimit: 200,
         onboardMonitorOpen: true,
         onboardMonitorCollapsed: false,
         passcode: '...',
@@ -6039,7 +6041,9 @@
 
     const ONBOARD_FETCH_LOG_STORAGE_KEY = 'wt4_onboard_fetch_log_v1';
     const ONBOARD_MON_POS_STORAGE_KEY = 'wt4_onboard_mon_pos_v1';
-    const ONBOARD_FETCH_HISTORY_MAX = 1000;
+    const ONBOARD_AUTH_SESSION_KEY = 'wt4_onboard_auth_v1';
+    const ONBOARD_FETCH_HISTORY_MAX = 10000;
+    const ONBOARD_FETCH_PAGE_SIZE = 200;
 
     function normalizeDbOnboardFetchRow(row) {
         if (!row) return null;
@@ -6068,7 +6072,7 @@
         const myEmail = String(state.realUser?.email || state.user?.email || '').trim().toLowerCase();
         const myName = String(state.realUser?.nickname || state.realUser?.full_name || state.user?.nickname || myEmail || 'Bạn').trim();
         const history = Array.isArray(saved?.history)
-            ? saved.history.slice(0, ONBOARD_FETCH_HISTORY_MAX).map((h) => ({
+            ? saved.history.slice(0, ONBOARD_FETCH_PAGE_SIZE).map((h) => ({
                 ...h,
                 userEmail: String(h.userEmail || myEmail).trim().toLowerCase(),
                 userName: String(h.userName || myName).trim()
@@ -6088,7 +6092,7 @@
     function persistOnboardFetchStats() {
         if (state.onboardFetchTableReady) return; // DB is source of truth once wt3_onboard_fetch_logs exists
         const stats = getOnboardFetchStats();
-        stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+        stats.history = stats.history.slice(0, ONBOARD_FETCH_PAGE_SIZE);
         try {
             localStorage.setItem(ONBOARD_FETCH_LOG_STORAGE_KEY, JSON.stringify({
                 totalCount: stats.totalCount,
@@ -6097,30 +6101,76 @@
         } catch (_) { }
     }
 
+    let summaryRefreshTimer = null;
+    function scheduleOnboardSummaryRefresh(delayMs = 500) {
+        if (!isManagerOrAdmin() || !state.onboardFetchTableReady) return;
+        if (summaryRefreshTimer) clearTimeout(summaryRefreshTimer);
+        summaryRefreshTimer = setTimeout(async () => {
+            summaryRefreshTimer = null;
+            try {
+                const winSec = getActiveMonitorWindowSec();
+                const res = await global.WebToolAPI.getOnboardFetchSummary(winSec);
+                if (res.supported && res.summary) {
+                    state.onboardFetchServerSummary = res.summary;
+                    updateOnboardFetchMonitorUI();
+                    const badgeEl = document.getElementById('ob-monitor-btn-badge');
+                    if (badgeEl) badgeEl.textContent = String(res.summary.total);
+                }
+            } catch (_) { }
+        }, delayMs);
+    }
+
     async function loadTeamOnboardFetchLogs(force = false) {
         if (!isManagerOrAdmin()) return;
         try {
-            const res = await global.WebToolAPI.getOnboardFetchLogs(ONBOARD_FETCH_HISTORY_MAX);
-            if (res.missingTable) {
+            const winSec = getActiveMonitorWindowSec();
+            const [logsRes, sumRes] = await Promise.all([
+                global.WebToolAPI.getOnboardFetchLogs(ONBOARD_FETCH_PAGE_SIZE, 0, state.onboardFetchUserFilter),
+                global.WebToolAPI.getOnboardFetchSummary(winSec).catch(() => ({ supported: false, summary: null }))
+            ]);
+            if (logsRes.missingTable) {
                 state.onboardFetchTableReady = false;
                 state.onboardFetchTableMissing = true;
+                state.onboardFetchServerSummary = null;
                 updateOnboardFetchMonitorUI();
                 return;
             }
             const prevSessionCount = state.onboardFetchStats?.sessionCount || 0;
-            const rows = (res.rows || []).map(normalizeDbOnboardFetchRow).filter(Boolean).slice(0, ONBOARD_FETCH_HISTORY_MAX);
+            const rows = (logsRes.rows || []).map(normalizeDbOnboardFetchRow).filter(Boolean);
             state.onboardFetchTableReady = true;
             state.onboardFetchTableMissing = false;
+            state.onboardFetchHasMore = Boolean(logsRes.hasMore);
+            state.onboardFetchServerSummary = sumRes?.supported ? sumRes.summary : null;
+            const totalCount = state.onboardFetchServerSummary ? state.onboardFetchServerSummary.total : rows.length;
             state.onboardFetchStats = {
-                totalCount: rows.length,
+                totalCount,
                 sessionCount: prevSessionCount,
                 history: rows
             };
             updateOnboardFetchMonitorUI();
             const badgeEl = document.getElementById('ob-monitor-btn-badge');
-            if (badgeEl) badgeEl.textContent = String(rows.length);
+            if (badgeEl) badgeEl.textContent = String(totalCount);
         } catch (err) {
             if (force) toast(err.message || 'Không thể tải lịch sử fetch API.', 'error');
+        }
+    }
+
+    async function loadMoreTeamOnboardFetchLogs() {
+        if (!isManagerOrAdmin() || !state.onboardFetchTableReady) return;
+        const stats = getOnboardFetchStats();
+        const offset = stats.history.length;
+        try {
+            const res = await global.WebToolAPI.getOnboardFetchLogs(ONBOARD_FETCH_PAGE_SIZE, offset, state.onboardFetchUserFilter);
+            const nextRows = (res.rows || []).map(normalizeDbOnboardFetchRow).filter(Boolean);
+            const existingIds = new Set(stats.history.map((h) => h.dbId).filter(Boolean));
+            nextRows.forEach((r) => {
+                if (!r.dbId || !existingIds.has(r.dbId)) stats.history.push(r);
+            });
+            state.onboardFetchHasMore = Boolean(res.hasMore) && stats.history.length < ONBOARD_FETCH_HISTORY_MAX;
+            state.onboardFetchRenderLimit = Math.max(state.onboardFetchRenderLimit, stats.history.length);
+            updateOnboardFetchMonitorUI();
+        } catch (err) {
+            toast(err.message || 'Không thể tải thêm lịch sử fetch.', 'error');
         }
     }
 
@@ -6145,19 +6195,43 @@
             h.endpoint === item.endpoint &&
             Math.abs((Date.parse(h.at) || 0) - itemTs) <= 15000
         );
+        const matchesFilter = !state.onboardFetchUserFilter || item.userEmail === state.onboardFetchUserFilter;
         if (optIdx >= 0) {
             stats.history[optIdx] = item;
         } else {
-            stats.history.unshift(item);
+            if (matchesFilter) {
+                stats.history.unshift(item);
+                if (stats.history.length > ONBOARD_FETCH_HISTORY_MAX) {
+                    stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+                }
+            }
             stats.sessionCount += 1;
-            if (stats.history.length > ONBOARD_FETCH_HISTORY_MAX) {
-                stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+            if (state.onboardFetchServerSummary) {
+                state.onboardFetchServerSummary.total = Math.min(ONBOARD_FETCH_HISTORY_MAX, (state.onboardFetchServerSummary.total || 0) + 1);
+                const list = state.onboardFetchServerSummary.byUser || [];
+                const uRec = list.find((u) => String(u.email || '').toLowerCase() === item.userEmail);
+                if (uRec) {
+                    uRec.total = (Number(uRec.total) || 0) + 1;
+                    uRec.inWindow = (Number(uRec.inWindow) || 0) + 1;
+                    uRec.lastAt = item.at;
+                } else {
+                    list.push({
+                        email: item.userEmail,
+                        name: item.userName,
+                        total: 1,
+                        inWindow: 1,
+                        lastAt: item.at
+                    });
+                }
             }
         }
-        stats.totalCount = stats.history.length;
+        stats.totalCount = state.onboardFetchServerSummary
+            ? state.onboardFetchServerSummary.total
+            : stats.history.length;
         updateOnboardFetchMonitorUI();
         const badgeEl = document.getElementById('ob-monitor-btn-badge');
-        if (badgeEl) badgeEl.textContent = String(stats.history.length);
+        if (badgeEl) badgeEl.textContent = String(stats.totalCount);
+        scheduleOnboardSummaryRefresh(1500);
     }
 
     function describeOnboardEndpoint(path) {
@@ -6189,31 +6263,48 @@
             durationMs: cleanDur
         }).catch(() => { });
 
-        // 2. Update local/optimistic view immediately
+        // 2. Update local/optimistic view immediately (always mark isOptimistic so Realtime INSERT replaces instead of duplicating)
         const stats = getOnboardFetchStats();
+        const matchesFilter = !state.onboardFetchUserFilter || myEmail === state.onboardFetchUserFilter;
         stats.sessionCount += 1;
-        stats.history.unshift({
-            id: Date.now() + Math.random(),
-            dbId: null,
-            at: new Date().toISOString(),
-            userEmail: myEmail,
-            userName: myName,
-            source,
-            endpoint: String(endpoint || ''),
-            label: cleanLabel,
-            status: Number(status) || 0,
-            ok: Boolean(ok),
-            durationMs: cleanDur,
-            isOptimistic: Boolean(state.onboardFetchTableReady)
-        });
-        if (stats.history.length > ONBOARD_FETCH_HISTORY_MAX) {
-            stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+        if (matchesFilter) {
+            stats.history.unshift({
+                id: Date.now() + Math.random(),
+                dbId: null,
+                at: new Date().toISOString(),
+                userEmail: myEmail,
+                userName: myName,
+                source,
+                endpoint: String(endpoint || ''),
+                label: cleanLabel,
+                status: Number(status) || 0,
+                ok: Boolean(ok),
+                durationMs: cleanDur,
+                isOptimistic: true
+            });
+            if (stats.history.length > ONBOARD_FETCH_HISTORY_MAX) {
+                stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+            }
         }
-        stats.totalCount = state.onboardFetchTableReady ? stats.history.length : (stats.totalCount + 1);
+        if (state.onboardFetchServerSummary) {
+            state.onboardFetchServerSummary.total = Math.min(ONBOARD_FETCH_HISTORY_MAX, (state.onboardFetchServerSummary.total || 0) + 1);
+            const list = state.onboardFetchServerSummary.byUser || [];
+            const uRec = list.find((u) => String(u.email || '').toLowerCase() === myEmail);
+            if (uRec) {
+                uRec.total = (Number(uRec.total) || 0) + 1;
+                uRec.inWindow = (Number(uRec.inWindow) || 0) + 1;
+                uRec.lastAt = new Date().toISOString();
+            } else if (myEmail) {
+                list.push({ email: myEmail, name: myName, total: 1, inWindow: 1, lastAt: new Date().toISOString() });
+            }
+            stats.totalCount = state.onboardFetchServerSummary.total;
+        } else {
+            stats.totalCount = state.onboardFetchTableReady ? stats.history.length : (stats.totalCount + 1);
+        }
         persistOnboardFetchStats();
         updateOnboardFetchMonitorUI();
         const badgeEl = document.getElementById('ob-monitor-btn-badge');
-        if (badgeEl) badgeEl.textContent = String(state.onboardFetchTableReady ? stats.history.length : stats.sessionCount);
+        if (badgeEl) badgeEl.textContent = String(state.onboardFetchTableReady ? stats.totalCount : stats.sessionCount);
     }
 
     async function clearOnboardFetchHistory() {
@@ -6221,8 +6312,12 @@
             await global.WebToolAPI.clearOnboardFetchLogs();
         }
         state.onboardFetchStats = { totalCount: 0, sessionCount: 0, history: [] };
+        state.onboardFetchServerSummary = state.onboardFetchServerSummary
+            ? { total: 0, inWindow: 0, windowSeconds: getActiveMonitorWindowSec(), byUser: [] }
+            : null;
+        state.onboardFetchHasMore = false;
         state.onboardFetchUserFilter = '';
-        state.onboardFetchRenderLimit = 150;
+        state.onboardFetchRenderLimit = ONBOARD_FETCH_PAGE_SIZE;
         try { localStorage.removeItem(ONBOARD_FETCH_LOG_STORAGE_KEY); } catch (_) { }
         updateOnboardFetchMonitorUI();
         const badgeEl = document.getElementById('ob-monitor-btn-badge');
@@ -6296,21 +6391,64 @@
     function countOnboardFetchesInWindow(windowSec, userEmailFilter = '') {
         const stats = getOnboardFetchStats();
         const cutoff = Date.now() - Math.max(1, windowSec) * 1000;
-        let count = 0;
+        let localCount = 0;
         for (const item of stats.history) {
             const ts = Date.parse(item.at);
             if (!Number.isFinite(ts)) continue;
             if (ts < cutoff) break; // history is newest-first
             if (userEmailFilter && item.userEmail !== userEmailFilter) continue;
-            count++;
+            localCount++;
         }
-        return count;
+        // If loaded history page ended before cutoff (very busy team), use server RPC's exact window count
+        const oldestLoadedTs = stats.history.length > 0 ? Date.parse(stats.history[stats.history.length - 1].at) : 0;
+        const pageTruncatedWindow = state.onboardFetchHasMore && oldestLoadedTs >= cutoff;
+        if (pageTruncatedWindow && state.onboardFetchServerSummary && Number(state.onboardFetchServerSummary.windowSeconds) === Number(windowSec)) {
+            if (!userEmailFilter) {
+                return Math.max(localCount, Number(state.onboardFetchServerSummary.inWindow) || 0);
+            }
+            const uRec = (state.onboardFetchServerSummary.byUser || []).find((u) => String(u.email || '').toLowerCase() === userEmailFilter);
+            if (uRec) return Math.max(localCount, Number(uRec.inWindow) || 0);
+        }
+        return localCount;
     }
 
     function buildPerStaffFetchSummary(windowSec) {
         const stats = getOnboardFetchStats();
         const cutoff = Date.now() - Math.max(1, windowSec) * 1000;
+        const localWinByEmail = new Map();
         const byUser = new Map();
+
+        // Seed exact total counts from server RPC (covers all up to 10,000 rows)
+        if (state.onboardFetchServerSummary && Array.isArray(state.onboardFetchServerSummary.byUser)) {
+            const rpcMatchesWin = Number(state.onboardFetchServerSummary.windowSeconds) === Number(windowSec);
+            state.onboardFetchServerSummary.byUser.forEach((u) => {
+                const email = String(u.email || '').trim().toLowerCase();
+                const key = email || String(u.name || 'unknown');
+                byUser.set(key, {
+                    email,
+                    name: String(u.name || email || 'Ẩn danh').trim(),
+                    total: Number(u.total) || 0,
+                    inWindow: rpcMatchesWin ? (Number(u.inWindow) || 0) : 0,
+                    lastAt: u.lastAt || ''
+                });
+            });
+            // Overlay accurate live rolling-window count from loaded recent history
+            for (const item of stats.history) {
+                const ts = Date.parse(item.at);
+                if (!Number.isFinite(ts) || ts < cutoff) break;
+                const key = item.userEmail || item.userName || 'unknown';
+                localWinByEmail.set(key, (localWinByEmail.get(key) || 0) + 1);
+            }
+            byUser.forEach((rec, key) => {
+                if (localWinByEmail.has(key)) {
+                    rec.inWindow = Math.max(rec.inWindow, localWinByEmail.get(key));
+                } else if (!rpcMatchesWin) {
+                    rec.inWindow = 0;
+                }
+            });
+            return Array.from(byUser.values()).sort((a, b) => (b.inWindow - a.inWindow) || (b.total - a.total) || a.name.localeCompare(b.name, 'vi'));
+        }
+
         for (const item of stats.history) {
             const key = item.userEmail || item.userName || 'unknown';
             if (!byUser.has(key)) {
@@ -6393,13 +6531,17 @@
         const noticeEl = box.querySelector('#wt-ob-mon-db-notice');
         const inp = box.querySelector('#wt-ob-mon-interval-input');
 
-        if (totalEl) totalEl.textContent = `${stats.history.length}`;
-        if (totalLblEl) totalLblEl.textContent = state.onboardFetchTableReady ? `Toàn team (/${ONBOARD_FETCH_HISTORY_MAX})` : `Máy này (/${ONBOARD_FETCH_HISTORY_MAX})`;
+        const totalDisplayed = state.onboardFetchServerSummary
+            ? state.onboardFetchServerSummary.total
+            : stats.history.length;
+        const maxLabel = ONBOARD_FETCH_HISTORY_MAX.toLocaleString('vi-VN');
+        if (totalEl) totalEl.textContent = totalDisplayed.toLocaleString('vi-VN');
+        if (totalLblEl) totalLblEl.textContent = state.onboardFetchTableReady ? `Toàn team (/${maxLabel})` : `Máy này (/${maxLabel})`;
         if (staffCntEl) staffCntEl.textContent = `${staffSummary.length} NV`;
         if (intervalEl) intervalEl.textContent = formatOnboardIntervalLabel(sec);
-        if (histCountEl) histCountEl.textContent = `${stats.history.length}/${ONBOARD_FETCH_HISTORY_MAX}`;
+        if (histCountEl) histCountEl.textContent = `${totalDisplayed}/${maxLabel}`;
         if (staffTabCntEl) staffTabCntEl.textContent = String(staffSummary.length);
-        if (pillSumEl) pillSumEl.textContent = `${stats.history.length} lượt • ${staffSummary.length} NV`;
+        if (pillSumEl) pillSumEl.textContent = `${totalDisplayed} lượt • ${staffSummary.length} NV`;
 
         if (noticeEl) {
             if (state.onboardFetchTableMissing) {
@@ -6443,8 +6585,9 @@
                 `;
                 filterBar.querySelector('#wt-ob-mon-clear-user-filter')?.addEventListener('click', () => {
                     state.onboardFetchUserFilter = '';
-                    state.onboardFetchRenderLimit = 150;
-                    updateOnboardFetchMonitorUI();
+                    state.onboardFetchRenderLimit = ONBOARD_FETCH_PAGE_SIZE;
+                    if (state.onboardFetchTableReady) loadTeamOnboardFetchLogs(false);
+                    else updateOnboardFetchMonitorUI();
                 });
             } else {
                 filterBar.classList.add('hidden-el');
@@ -6489,8 +6632,9 @@
                             if (!email) return;
                             state.onboardFetchUserFilter = email;
                             state.onboardFetchTab = 'history';
-                            state.onboardFetchRenderLimit = 150;
-                            updateOnboardFetchMonitorUI();
+                            state.onboardFetchRenderLimit = ONBOARD_FETCH_PAGE_SIZE;
+                            if (state.onboardFetchTableReady) loadTeamOnboardFetchLogs(false);
+                            else updateOnboardFetchMonitorUI();
                         });
                     });
                 }
@@ -6523,11 +6667,18 @@
                     }).join('');
                     const moreHtml = filteredHistory.length > slice.length
                         ? `<button type="button" id="wt-ob-mon-show-more" class="wt-btn wt-btn-sm" style="margin-top:4px;width:100%;font-size:11px;padding:4px 8px;">Xem thêm (${slice.length}/${filteredHistory.length})</button>`
-                        : '';
+                        : (state.onboardFetchTableReady && state.onboardFetchHasMore
+                            ? `<button type="button" id="wt-ob-mon-load-more-db" class="wt-btn wt-btn-sm" style="margin-top:4px;width:100%;font-size:11px;padding:4px 8px;">⬇ Tải thêm từ Supabase (đã hiện ${slice.length})</button>`
+                            : '');
                     listEl.innerHTML = rowsHtml + moreHtml;
                     listEl.querySelector('#wt-ob-mon-show-more')?.addEventListener('click', () => {
-                        state.onboardFetchRenderLimit = renderCap + 200;
+                        state.onboardFetchRenderLimit = renderCap + ONBOARD_FETCH_PAGE_SIZE;
                         updateOnboardFetchMonitorUI();
+                    });
+                    listEl.querySelector('#wt-ob-mon-load-more-db')?.addEventListener('click', async (ev) => {
+                        const b = ev.currentTarget;
+                        if (b) { b.disabled = true; b.textContent = 'Đang tải...'; }
+                        await loadMoreTeamOnboardFetchLogs();
                     });
                 }
             }
@@ -6724,11 +6875,13 @@
                 if (inp) inp.value = String(val);
                 box.querySelectorAll('[data-ob-mon-preset]').forEach((x) => x.classList.toggle('wt-btn-primary', x === b));
                 updateOnboardMonCountdownText();
+                scheduleOnboardSummaryRefresh(250);
             });
         });
 
         box.querySelector('#wt-ob-mon-interval-input')?.addEventListener('input', () => {
             updateOnboardMonCountdownText();
+            scheduleOnboardSummaryRefresh(450);
         });
 
         // Save global fetch interval to Supabase wt3_app_settings (applies to ALL users via Realtime)
@@ -6826,15 +6979,27 @@
     let onboardAuthInFlight = null;
 
     async function ensureOnboardAuth(forceRelogin = false) {
-        if (!forceRelogin && state.onboardAuth && state.onboardAuth.token) {
-            return state.onboardAuth;
-        }
-        if (!forceRelogin && onboardAuthInFlight) {
-            return onboardAuthInFlight;
-        }
         const cfg = getOnboardApiConfig();
         if (!cfg) {
             throw new Error('Chưa cấu hình onboard_api_config trong bảng wt3_app_settings trên Supabase.');
+        }
+        if (!forceRelogin && state.onboardAuth && state.onboardAuth.token) {
+            return state.onboardAuth;
+        }
+        // Reuse cached session token across page reloads to avoid redundant DNS + Login API calls
+        if (!forceRelogin) {
+            try {
+                const cached = JSON.parse(sessionStorage.getItem(ONBOARD_AUTH_SESSION_KEY) || 'null');
+                if (cached && cached.token && cached.domain && cached.clientId === cfg.clientId) {
+                    state.onboardAuth = cached;
+                    return state.onboardAuth;
+                }
+            } catch (_) { }
+        } else {
+            try { sessionStorage.removeItem(ONBOARD_AUTH_SESSION_KEY); } catch (_) { }
+        }
+        if (!forceRelogin && onboardAuthInFlight) {
+            return onboardAuthInFlight;
         }
 
         const runAuth = async () => {
@@ -6891,6 +7056,7 @@
                 clientId: cfg.clientId,
                 bookingWebUrl: cfg.bookingWebUrl
             };
+            try { sessionStorage.setItem(ONBOARD_AUTH_SESSION_KEY, JSON.stringify(state.onboardAuth)); } catch (_) { }
             return state.onboardAuth;
         };
 
@@ -7004,18 +7170,26 @@
 
         try {
             await ensureOnboardAuth(false);
+            const hasCachedResourcesForDate = state.onboardLoadedDate === targetDate && state.onboardResources.length > 0;
+            const needResources = !(source === 'auto' && hasCachedResourcesForDate);
+            const needPasscode = state.passcode === '...' || (source === 'manual' && forceReload);
+
             const [resJson, apptJson, pcJson] = await Promise.all([
-                onboardApiGet(`/v1/appointment/appointment/list/resource?start_time=${encodeURIComponent(targetDate)}&type=1d`, true, { source }),
+                needResources
+                    ? onboardApiGet(`/v1/appointment/appointment/list/resource?start_time=${encodeURIComponent(targetDate)}&type=1d`, true, { source })
+                    : Promise.resolve(null),
                 onboardApiGet(`/v1/appointment/appointment/list/all?type=1d&start_time=${encodeURIComponent(targetDate)}&status=confirmed,done,canceled,scheduled`, true, { source }),
-                onboardApiGet('/v1/settings/key-storage/get?key=config.passcode', true, { source }).catch(() => null)
+                needPasscode
+                    ? onboardApiGet('/v1/settings/key-storage/get?key=config.passcode', true, { source }).catch(() => null)
+                    : Promise.resolve(null)
             ]);
 
-            const resources = Array.isArray(resJson?.result?.data) ? resJson.result.data : [];
+            if (needResources) {
+                const resources = Array.isArray(resJson?.result?.data) ? resJson.result.data : [];
+                resources.sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
+                state.onboardResources = resources;
+            }
             const appointments = Array.isArray(apptJson?.result?.data) ? apptJson.result.data : [];
-
-            resources.sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
-
-            state.onboardResources = resources;
             state.onboardAppointments = appointments;
             state.onboardLoadedDate = targetDate;
             state.onboardError = '';
@@ -11613,9 +11787,11 @@
         renderCustomDock();
         renderActiveView();
 
-        // Start personal Onboard notification baseline if user has linked their staff name
-        checkMyOnboardNotifications(true);
-        // Preload team-wide Onboard API fetch logs (1000 rows) for Admin/Manager
+        // Start personal Onboard notification baseline unless Onboard view is already loading today's appointments
+        if (!(state.activeView === 'onboard' && getOnboardApiConfig())) {
+            checkMyOnboardNotifications(true);
+        }
+        // Preload team-wide Onboard API fetch logs (up to 10,000 rows via RPC summary + paged history) for Admin/Manager
         if (isManagerOrAdmin()) loadTeamOnboardFetchLogs(false);
         // Preload current month Lịch trực silently if user has linked their Lịch trực name
         if (getMyLichTrucStaffName()) ensureCurrentMonthLichTrucLoaded();
@@ -11819,7 +11995,10 @@
             state.onboardNextFetchAt = 0;
             state.onboardFetchTableReady = false;
             state.onboardFetchTableMissing = false;
+            state.onboardFetchServerSummary = null;
+            state.onboardFetchHasMore = false;
             state.onboardFetchUserFilter = '';
+            try { sessionStorage.removeItem(ONBOARD_AUTH_SESSION_KEY); } catch (_) { }
             removeOnboardFetchMonitor();
             if (typeof state.unsubRealtime === 'function') { state.unsubRealtime(); state.unsubRealtime = null; }
             if (typeof state.unsubTheme === 'function') { state.unsubTheme(); state.unsubTheme = null; }

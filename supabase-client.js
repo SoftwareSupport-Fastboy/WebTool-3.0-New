@@ -1394,24 +1394,58 @@
             }
         },
 
-        async getOnboardFetchLogs(limit = 1000) {
+        async getOnboardFetchLogs(limit = 200, offset = 0, userEmail = '') {
             const client = requireClient();
-            const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 1000));
-            const { data, error } = await client
+            const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
+            const safeOffset = Math.max(0, Number(offset) || 0);
+            let query = client
                 .from(TABLES.onboardFetchLogs)
                 .select('id, user_email, user_name, source, endpoint, label, status, ok, duration_ms, created_at')
                 .order('id', { ascending: false })
-                .limit(safeLimit);
+                .range(safeOffset, safeOffset + safeLimit - 1);
+
+            const cleanEmail = String(userEmail || '').trim().toLowerCase();
+            if (cleanEmail) {
+                query = query.eq('user_email', cleanEmail);
+            }
+
+            const { data, error } = await query;
 
             if (error) {
                 const code = String(error.code || '');
                 const msg = String(error.message || '').toLowerCase();
                 if (code === '42P01' || code === 'PGRST205' || msg.includes('does not exist') || msg.includes('could not find the table')) {
-                    return { supported: false, missingTable: true, rows: [] };
+                    return { supported: false, missingTable: true, rows: [], hasMore: false };
                 }
                 throw mapSupabaseError(error, 'Không thể tải lịch sử fetch API Onboard.');
             }
-            return { supported: true, missingTable: false, rows: data || [] };
+            const rows = data || [];
+            return { supported: true, missingTable: false, rows, hasMore: rows.length >= safeLimit };
+        },
+
+        async getOnboardFetchSummary(windowSeconds = 60) {
+            const client = requireClient();
+            const safeWin = Math.max(1, Math.min(86400, Math.round(Number(windowSeconds) || 60)));
+            const { data, error } = await client.rpc('wt3_get_onboard_fetch_summary', {
+                p_window_seconds: safeWin
+            });
+            if (error) {
+                const code = String(error.code || '');
+                const msg = String(error.message || '').toLowerCase();
+                if (code === '42883' || code === 'PGRST202' || msg.includes('could not find the function') || msg.includes('does not exist')) {
+                    return { supported: false, summary: null };
+                }
+                throw mapSupabaseError(error, 'Không thể tải thống kê fetch API Onboard.');
+            }
+            return {
+                supported: true,
+                summary: {
+                    total: Number(data?.total || 0),
+                    inWindow: Number(data?.inWindow || 0),
+                    windowSeconds: Number(data?.windowSeconds || safeWin),
+                    byUser: Array.isArray(data?.byUser) ? data.byUser : []
+                }
+            };
         },
 
         async clearOnboardFetchLogs() {
