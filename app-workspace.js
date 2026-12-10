@@ -124,6 +124,8 @@
         docRequests: [],
         usersList: [],
         userSessions: [],
+        forceLogoutRules: { devices: {}, users: {} },
+        guestPassword: '',
         ipWhitelist: { enabled: false, ips: [] },
         myPublicIp: '',
         privateConfig: {},
@@ -1918,7 +1920,10 @@
             });
             navigator.permissions.query({ name: 'notifications' }).then((status) => {
                 status.onchange = () => {
-                    if (state.mounted) updateBadges();
+                    if (state.mounted) {
+                        updateBadges();
+                        if (state.activeView === 'settings') renderActiveView();
+                    }
                 };
             }).catch(() => {});
         }
@@ -5927,32 +5932,75 @@
     function openAssignOnboardStaffModal() {
         if (!isManagerOrAdmin()) return;
         const resources = state.onboardResources || [];
+        const resourceIds = new Set(resources.map((r) => String(r.id)));
         const activeMembers = (state.usersList || [])
             .filter((u) => ['Admin', 'Manager', 'User'].includes(u.role))
             .sort((a, b) => (a.nickname || '').localeCompare(b.nickname || '', 'vi'));
 
-        const buildRowsHtml = (filterText = '') => {
-            const q = filterText.trim().toLowerCase();
-            const list = activeMembers.filter((m) =>
-                !q || `${m.nickname} ${m.full_name} ${m.email}`.toLowerCase().includes(q)
-            );
+        // Keep track of pending edits across search & status filtering
+        const pendingChanges = new Map();
+        let activeFilter = 'all'; // 'all' | 'assigned' | 'unassigned'
+        let searchQuery = '';
+
+        const getEffectiveStaffId = (m) => {
+            const uid = String(m.id);
+            if (pendingChanges.has(uid)) return String(pendingChanges.get(uid).staffId || '').trim();
+            return String(m.ui_preferences?.onboardStaffId || '').trim();
+        };
+
+        const getCounts = () => {
+            let assigned = 0;
+            activeMembers.forEach((m) => {
+                if (getEffectiveStaffId(m)) assigned++;
+            });
+            return {
+                all: activeMembers.length,
+                assigned,
+                unassigned: activeMembers.length - assigned
+            };
+        };
+
+        const buildRowsHtml = () => {
+            const q = searchQuery.trim().toLowerCase();
+            const list = activeMembers.filter((m) => {
+                const effId = getEffectiveStaffId(m);
+                if (activeFilter === 'assigned' && !effId) return false;
+                if (activeFilter === 'unassigned' && effId) return false;
+                if (q && !`${m.nickname} ${m.full_name} ${m.email}`.toLowerCase().includes(q)) return false;
+                return true;
+            });
             if (!list.length) {
-                return `<tr><td colspan="3" style="text-align:center;color:var(--wt-text-muted);padding:20px;">Không tìm thấy thành viên phù hợp.</td></tr>`;
+                return `<tr><td colspan="3" class="wt-ob-assign-empty">Không tìm thấy thành viên phù hợp.</td></tr>`;
             }
             return list.map((m) => {
-                const curId = String(m.ui_preferences?.onboardStaffId || '').trim();
+                const uid = String(m.id);
+                const origId = String(m.ui_preferences?.onboardStaffId || '').trim();
+                const origName = String(m.ui_preferences?.onboardStaffName || '').trim();
+                const effId = getEffectiveStaffId(m);
+                const isDirty = pendingChanges.has(uid);
+                const isAssigned = Boolean(effId);
+                const missingSavedOpt = origId && !resourceIds.has(origId)
+                    ? `<option value="${esc(origId)}" data-sname="${esc(origName || origId)}" ${effId === origId ? 'selected' : ''}>${esc(origName || origId)} (đã lưu)</option>`
+                    : '';
+
                 return `
-                    <tr>
+                    <tr class="wt-ob-assign-row ${isDirty ? 'is-dirty' : ''} ${isAssigned ? 'is-assigned' : ''}">
                         <td>
-                            <div style="font-weight:700;font-size:13px;">${esc(m.nickname)}</div>
-                            <div style="font-size:11.5px;color:var(--wt-text-muted);">${esc(m.full_name || m.email)}</div>
+                            <div class="wt-ob-assign-member">
+                                <div class="wt-ob-assign-name">
+                                    <span>${esc(m.nickname)}</span>
+                                    ${isDirty ? `<span class="wt-ob-dirty-dot">● Đã đổi</span>` : ''}
+                                </div>
+                                <div class="wt-ob-assign-sub">${esc(m.full_name || m.email)}</div>
+                            </div>
                         </td>
                         <td><span class="wt-role-badge role-${esc(m.role)}">${esc(m.role)}</span></td>
                         <td>
-                            <select class="wt-select" data-assign-uid="${esc(m.id)}" data-orig-sid="${esc(curId)}" style="min-width:220px;padding:7px 28px 7px 10px;height:auto;line-height:1.4;font-size:13px;">
+                            <select class="wt-select wt-ob-assign-select ${isAssigned ? 'is-assigned' : ''} ${isDirty ? 'is-dirty' : ''}" data-assign-uid="${esc(uid)}" data-orig-sid="${esc(origId)}">
                                 <option value="">— Chưa gán —</option>
+                                ${missingSavedOpt}
                                 ${resources.map((r) => `
-                                    <option value="${esc(r.id)}" data-sname="${esc(r.title)}" ${String(r.id) === curId ? 'selected' : ''}>${esc(r.title)}</option>
+                                    <option value="${esc(r.id)}" data-sname="${esc(r.title)}" ${String(r.id) === effId ? 'selected' : ''}>${esc(r.title)}</option>
                                 `).join('')}
                             </select>
                         </td>
@@ -5961,44 +6009,93 @@
             }).join('');
         };
 
+        const initialCounts = getCounts();
+
         openModal(
             '🛠 Gán nhân viên Lịch Onboard cho thành viên',
             `
-                <div class="wt-stack-md">
-                    <div style="font-size:12.5px;color:var(--wt-text-secondary);">
-                        Manager / Admin có thể chọn sẵn cột nhân viên trên Lịch Onboard cho từng thành viên để họ tự động nhận thông báo mà không cần tự cài đặt.
+                <div class="wt-ob-assign-body">
+                    <div class="wt-ob-assign-top">
+                        <div class="wt-ob-assign-desc">
+                            Chọn sẵn cột nhân viên trên Lịch Onboard để thành viên tự động nhận thông báo. Không bắt buộc gán hết — bạn có thể gán từng người rồi bấm <strong>Lưu</strong> ngay.
+                        </div>
+                        <div class="wt-ob-assign-toolbar">
+                            <input type="text" id="ob-assign-search" class="wt-input" style="flex:1;min-width:200px;" placeholder="🔍 Tìm tên, nickname hoặc email thành viên...">
+                            <div class="wt-ob-assign-filters" role="tablist">
+                                <button type="button" class="wt-ob-filter-pill active" data-ob-filter="all">Tất cả (<span id="ob-cnt-all">${initialCounts.all}</span>)</button>
+                                <button type="button" class="wt-ob-filter-pill" data-ob-filter="assigned">Đã gán (<span id="ob-cnt-assigned">${initialCounts.assigned}</span>)</button>
+                                <button type="button" class="wt-ob-filter-pill" data-ob-filter="unassigned">Chưa gán (<span id="ob-cnt-unassigned">${initialCounts.unassigned}</span>)</button>
+                            </div>
+                        </div>
                     </div>
-                    <input type="text" id="ob-assign-search" class="wt-input" placeholder="🔍 Tìm tên, nickname hoặc email thành viên...">
-                    <div class="wt-table-wrap" style="max-height:62vh;min-height:420px;overflow:auto;">
-                        <table class="wt-table">
+
+                    <div class="wt-ob-assign-scroll">
+                        <table class="wt-table wt-ob-assign-table">
                             <thead>
                                 <tr>
                                     <th>Thành viên</th>
-                                    <th>Vai trò</th>
-                                    <th>Nhân viên trên Lịch Onboard</th>
+                                    <th style="width:110px;">Vai trò</th>
+                                    <th style="width:270px;">Nhân viên trên Lịch Onboard</th>
                                 </tr>
                             </thead>
                             <tbody id="ob-assign-tbody">
-                                ${buildRowsHtml('')}
+                                ${buildRowsHtml()}
                             </tbody>
                         </table>
                     </div>
-                    <div class="wt-row" style="justify-content:flex-end;">
-                        <button type="button" class="wt-btn" id="ob-assign-cancel">Đóng</button>
-                        <button type="button" class="wt-btn wt-btn-primary" id="ob-assign-save-all" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu tất cả thay đổi</button>
+
+                    <div class="wt-ob-assign-footer">
+                        <div id="ob-assign-status" class="wt-ob-assign-status">
+                            Đã gán <b>${initialCounts.assigned}/${initialCounts.all}</b> thành viên • Không bắt buộc gán hết
+                        </div>
+                        <div class="wt-row" style="gap:8px;">
+                            <button type="button" class="wt-btn" id="ob-assign-cancel">Đóng</button>
+                            <button type="button" class="wt-btn wt-btn-primary" id="ob-assign-save-all" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu thay đổi</button>
+                        </div>
                     </div>
                 </div>
             `,
-            () => {
-                document.querySelector('#wt-modal-backdrop .wt-modal')?.classList.add('wt-modal-wide');
-                // Keep track of pending edits across search filtering
-                const pendingChanges = new Map();
+            (backdrop) => {
+                backdrop.querySelector('.wt-modal')?.classList.add('wt-modal-assign');
+
+                const updateSummaryUI = () => {
+                    const c = getCounts();
+                    const elAll = document.getElementById('ob-cnt-all');
+                    const elAsg = document.getElementById('ob-cnt-assigned');
+                    const elUna = document.getElementById('ob-cnt-unassigned');
+                    if (elAll) elAll.textContent = String(c.all);
+                    if (elAsg) elAsg.textContent = String(c.assigned);
+                    if (elUna) elUna.textContent = String(c.unassigned);
+
+                    const statusEl = document.getElementById('ob-assign-status');
+                    if (statusEl) {
+                        if (pendingChanges.size > 0) {
+                            statusEl.innerHTML = `<span class="wt-ob-status-dirty">⚡ ${pendingChanges.size} thay đổi chưa lưu</span> <span>• Đã gán ${c.assigned}/${c.all}</span>`;
+                        } else {
+                            statusEl.innerHTML = `Đã gán <b>${c.assigned}/${c.all}</b> thành viên • Không bắt buộc gán hết`;
+                        }
+                    }
+
+                    const saveBtn = document.getElementById('ob-assign-save-all');
+                    if (saveBtn && !saveBtn.dataset.saving) {
+                        saveBtn.textContent = pendingChanges.size > 0
+                            ? `💾 Lưu (${pendingChanges.size})`
+                            : '💾 Lưu thay đổi';
+                    }
+                };
+
+                const rerenderRows = () => {
+                    const tbody = document.getElementById('ob-assign-tbody');
+                    if (tbody) {
+                        tbody.innerHTML = buildRowsHtml();
+                        bindSelectListeners();
+                    }
+                    updateSummaryUI();
+                };
+
                 const bindSelectListeners = () => {
                     document.querySelectorAll('#ob-assign-tbody [data-assign-uid]').forEach((sel) => {
                         const uid = sel.getAttribute('data-assign-uid');
-                        if (pendingChanges.has(uid)) {
-                            sel.value = pendingChanges.get(uid).staffId;
-                        }
                         sel.addEventListener('change', () => {
                             const orig = sel.getAttribute('data-orig-sid') || '';
                             const val = sel.value || '';
@@ -6009,39 +6106,87 @@
                             } else {
                                 pendingChanges.set(uid, { staffId: val, staffName: sname });
                             }
+
+                            const row = sel.closest('tr');
+                            const isDirty = pendingChanges.has(uid);
+                            const isAssigned = Boolean(val);
+                            sel.classList.toggle('is-assigned', isAssigned);
+                            sel.classList.toggle('is-dirty', isDirty);
+                            if (row) {
+                                row.classList.toggle('is-assigned', isAssigned);
+                                row.classList.toggle('is-dirty', isDirty);
+                                const nameWrap = row.querySelector('.wt-ob-assign-name');
+                                const existingDot = nameWrap?.querySelector('.wt-ob-dirty-dot');
+                                if (isDirty && nameWrap && !existingDot) {
+                                    const dot = document.createElement('span');
+                                    dot.className = 'wt-ob-dirty-dot';
+                                    dot.textContent = '● Đã đổi';
+                                    nameWrap.appendChild(dot);
+                                } else if (!isDirty && existingDot) {
+                                    existingDot.remove();
+                                }
+                            }
+                            updateSummaryUI();
                         });
                     });
                 };
+
                 bindSelectListeners();
+                updateSummaryUI();
 
                 document.getElementById('ob-assign-search')?.addEventListener('input', (e) => {
-                    const tbody = document.getElementById('ob-assign-tbody');
-                    if (tbody) {
-                        tbody.innerHTML = buildRowsHtml(e.target.value);
-                        bindSelectListeners();
-                    }
+                    searchQuery = e.target.value || '';
+                    rerenderRows();
+                });
+
+                document.querySelectorAll('[data-ob-filter]').forEach((pill) => {
+                    pill.addEventListener('click', () => {
+                        activeFilter = pill.getAttribute('data-ob-filter') || 'all';
+                        document.querySelectorAll('[data-ob-filter]').forEach((p) => {
+                            p.classList.toggle('active', p === pill);
+                        });
+                        rerenderRows();
+                    });
                 });
 
                 document.getElementById('ob-assign-cancel')?.addEventListener('click', closeModal);
 
                 document.getElementById('ob-assign-save-all')?.addEventListener('click', async () => {
                     if (pendingChanges.size === 0) {
-                        toast('Chưa có thay đổi nào để lưu.', 'info');
+                        closeModal();
+                        toast('Không có thay đổi mới nào cần lưu.', 'info');
                         return;
                     }
                     const btn = document.getElementById('ob-assign-save-all');
-                    if (btn) { btn.disabled = true; btn.textContent = `Đang lưu (${pendingChanges.size})...`; }
+                    if (btn) {
+                        btn.disabled = true;
+                        btn.dataset.saving = '1';
+                        btn.textContent = `Đang lưu (${pendingChanges.size})...`;
+                    }
                     try {
-                        const tasks = [];
-                        pendingChanges.forEach(({ staffId, staffName }, uid) => {
-                            tasks.push(global.WebToolAPI.setMemberOnboardStaff(uid, staffId, staffName));
-                        });
-                        await Promise.all(tasks);
+                        const entries = Array.from(pendingChanges.entries());
+                        const results = await Promise.allSettled(
+                            entries.map(([uid, { staffId, staffName }]) =>
+                                global.WebToolAPI.setMemberOnboardStaff(uid, staffId, staffName)
+                            )
+                        );
 
-                        // Update local state for current user if self was modified
+                        const succeeded = [];
+                        const failed = [];
+                        results.forEach((res, idx) => {
+                            const [uid, data] = entries[idx];
+                            if (res.status === 'fulfilled') {
+                                succeeded.push([uid, data]);
+                            } else {
+                                failed.push({ uid, err: res.reason });
+                            }
+                        });
+
+                        // Update local state for current user if self was modified & succeeded
                         const myUid = String(state.user?.id || '');
-                        if (pendingChanges.has(myUid)) {
-                            const mine = pendingChanges.get(myUid);
+                        const selfHit = succeeded.find(([uid]) => uid === myUid);
+                        if (selfHit) {
+                            const mine = selfHit[1];
                             state.user.ui_preferences = Object.assign({}, state.user.ui_preferences || {}, {
                                 onboardStaffId: mine.staffId,
                                 onboardStaffName: mine.staffName
@@ -6050,14 +6195,46 @@
                             state.onboardRemindedKeys = new Set();
                         }
 
-                        await reloadUsers();
-                        updateBadges();
-                        closeModal();
-                        toast(`Đã gán nhân viên Lịch Onboard cho ${pendingChanges.size} thành viên!`, 'success');
-                        if (state.activeView === 'onboard') renderActiveView();
+                        if (succeeded.length > 0) {
+                            await reloadUsers();
+                            updateBadges();
+                            if (state.activeView === 'onboard') renderActiveView();
+                        }
+
+                        if (failed.length === 0) {
+                            closeModal();
+                            toast(`Đã lưu phân công Lịch Onboard cho ${succeeded.length} thành viên!`, 'success');
+                        } else {
+                            succeeded.forEach(([uid, data]) => {
+                                pendingChanges.delete(uid);
+                                const member = activeMembers.find((m) => String(m.id) === uid);
+                                if (member) {
+                                    member.ui_preferences = Object.assign({}, member.ui_preferences || {}, {
+                                        onboardStaffId: data.staffId,
+                                        onboardStaffName: data.staffName
+                                    });
+                                }
+                            });
+                            const firstMsg = failed[0]?.err?.message || 'Không thể lưu một số thành viên.';
+                            toast(
+                                succeeded.length > 0
+                                    ? `Đã lưu ${succeeded.length} thành viên, nhưng ${failed.length} mục lỗi: ${firstMsg}`
+                                    : firstMsg,
+                                'error'
+                            );
+                            if (btn) {
+                                delete btn.dataset.saving;
+                                btn.disabled = false;
+                            }
+                            rerenderRows();
+                        }
                     } catch (err) {
                         toast(err.message || 'Không thể lưu phân công nhân viên.', 'error');
-                        if (btn) { btn.disabled = false; btn.textContent = '💾 Lưu tất cả thay đổi'; }
+                        if (btn) {
+                            delete btn.dataset.saving;
+                            btn.disabled = false;
+                        }
+                        updateSummaryUI();
                     }
                 });
             }
@@ -6550,6 +6727,24 @@
     // VIEW 6: LỊCH TRỰC (PRESERVING LIVE APPS SCRIPT API)
     // ========================================================================
 
+    let activeLichTrucReqId = 0;
+
+    function pickDefaultLichTrucSheet(sheets) {
+        if (!Array.isArray(sheets) || sheets.length === 0) return '';
+        const saved = localStorage.getItem('webtool3_lich_truc_selected_sheet');
+        if (saved && sheets.some((x) => x.raw === saved)) return saved;
+
+        const now = new Date();
+        const target = `${String(now.getMonth() + 1).padStart(2, '0')}.${now.getFullYear()}`;
+        const matchNow = sheets.find((s) => s.label === target);
+        if (matchNow) return matchNow.raw;
+
+        const official = sheets.slice(0, 3).find((s) => !s.label.toUpperCase().startsWith('ĐK'));
+        if (official) return official.raw;
+
+        return sheets[0].raw;
+    }
+
     async function loadLichTrucData(forceReloadSheets = false) {
         const apiBase = getPrivateUrl('lich_truc_api_base');
         if (!apiBase) {
@@ -6557,33 +6752,51 @@
             if (state.activeView === 'schedule') renderActiveView();
             return;
         }
+        const reqId = ++activeLichTrucReqId;
         state.lichTrucLoading = true;
         if (state.activeView === 'schedule') renderActiveView();
         try {
             if (forceReloadSheets || state.lichTrucSheets.length === 0) {
                 const res = await fetch(apiBase);
-                const list = await res.json();
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const json = await res.json();
+                if (reqId !== activeLichTrucReqId) return;
+                const list = Array.isArray(json) ? json : (json?.value || json?.data || []);
                 state.lichTrucSheets = Array.isArray(list)
-                    ? list.map((s) => ({ label: String(s.sheetName || '').trim(), raw: String(s.sheetName || '') })).filter((s) => s.label)
+                    ? list
+                        .map((s) => ({
+                            label: String(s.sheetName || '').trim(),
+                            raw: String(s.sheetName || ''),
+                            isHidden: Boolean(s.isHidden)
+                        }))
+                        .filter((s) => s.label)
                     : [];
-                if (!state.lichTrucSelected && state.lichTrucSheets.length > 0) {
-                    const saved = localStorage.getItem('webtool3_lich_truc_selected_sheet');
-                    state.lichTrucSelected = (saved && state.lichTrucSheets.some((x) => x.raw === saved))
-                        ? saved
-                        : state.lichTrucSheets[0].raw;
+                if (
+                    (!state.lichTrucSelected || !state.lichTrucSheets.some((x) => x.raw === state.lichTrucSelected)) &&
+                    state.lichTrucSheets.length > 0
+                ) {
+                    state.lichTrucSelected = pickDefaultLichTrucSheet(state.lichTrucSheets);
                 }
             }
             if (state.lichTrucSelected) {
                 localStorage.setItem('webtool3_lich_truc_selected_sheet', state.lichTrucSelected);
                 const res2 = await fetch(`${apiBase}?sheet=${encodeURIComponent(state.lichTrucSelected)}`);
-                const rows = await res2.json();
-                state.lichTrucRows = Array.isArray(rows) ? rows : [];
+                if (!res2.ok) throw new Error(`HTTP ${res2.status}`);
+                const json2 = await res2.json();
+                if (reqId !== activeLichTrucReqId) return;
+                const rows = Array.isArray(json2)
+                    ? json2
+                    : (Array.isArray(json2?.data) ? json2.data : (Array.isArray(json2?.values) ? json2.values : []));
+                state.lichTrucRows = rows;
             }
         } catch (err) {
+            if (reqId !== activeLichTrucReqId) return;
             toast('Không thể tải Lịch trực: ' + err.message, 'error');
         } finally {
-            state.lichTrucLoading = false;
-            if (state.activeView === 'schedule') renderActiveView();
+            if (reqId === activeLichTrucReqId) {
+                state.lichTrucLoading = false;
+                if (state.activeView === 'schedule') renderActiveView();
+            }
         }
     }
 
@@ -6595,12 +6808,28 @@
         }
 
         const q = state.lichTrucStaffFilter.trim().toLowerCase();
-        const headerRow = state.lichTrucRows[0] || [];
+        const rawHeader = Array.isArray(state.lichTrucRows[0]) ? state.lichTrucRows[0] : [];
+        // Keep column indices excluding any "Tổng" summary column (matches WebTool 3.0)
+        const visibleColIndices = rawHeader
+            .map((h, idx) => ({ h: String(h ?? '').trim(), idx }))
+            .filter(({ h, idx }) => idx === 0 || !h.toLowerCase().includes('tổng'))
+            .map((x) => x.idx);
+        const headerRow = visibleColIndices.map((idx) => rawHeader[idx] ?? '');
+
+        const cleanCell = (val) => {
+            const s = String(val ?? '').trim();
+            return (s === 'x' || s === 'X') ? '' : String(val ?? '');
+        };
+
         const bodyRows = state.lichTrucRows.slice(1).filter((r) => {
-            if (!Array.isArray(r) || r.every((c) => String(c || '').trim() === '')) return false;
+            if (!Array.isArray(r) || r.every((c) => String(c ?? '').trim() === '')) return false;
+            const joinedLower = r.map((c) => String(c ?? '')).join(' ').toLowerCase();
+            if (joinedLower.includes('software support')) return false;
             if (!q) return true;
-            return r.join(' ').toLowerCase().includes(q);
+            return joinedLower.includes(q);
         });
+
+        const formatCellHtml = (val) => esc(cleanCell(val)).replace(/\n/g, '<br>');
 
         el.innerHTML = `
             <div class="wt-stack-md">
@@ -6628,11 +6857,20 @@
                 ? `<div class="wt-card" style="text-align:center;padding:36px;"><div class="wt-spinner" style="margin:0 auto 10px;"></div>Đang tải Lịch trực...</div>`
                 : bodyRows.length === 0
                     ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);padding:32px;">Không có dữ liệu lịch trực phù hợp.</div>`
-                    : `<div class="wt-table-wrap" style="max-height:calc(100vh - 240px);overflow:auto;">
-                            <table class="wt-table">
-                                <thead><tr>${headerRow.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+                    : `<div class="wt-table-wrap wt-lt-wrap">
+                            <table class="wt-table wt-lt-table">
+                                <thead>
+                                    <tr>${headerRow.map((h) => `<th>${formatCellHtml(h)}</th>`).join('')}</tr>
+                                </thead>
                                 <tbody>
-                                    ${bodyRows.map((row) => `<tr>${headerRow.map((_, idx) => `<td>${esc(row[idx] ?? '')}</td>`).join('')}</tr>`).join('')}
+                                    ${bodyRows.map((row) => {
+                                        const isSubHeader = row.some((c) => String(c ?? '').toLowerCase().includes('lịch trực'));
+                                        return `<tr class="${isSubHeader ? 'wt-lt-subheader' : ''}">${visibleColIndices.map((colIdx, pos) => {
+                                            const rawVal = cleanCell(row[colIdx] ?? '');
+                                            const hasShift = pos > 0 && !isSubHeader && rawVal.trim() !== '';
+                                            return `<td class="${pos === 0 ? 'wt-lt-staff-col' : ''} ${hasShift ? 'wt-lt-has-shift' : ''}">${formatCellHtml(rawVal)}</td>`;
+                                        }).join('')}</tr>`;
+                                    }).join('')}
                                 </tbody>
                             </table>
                         </div>`}
@@ -6652,7 +6890,9 @@
         });
         document.getElementById('lt-refresh')?.addEventListener('click', () => loadLichTrucData(true));
         document.getElementById('lt-copy-rows')?.addEventListener('click', () => {
-            const text = [headerRow, ...bodyRows].map((r) => r.join('\t')).join('\n');
+            const cleanedBody = bodyRows.map((r) => visibleColIndices.map((idx) => cleanCell(r[idx] ?? '').replace(/\n/g, ' ')));
+            const cleanedHeader = headerRow.map((h) => String(h ?? '').replace(/\n/g, ' '));
+            const text = [cleanedHeader, ...cleanedBody].map((r) => r.join('\t')).join('\n');
             copyText(text, `Đã copy ${bodyRows.length} dòng lịch trực!`);
         });
     }
@@ -6819,11 +7059,43 @@
     // ========================================================================
 
     const SESSION_ONLINE_WINDOW_MS = 150000; // 2.5 minutes (heartbeat is 60s)
+    let isHandlingForceLogout = false;
+
+    function getSessionForceLogoutTs(sess) {
+        if (!sess || !global.WebToolAPI?.getForceLogoutTsForSession) return 0;
+        return global.WebToolAPI.getForceLogoutTsForSession(
+            state.forceLogoutRules,
+            sess.user_email,
+            sess.device_id
+        );
+    }
+
+    function isSessionForceLoggedOut(sess) {
+        if (!sess) return false;
+        const ruleTs = getSessionForceLogoutTs(sess);
+        if (!ruleTs) return false;
+        const lastSeenMs = Date.parse(sess.last_seen_at || 0) || 0;
+        return ruleTs >= lastSeenMs;
+    }
 
     function isSessionOnline(sess) {
         if (!sess || !sess.is_online || !sess.last_seen_at) return false;
+        if (isSessionForceLoggedOut(sess)) return false;
         const ts = Date.parse(sess.last_seen_at);
         return Number.isFinite(ts) && (Date.now() - ts) <= SESSION_ONLINE_WINDOW_MS;
+    }
+
+    function triggerRemoteForceLogout() {
+        if (isHandlingForceLogout) return;
+        isHandlingForceLogout = true;
+        toast('Thiết bị này đã được đăng xuất từ xa.', 'warning');
+        setTimeout(() => {
+            if (typeof state.callbacks.onForceLoggedOut === 'function') {
+                state.callbacks.onForceLoggedOut();
+            } else if (typeof state.callbacks.onLogout === 'function') {
+                state.callbacks.onLogout();
+            }
+        }, 350);
     }
 
     function formatRelativeTimeVN(isoStr) {
@@ -6857,66 +7129,283 @@
     }
 
     function openUserDevicesModal(acc) {
+        openUserActionModal(acc);
+    }
+
+    function openUserActionModal(accInput) {
+        const acc = (state.usersList || []).find((x) => String(x.id) === String(accInput?.id)) || accInput;
+        if (!acc) return;
+
+        const callerIsAdmin = isAdmin();
+        const isSelf = acc.email === state.user?.email;
+        const isGuestAcc = acc.email === 'guest@softwaresupport.net';
+        const canTouch = !isSelf && (callerIsAdmin || !['Admin', 'Manager'].includes(acc.role));
+        const canChangeRole = canTouch && !isGuestAcc;
+        const canDeleteUser = canTouch && !isGuestAcc;
+        const canSuspendUser = canTouch && !isGuestAcc && !['Inactive', 'Pending'].includes(acc.role);
+        const canChangeGuestPwd = isGuestAcc && !isSelf && isManagerOrAdmin();
+        const canLogoutDevices = isSelf || canTouch;
+        const canSaveForm = canChangeRole || canChangeGuestPwd;
+        const myDeviceId = global.WebToolAPI?.getDeviceId?.() || '';
+
         const list = getSessionsForEmail(acc.email);
         const onlineList = list.filter(isSessionOnline);
         const whitelistSet = new Set((state.ipWhitelist?.ips || []).map((x) => String(x.ip || '').trim().toLowerCase()));
 
+        const buildRoleOptions = () => {
+            if (isGuestAcc) {
+                return `<option value="User" selected>User (Cố định)</option>`;
+            }
+            const opts = [];
+            if (acc.role === 'Pending') {
+                opts.push(`<option value="Pending" selected>Pending (Chờ duyệt)</option>`);
+            } else if (acc.role === 'Inactive') {
+                opts.push(`<option value="Inactive" selected>Inactive (Tạm ngưng)</option>`);
+            }
+            const roles = [
+                { val: 'Admin', label: callerIsAdmin ? 'Admin' : 'Admin (Chỉ Admin)', disabled: !callerIsAdmin && acc.role !== 'Admin' },
+                { val: 'Manager', label: callerIsAdmin ? 'Manager' : 'Manager (Chỉ Admin)', disabled: !callerIsAdmin && acc.role !== 'Manager' },
+                { val: 'User', label: 'User', disabled: false }
+            ];
+            roles.forEach((r) => {
+                opts.push(`<option value="${r.val}" ${acc.role === r.val ? 'selected' : ''} ${r.disabled ? 'disabled' : ''}>${r.label}</option>`);
+            });
+            return opts.join('');
+        };
+
+        const curGuestPwd = state.guestPassword || '';
+
         openModal(
-            `📱 Thiết bị & Hoạt động — ${acc.nickname}`,
+            `👤 ${acc.nickname}`,
             `
-                <div class="wt-stack-md">
-                    <div style="font-size:13px;color:var(--wt-text-secondary);">
-                        Tài khoản: <b>${esc(acc.email)}</b> • Vai trò: <span class="wt-role-badge role-${esc(acc.role)}">${esc(acc.role)}</span> • Đang mở: <strong style="color:var(--wt-success);">${onlineList.length} thiết bị</strong>
+                <form id="wt-user-action-form" class="wt-um-modal">
+                    <div class="wt-um-scroll wt-stack-md">
+                    <!-- User summary header -->
+                    <div class="wt-um-summary">
+                        <div class="wt-um-summary-main">
+                            <div class="wt-um-name-row">
+                                <strong>${esc(acc.nickname)}</strong>
+                                <span class="wt-role-badge role-${esc(acc.role)}">${esc(acc.role)}</span>
+                                ${isSelf ? `<span class="wt-self-pill">Tài khoản của bạn</span>` : ''}
+                                ${isGuestAcc ? `<span class="wt-guest-pill">Guest</span>` : ''}
+                            </div>
+                            <div class="wt-um-sub">
+                                <span>${esc(acc.full_name || '—')}${acc.staff_code ? ` • #${esc(acc.staff_code)}` : ''}</span>
+                                <span>•</span>
+                                <span style="font-family:monospace;">${esc(acc.email)}</span>
+                            </div>
+                        </div>
                     </div>
-                    ${list.length === 0
-                        ? `<div style="padding:20px;text-align:center;color:var(--wt-text-muted);background:var(--wt-bg-subtle);border-radius:10px;">Chưa có dữ liệu thiết bị nào cho tài khoản này.</div>`
-                        : `<div class="wt-table-wrap" style="max-height:360px;overflow:auto;">
-                                <table class="wt-table">
-                                    <thead>
-                                        <tr>
-                                            <th>Thiết bị</th>
-                                            <th>Địa chỉ IP</th>
-                                            <th>Trạng thái</th>
-                                            <th>Lần hoạt động cuối</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        ${list.map((s) => {
-                                            const online = isSessionOnline(s);
-                                            const ip = String(s.ip_address || '').trim();
-                                            const inWl = ip && whitelistSet.has(ip.toLowerCase());
-                                            return `
-                                                <tr>
-                                                    <td>
-                                                        <div style="font-weight:600;">${esc(s.device_label || 'Thiết bị')}</div>
-                                                        <div style="font-size:11px;color:var(--wt-text-muted);font-family:monospace;">${esc(s.device_id)}</div>
-                                                    </td>
-                                                    <td style="font-family:monospace;font-size:12px;">
-                                                        <div>${ip ? esc(ip) : '—'}</div>
-                                                        ${ip && !inWl ? `<button type="button" class="wt-btn wt-btn-sm" data-quick-wl-ip="${esc(ip)}" data-quick-wl-label="${esc(acc.nickname)}" style="margin-top:4px;padding:2px 7px;font-size:11px;">+ Whitelist IP</button>` : ''}
-                                                    </td>
-                                                    <td>
+
+                    <!-- Role & Quick Actions -->
+                    <div class="wt-um-section">
+                        <div class="wt-um-section-head">
+                            <span class="wt-um-section-title">🛡 Vai trò &amp; Thao tác</span>
+                        </div>
+                        <div class="wt-um-role-row">
+                            <label for="um-role-select" style="font-size:12.5px;font-weight:600;color:var(--wt-text-secondary);min-width:68px;">Vai trò</label>
+                            <select id="um-role-select" class="wt-select" style="flex:1;" ${!canChangeRole ? 'disabled' : ''}>
+                                ${buildRoleOptions()}
+                            </select>
+                        </div>
+                        ${isGuestAcc
+                            ? `<div class="wt-um-hint">🔒 Tài khoản Guest luôn cố định vai trò <b>User</b> và không thể xóa.</div>`
+                            : (isSelf
+                                ? `<div class="wt-um-hint">Bạn không thể tự thay đổi vai trò của tài khoản đang đăng nhập.</div>`
+                                : (!canTouch ? `<div class="wt-um-hint">🔒 Chỉ Admin mới có quyền chỉnh sửa vai trò hoặc thao tác trên tài khoản này.</div>` : ''))}
+
+                        ${(isRealAdmin() && !isSelf) || canSuspendUser || canDeleteUser ? `
+                            <div class="wt-um-actions-bar">
+                                ${isRealAdmin() && !isSelf
+                                    ? `<button type="button" class="wt-btn wt-btn-sm" id="um-act-viewas" title="Xem Web-Tools dưới góc nhìn của ${esc(acc.nickname)}">👁 Xem góc nhìn</button>`
+                                    : ''}
+                                ${canSuspendUser
+                                    ? `<button type="button" class="wt-btn wt-btn-sm" id="um-act-suspend">⏸ Tạm ngưng</button>`
+                                    : ''}
+                                ${canDeleteUser
+                                    ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-danger" id="um-act-delete">${acc.role === 'Pending' ? '✕ Từ chối' : '🗑 Xóa tài khoản'}</button>`
+                                    : ''}
+                            </div>
+                        ` : ''}
+                    </div>
+
+                    ${isGuestAcc ? `
+                        <!-- Guest Account Password -->
+                        <div class="wt-um-section wt-um-guest-box">
+                            <div class="wt-um-section-head">
+                                <span class="wt-um-section-title">🔑 Mật khẩu tài khoản Guest</span>
+                            </div>
+                            <div>
+                                <div style="font-size:12px;font-weight:600;color:var(--wt-text-secondary);margin-bottom:5px;">Mật khẩu hiện tại</div>
+                                <div class="wt-um-pwd-row">
+                                    <input id="um-guest-cur-pwd" class="wt-input wt-um-pwd-input" type="text" readonly value="${esc(curGuestPwd)}" placeholder="Chưa có bản lưu — nhập mật khẩu mới bên dưới và bấm Save">
+                                    <button type="button" class="wt-btn wt-btn-sm" id="um-guest-cur-toggle" title="Ẩn / Hiện mật khẩu" ${curGuestPwd ? '' : 'disabled'}>🙈</button>
+                                    <button type="button" class="wt-btn wt-btn-sm" id="um-guest-cur-copy" title="Sao chép mật khẩu hiện tại" ${curGuestPwd ? '' : 'disabled'}>📋 Copy</button>
+                                </div>
+                            </div>
+                            ${canChangeGuestPwd ? `
+                                <div>
+                                    <label for="um-guest-new-pwd" style="display:block;font-size:12px;font-weight:600;color:var(--wt-text-secondary);margin-bottom:5px;">Đổi mật khẩu mới (tuỳ chọn, tối thiểu 6 ký tự)</label>
+                                    <div class="wt-um-pwd-row">
+                                        <input id="um-guest-new-pwd" class="wt-input wt-um-pwd-input" type="password" maxlength="100" autocomplete="new-password" placeholder="Nhập mật khẩu mới nếu muốn đổi...">
+                                        <button type="button" class="wt-btn wt-btn-sm" id="um-guest-new-toggle" title="Ẩn / Hiện mật khẩu mới">👁</button>
+                                    </div>
+                                </div>
+                            ` : ''}
+                        </div>
+                    ` : ''}
+
+                    <!-- Devices & Sessions -->
+                    <div class="wt-um-section">
+                        <div class="wt-um-section-head">
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                <span class="wt-um-section-title">📱 Thiết bị &amp; Phiên đăng nhập</span>
+                                <span style="font-size:11.5px;color:${onlineList.length > 0 ? 'var(--wt-success)' : 'var(--wt-text-muted)'};font-weight:700;">
+                                    ${onlineList.length > 0 ? `🟢 ${onlineList.length} đang mở` : '⚪ Offline'}${list.length ? ` • ${list.length} thiết bị` : ''}
+                                </span>
+                            </div>
+                            ${canLogoutDevices
+                                ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-danger" id="um-logout-all-btn" title="Buộc đăng xuất toàn bộ thiết bị của tài khoản này">🚪 Logout All</button>`
+                                : ''}
+                        </div>
+
+                        ${list.length === 0
+                            ? `<div class="wt-um-empty-dev">Chưa có thiết bị nào được ghi nhận cho tài khoản này.</div>`
+                            : `<div class="wt-um-device-list">
+                                    ${list.map((s) => {
+                                        const online = isSessionOnline(s);
+                                        const forcedOut = isSessionForceLoggedOut(s);
+                                        const ip = String(s.ip_address || '').trim();
+                                        const inWl = ip && whitelistSet.has(ip.toLowerCase());
+                                        const isThisDevice = isSelf && myDeviceId && s.device_id === myDeviceId;
+                                        return `
+                                            <div class="wt-um-device-item ${online ? 'is-online' : ''}">
+                                                <div class="wt-um-device-info">
+                                                    <div class="wt-um-device-title">
+                                                        <span>${esc(s.device_label || 'Thiết bị')}</span>
+                                                        ${isThisDevice ? `<span class="wt-self-pill">Thiết bị này</span>` : ''}
                                                         ${online
-                                                            ? `<span style="color:var(--wt-success);font-weight:700;font-size:12px;">🟢 Đang mở</span>`
-                                                            : `<span style="color:var(--wt-text-muted);font-size:12px;">⚪ Offline</span>`}
-                                                    </td>
-                                                    <td style="font-size:12px;">
-                                                        <div style="font-weight:600;">${esc(formatRelativeTimeVN(s.last_seen_at))}</div>
-                                                        <div style="font-size:11px;color:var(--wt-text-muted);">${esc(formatDateTimeVN(s.last_seen_at))}</div>
-                                                    </td>
-                                                </tr>
-                                            `;
-                                        }).join('')}
-                                    </tbody>
-                                </table>
-                           </div>`}
-                    <div class="wt-row" style="justify-content:flex-end;">
-                        <button type="button" class="wt-btn wt-btn-primary wt-btn-sm" id="ud-close">Đóng</button>
+                                                            ? `<span class="wt-um-dev-status is-online">🟢 Đang mở</span>`
+                                                            : (forcedOut
+                                                                ? `<span class="wt-um-dev-status is-forced">🔴 Đã logout</span>`
+                                                                : `<span class="wt-um-dev-status">⚪ Offline</span>`)}
+                                                    </div>
+                                                    <div class="wt-um-device-meta">
+                                                        <span title="${esc(formatDateTimeVN(s.last_seen_at))}">Lần cuối: <b>${esc(formatRelativeTimeVN(s.last_seen_at))}</b></span>
+                                                        ${ip ? `<span>•</span><span style="font-family:monospace;">${esc(ip)}</span>` : ''}
+                                                        <span>•</span>
+                                                        <span style="font-family:monospace;opacity:0.75;">${esc(s.device_id)}</span>
+                                                    </div>
+                                                </div>
+                                                <div class="wt-um-device-btns">
+                                                    ${ip && !inWl
+                                                        ? `<button type="button" class="wt-btn wt-btn-sm" data-quick-wl-ip="${esc(ip)}" data-quick-wl-label="${esc(acc.nickname)}" title="Thêm IP vào Whitelist">+ IP</button>`
+                                                        : ''}
+                                                    ${canLogoutDevices
+                                                        ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-um-logout-dev="${esc(s.device_id)}" data-um-logout-label="${esc(s.device_label || 'Thiết bị')}" title="Đăng xuất thiết bị này">🚪 Logout</button>`
+                                                        : ''}
+                                                </div>
+                                            </div>
+                                        `;
+                                    }).join('')}
+                               </div>`}
                     </div>
-                </div>
+
+                    </div>
+
+                    <!-- Footer: Cancel & Save -->
+                    <div class="wt-um-footer">
+                        <button type="button" class="wt-btn" id="um-modal-cancel">Cancel</button>
+                        <button type="submit" class="wt-btn wt-btn-primary" id="um-modal-save" ${!canSaveForm ? 'disabled title="Không có quyền chỉnh sửa tài khoản này"' : ''}>💾 Save</button>
+                    </div>
+                </form>
             `,
-            () => {
-                document.getElementById('ud-close')?.addEventListener('click', closeModal);
+            (backdrop) => {
+                // Slightly widen modal for comfortable device list
+                backdrop.querySelector('.wt-modal')?.classList.add('wt-modal-user');
+
+                document.getElementById('um-modal-cancel')?.addEventListener('click', closeModal);
+
+                // Refresh Guest current password live from Supabase when opening Guest panel
+                if (isGuestAcc && global.WebToolAPI?.getGuestPassword) {
+                    global.WebToolAPI.getGuestPassword().then((freshPwd) => {
+                        state.guestPassword = freshPwd || '';
+                        const curEl = document.getElementById('um-guest-cur-pwd');
+                        const togBtn = document.getElementById('um-guest-cur-toggle');
+                        const cpyBtn = document.getElementById('um-guest-cur-copy');
+                        if (curEl) curEl.value = state.guestPassword;
+                        if (togBtn) togBtn.disabled = !state.guestPassword;
+                        if (cpyBtn) cpyBtn.disabled = !state.guestPassword;
+                    }).catch(() => { });
+                }
+
+                // Guest password visibility toggles & copy
+                document.getElementById('um-guest-cur-toggle')?.addEventListener('click', (e) => {
+                    const inp = document.getElementById('um-guest-cur-pwd');
+                    if (!inp) return;
+                    const hide = inp.type === 'text';
+                    inp.type = hide ? 'password' : 'text';
+                    e.currentTarget.textContent = hide ? '👁' : '🙈';
+                });
+
+                document.getElementById('um-guest-cur-copy')?.addEventListener('click', () => {
+                    const val = document.getElementById('um-guest-cur-pwd')?.value || '';
+                    if (!val) {
+                        toast('Chưa có mật khẩu để sao chép.', 'warning');
+                        return;
+                    }
+                    copyText(val, 'Đã sao chép mật khẩu tài khoản Guest!');
+                });
+
+                document.getElementById('um-guest-new-toggle')?.addEventListener('click', (e) => {
+                    const inp = document.getElementById('um-guest-new-pwd');
+                    if (!inp) return;
+                    const show = inp.type === 'password';
+                    inp.type = show ? 'text' : 'password';
+                    e.currentTarget.textContent = show ? '🙈' : '👁';
+                });
+
+                // View As
+                document.getElementById('um-act-viewas')?.addEventListener('click', () => {
+                    closeModal();
+                    switchViewAsUser(acc);
+                });
+
+                // Suspend (Inactive)
+                document.getElementById('um-act-suspend')?.addEventListener('click', async () => {
+                    const ok = await openConfirmDialog({
+                        title: 'Tạm ngưng tài khoản',
+                        message: `Tạm ngưng tài khoản "${acc.nickname}" (${acc.email})?\nTài khoản sẽ chuyển sang trạng thái Inactive và không thể truy cập hệ thống.`,
+                        confirmText: 'Tạm ngưng',
+                        variant: 'warning'
+                    });
+                    if (!ok) return;
+                    try {
+                        await global.WebToolAPI.updateUserRole(acc.id, 'Inactive');
+                        toast(`Đã tạm ngưng tài khoản ${acc.nickname}.`, 'success');
+                        closeModal();
+                        await reloadUsers();
+                    } catch (err) { toast(err.message, 'error'); }
+                });
+
+                // Delete / Reject
+                document.getElementById('um-act-delete')?.addEventListener('click', async () => {
+                    const ok = await openConfirmDialog({
+                        title: acc.role === 'Pending' ? 'Từ chối yêu cầu đăng ký' : 'Xóa vĩnh viễn thành viên',
+                        message: `Xóa vĩnh viễn "${acc.nickname}" (${acc.email}) khỏi hệ thống?\nHành động này không thể hoàn tác.`,
+                        confirmText: acc.role === 'Pending' ? 'Từ chối & Xóa' : 'Xóa vĩnh viễn',
+                        variant: 'danger'
+                    });
+                    if (!ok) return;
+                    try {
+                        await global.WebToolAPI.deleteUser(acc.id);
+                        toast(`Đã xóa ${acc.email}`, 'success');
+                        closeModal();
+                        await reloadUsers();
+                    } catch (err) { toast(err.message, 'error'); }
+                });
+
+                // Quick Whitelist IP
                 document.querySelectorAll('[data-quick-wl-ip]').forEach((btn) => {
                     btn.addEventListener('click', async () => {
                         const ip = btn.getAttribute('data-quick-wl-ip');
@@ -6936,9 +7425,118 @@
                                 ips: nextIps
                             });
                             toast(`Đã thêm ${ip} vào IP Whitelist!`, 'success');
-                            openUserDevicesModal(acc);
+                            openUserActionModal(acc);
                         } catch (err) { toast(err.message, 'error'); }
                     });
+                });
+
+                // Logout single device
+                document.querySelectorAll('[data-um-logout-dev]').forEach((btn) => {
+                    btn.addEventListener('click', async () => {
+                        const devId = btn.getAttribute('data-um-logout-dev');
+                        const devLabel = btn.getAttribute('data-um-logout-label') || 'Thiết bị';
+                        const isThisDevice = isSelf && myDeviceId && devId === myDeviceId;
+                        const ok = await openConfirmDialog({
+                            title: 'Đăng xuất thiết bị',
+                            message: isThisDevice
+                                ? `Đây là thiết bị bạn đang sử dụng (${devLabel}). Bạn có chắc muốn đăng xuất ngay bây giờ?`
+                                : `Buộc đăng xuất thiết bị "${devLabel}" (${devId}) của tài khoản ${acc.nickname}?`,
+                            confirmText: 'Logout thiết bị',
+                            variant: 'danger'
+                        });
+                        if (!ok) return;
+                        btn.disabled = true;
+                        try {
+                            state.forceLogoutRules = await global.WebToolAPI.forceLogoutDevice(acc.email, devId);
+                            if (isThisDevice) {
+                                closeModal();
+                                if (typeof state.callbacks.onLogout === 'function') state.callbacks.onLogout();
+                                return;
+                            }
+                            toast(`Đã gửi lệnh đăng xuất thiết bị "${devLabel}"!`, 'success');
+                            await reloadUsers();
+                            openUserActionModal(acc);
+                        } catch (err) {
+                            toast(err.message || 'Không thể đăng xuất thiết bị.', 'error');
+                            btn.disabled = false;
+                        }
+                    });
+                });
+
+                // Logout ALL devices
+                document.getElementById('um-logout-all-btn')?.addEventListener('click', async (e) => {
+                    const btn = e.currentTarget;
+                    const ok = await openConfirmDialog({
+                        title: 'Đăng xuất tất cả thiết bị',
+                        message: isSelf
+                            ? `Buộc đăng xuất TẤT CẢ thiết bị đang đăng nhập tài khoản của bạn (${acc.email}), bao gồm cả thiết bị hiện tại?`
+                            : `Buộc đăng xuất TẤT CẢ thiết bị đang đăng nhập của "${acc.nickname}" (${acc.email})?`,
+                        confirmText: 'Logout All',
+                        variant: 'danger'
+                    });
+                    if (!ok) return;
+                    btn.disabled = true;
+                    try {
+                        state.forceLogoutRules = await global.WebToolAPI.forceLogoutAllDevices(acc.email);
+                        if (isSelf) {
+                            closeModal();
+                            if (typeof state.callbacks.onLogout === 'function') state.callbacks.onLogout();
+                            return;
+                        }
+                        toast(`Đã gửi lệnh đăng xuất tất cả thiết bị của ${acc.nickname}!`, 'success');
+                        await reloadUsers();
+                        openUserActionModal(acc);
+                    } catch (err) {
+                        toast(err.message || 'Không thể đăng xuất tất cả thiết bị.', 'error');
+                        btn.disabled = false;
+                    }
+                });
+
+                // Save button (Role change + optional Guest password update)
+                document.getElementById('wt-user-action-form')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    if (!canSaveForm) return;
+
+                    const roleSelect = document.getElementById('um-role-select');
+                    const nextRole = roleSelect ? roleSelect.value : acc.role;
+                    const roleChanged = canChangeRole && nextRole && nextRole !== acc.role;
+
+                    const newPwdInput = document.getElementById('um-guest-new-pwd');
+                    const newGuestPwd = canChangeGuestPwd && newPwdInput ? newPwdInput.value : '';
+                    const pwdChanged = newGuestPwd.length > 0;
+
+                    if (pwdChanged && newGuestPwd.trim().length < 6) {
+                        toast('Mật khẩu mới cho Guest phải có tối thiểu 6 ký tự.', 'error');
+                        newPwdInput?.focus();
+                        return;
+                    }
+
+                    if (!roleChanged && !pwdChanged) {
+                        closeModal();
+                        return;
+                    }
+
+                    const saveBtn = document.getElementById('um-modal-save');
+                    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Đang lưu...'; }
+
+                    try {
+                        const savedNotes = [];
+                        if (roleChanged) {
+                            await global.WebToolAPI.updateUserRole(acc.id, nextRole);
+                            savedNotes.push(`vai trò → ${nextRole}`);
+                        }
+                        if (pwdChanged) {
+                            await global.WebToolAPI.updateGuestPassword(newGuestPwd);
+                            state.guestPassword = newGuestPwd;
+                            savedNotes.push('mật khẩu Guest');
+                        }
+                        closeModal();
+                        toast(`Đã lưu thành công (${savedNotes.join(', ')})!`, 'success');
+                        await reloadUsers();
+                    } catch (err) {
+                        toast(err.message || 'Không thể lưu thay đổi.', 'error');
+                        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '💾 Save'; }
+                    }
                 });
             }
         );
@@ -6949,20 +7547,29 @@
             el.innerHTML = `<div class="wt-card">Bạn không có quyền truy cập mục này.</div>`;
             return;
         }
-        const callerIsAdmin = isAdmin();
         const pendingCount = state.usersList.filter((u) => u.role === 'Pending').length;
         const activeCount = state.usersList.filter((u) => ['Admin', 'Manager', 'User'].includes(u.role)).length;
         const inactiveCount = state.usersList.filter((u) => u.role === 'Inactive').length;
         const ipWl = state.ipWhitelist || { enabled: false, ips: [] };
 
+        const myEmail = String(state.user?.email || '').trim().toLowerCase();
         const q = state.userSearch.trim().toLowerCase();
-        const filtered = state.usersList.filter((u) => {
-            if (state.userSubtab === 'pending' && u.role !== 'Pending') return false;
-            if (state.userSubtab === 'active' && !['Admin', 'Manager', 'User'].includes(u.role)) return false;
-            if (state.userSubtab === 'inactive' && u.role !== 'Inactive') return false;
-            if (q && !(u.nickname + ' ' + u.full_name + ' ' + u.email + ' ' + u.role).toLowerCase().includes(q)) return false;
-            return true;
-        });
+        const filtered = state.usersList
+            .filter((u) => {
+                if (state.userSubtab === 'pending' && u.role !== 'Pending') return false;
+                if (state.userSubtab === 'active' && !['Admin', 'Manager', 'User'].includes(u.role)) return false;
+                if (state.userSubtab === 'inactive' && u.role !== 'Inactive') return false;
+                if (q && !(u.nickname + ' ' + u.full_name + ' ' + u.email + ' ' + u.role).toLowerCase().includes(q)) return false;
+                return true;
+            })
+            .sort((a, b) => {
+                // Always pin the current user's own account at the very top
+                const aSelf = String(a.email || '').trim().toLowerCase() === myEmail;
+                const bSelf = String(b.email || '').trim().toLowerCase() === myEmail;
+                if (aSelf && !bSelf) return -1;
+                if (!aSelf && bSelf) return 1;
+                return 0;
+            });
 
         const totalOnlineDevices = (state.userSessions || []).filter(isSessionOnline).length;
         const totalOnlineUsers = new Set(
@@ -7053,98 +7660,61 @@
                             <div style="font-size:12px;color:var(--wt-text-muted);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
                                 <span>🟢 Đang trực tuyến: <b>${totalOnlineUsers}</b> người (<b>${totalOnlineDevices}</b> thiết bị)</span>
                                 <span>•</span>
-                                <span>Phân cấp: <b>Admin &gt; Manager &gt; User</b></span>
+                                <span>💡 Bấm vào thành viên để mở bảng thao tác &amp; thiết bị</span>
                             </div>
                         </div>
                     </div>
 
                     <div class="wt-table-wrap">
-                        <table class="wt-table">
+                        <table class="wt-table wt-users-table">
                             <thead>
                                 <tr>
                                     <th>Thành viên</th>
                                     <th>Email</th>
                                     <th>Vai trò</th>
                                     <th>Hoạt động &amp; Thiết bị</th>
-                                    <th>Thao tác</th>
                                 </tr>
                             </thead>
                             <tbody>
                                 ${filtered.length === 0
-                    ? `<tr><td colspan="5" style="text-align:center;color:var(--wt-text-muted);padding:24px;">Không có thành viên nào trong mục này.</td></tr>`
+                    ? `<tr><td colspan="4" style="text-align:center;color:var(--wt-text-muted);padding:24px;">Không có thành viên nào trong mục này.</td></tr>`
                     : filtered.map((acc) => {
-                        const isSelf = acc.email === state.user.email;
+                        const isSelf = String(acc.email || '').trim().toLowerCase() === myEmail;
                         const isGuestAcc = acc.email === 'guest@softwaresupport.net';
-                        // Strict hierarchy: Admin > Manager > User
-                        const canTouch = !isSelf && (callerIsAdmin || !['Admin', 'Manager'].includes(acc.role));
-                        let actions = '';
-
-                        const viewAsBtn = (isRealAdmin() && !isSelf)
-                            ? `<button type="button" class="wt-btn wt-btn-sm" data-u-viewas="${acc.id}" title="Xem Web-Tools dưới góc nhìn của ${esc(acc.nickname)}">👁 Xem</button>`
-                            : '';
-                        const guestPwdBtn = (isGuestAcc && !isSelf)
-                            ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-u-guest-pwd="1" title="Đổi mật khẩu đăng nhập tài khoản Guest">🔑 Đổi mật khẩu</button>`
-                            : '';
-
-                        if (isSelf) {
-                            actions = `<span style="font-size:12px;color:var(--wt-text-muted);font-style:italic;">Tài khoản của bạn</span>`;
-                        } else if (!canTouch) {
-                            actions = `${viewAsBtn}<span style="font-size:12px;color:var(--wt-text-muted);font-style:italic;">🔒 Chỉ Admin được quản lý</span>`;
-                        } else if (acc.role === 'Pending') {
-                            actions = `
-                                                ${viewAsBtn}
-                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-success" data-u-role="User" data-u-id="${acc.id}">✓ Duyệt User</button>
-                                                ${callerIsAdmin ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-u-role="Manager" data-u-id="${acc.id}">✓ Duyệt Manager</button>` : ''}
-                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">✕ Từ chối</button>
-                                            `;
-                        } else if (acc.role === 'Inactive') {
-                            actions = `
-                                                ${viewAsBtn}
-                                                ${guestPwdBtn}
-                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-success" data-u-role="User" data-u-id="${acc.id}">Kích hoạt User</button>
-                                                ${callerIsAdmin ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Kích hoạt Manager</button>` : ''}
-                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">🗑 Xóa</button>
-                                            `;
-                        } else {
-                            actions = `
-                                                ${viewAsBtn}
-                                                ${guestPwdBtn}
-                                                ${callerIsAdmin && acc.role !== 'Admin' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Admin" data-u-id="${acc.id}">Lên Admin</button>` : ''}
-                                                ${callerIsAdmin && acc.role !== 'Manager' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="Manager" data-u-id="${acc.id}">Đổi Manager</button>` : ''}
-                                                ${callerIsAdmin && acc.role !== 'User' ? `<button type="button" class="wt-btn wt-btn-sm" data-u-role="User" data-u-id="${acc.id}">Hạ User</button>` : ''}
-                                                <button type="button" class="wt-btn wt-btn-sm" data-u-role="Inactive" data-u-id="${acc.id}">Tạm ngưng</button>
-                                                <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-u-del="${acc.id}">🗑 Xóa</button>
-                                            `;
-                        }
-
                         const accSessions = getSessionsForEmail(acc.email);
                         const onlineDevices = accSessions.filter(isSessionOnline);
                         const latestSess = accSessions[0] || null;
 
                         return `
-                                            <tr>
+                                            <tr class="wt-user-row ${isSelf ? 'wt-user-row-self' : ''}" data-u-open="${esc(acc.id)}" tabindex="0" role="button" title="Bấm để mở bảng quản lý ${esc(acc.nickname)}">
                                                 <td>
-                                                    <div style="font-weight:700;">${esc(acc.nickname)}</div>
+                                                    <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                                                        <span style="font-weight:700;">${esc(acc.nickname)}</span>
+                                                        ${isSelf ? `<span class="wt-self-pill">Tài khoản của bạn</span>` : ''}
+                                                        ${isGuestAcc ? `<span class="wt-guest-pill">Guest</span>` : ''}
+                                                    </div>
                                                     <div style="font-size:12px;color:var(--wt-text-muted);">${esc(acc.full_name || '—')}${acc.staff_code ? ` • #${esc(acc.staff_code)}` : ''}</div>
                                                 </td>
                                                 <td style="font-family:monospace;font-size:12.5px;">${esc(acc.email)}</td>
                                                 <td><span class="wt-role-badge role-${esc(acc.role)}">${esc(acc.role)}</span></td>
                                                 <td>
-                                                    <div style="display:flex;flex-direction:column;gap:3px;">
-                                                        <div>
-                                                            <button type="button" class="wt-btn wt-btn-sm" data-u-devices="${acc.id}" style="padding:2px 8px;font-size:11.5px;">
-                                                                ${onlineDevices.length > 0
-                                                                    ? `<span style="color:var(--wt-success);font-weight:700;">🟢 Đang mở (${onlineDevices.length} thiết bị)</span>`
-                                                                    : `<span style="color:var(--wt-text-muted);">⚪ Offline${accSessions.length ? ` (${accSessions.length} TB)` : ''}</span>`}
-                                                            </button>
+                                                    <div class="wt-user-activity-cell">
+                                                        <div style="display:flex;flex-direction:column;gap:3px;">
+                                                            <div>
+                                                                <span class="wt-user-status-pill ${onlineDevices.length > 0 ? 'is-online' : ''}">
+                                                                    ${onlineDevices.length > 0
+                                                                        ? `🟢 Đang mở (${onlineDevices.length} thiết bị)`
+                                                                        : `⚪ Offline${accSessions.length ? ` (${accSessions.length} TB)` : ''}`}
+                                                                </span>
+                                                            </div>
+                                                            <div style="font-size:11.5px;color:var(--wt-text-muted);" title="${esc(latestSess ? formatDateTimeVN(latestSess.last_seen_at) : '')}">
+                                                                Lần cuối: <b>${esc(latestSess ? formatRelativeTimeVN(latestSess.last_seen_at) : 'Chưa ghi nhận')}</b>
+                                                                ${latestSess?.ip_address ? ` • <span style="font-family:monospace;">${esc(latestSess.ip_address)}</span>` : ''}
+                                                            </div>
                                                         </div>
-                                                        <div style="font-size:11.5px;color:var(--wt-text-muted);" title="${esc(latestSess ? formatDateTimeVN(latestSess.last_seen_at) : '')}">
-                                                            Lần cuối: <b>${esc(latestSess ? formatRelativeTimeVN(latestSess.last_seen_at) : 'Chưa ghi nhận')}</b>
-                                                            ${latestSess?.ip_address ? ` • <span style="font-family:monospace;">${esc(latestSess.ip_address)}</span>` : ''}
-                                                        </div>
+                                                        <span class="wt-user-row-chevron" aria-hidden="true">›</span>
                                                     </div>
                                                 </td>
-                                                <td><div class="wt-row" style="gap:6px;">${actions}</div></td>
                                             </tr>
                                         `;
                     }).join('')}
@@ -7275,13 +7845,22 @@
             });
         });
 
-        el.querySelectorAll('[data-u-devices]').forEach((b) => {
-            b.addEventListener('click', () => {
-                const uid = b.getAttribute('data-u-devices');
+        // Click or press Enter/Space on any user row to open the user action modal
+        el.querySelectorAll('[data-u-open]').forEach((row) => {
+            const openRowUser = () => {
+                const uid = row.getAttribute('data-u-open');
                 const acc = state.usersList.find((x) => String(x.id) === String(uid));
-                if (acc) openUserDevicesModal(acc);
+                if (acc) openUserActionModal(acc);
+            };
+            row.addEventListener('click', openRowUser);
+            row.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openRowUser();
+                }
             });
         });
+
         const sInput = document.getElementById('um-search-input');
         sInput?.addEventListener('input', () => {
             state.userSearch = sInput.value;
@@ -7305,121 +7884,6 @@
                 toast('Đã gửi tín hiệu Push Refresh thành công!', 'success');
             } catch (err) { toast(err.message, 'error'); }
         });
-
-        el.querySelectorAll('[data-u-guest-pwd]').forEach((b) => {
-            b.addEventListener('click', openGuestPasswordModal);
-        });
-
-        el.querySelectorAll('[data-u-viewas]').forEach((b) => {
-            b.addEventListener('click', () => {
-                const uid = b.getAttribute('data-u-viewas');
-                const acc = state.usersList.find((x) => String(x.id) === String(uid));
-                if (acc) switchViewAsUser(acc);
-            });
-        });
-
-        el.querySelectorAll('[data-u-role]').forEach((b) => {
-            b.addEventListener('click', async () => {
-                const uid = b.getAttribute('data-u-id');
-                const targetRole = b.getAttribute('data-u-role');
-                const acc = state.usersList.find((x) => x.id === uid);
-                if (!acc) return;
-                const ok = await openConfirmDialog({
-                    title: 'Thay đổi vai trò thành viên',
-                    message: `Đổi vai trò của "${acc.nickname}" (${acc.email}) thành ${targetRole}?`,
-                    confirmText: 'Xác nhận đổi',
-                    variant: targetRole === 'Inactive' ? 'warning' : 'primary'
-                });
-                if (!ok) return;
-                try {
-                    await global.WebToolAPI.updateUserRole(uid, targetRole);
-                    toast(`Đã cập nhật ${acc.nickname} → ${targetRole}`, 'success');
-                    await reloadUsers();
-                } catch (err) { toast(err.message, 'error'); }
-            });
-        });
-
-        el.querySelectorAll('[data-u-del]').forEach((b) => {
-            b.addEventListener('click', async () => {
-                const uid = b.getAttribute('data-u-del');
-                const acc = state.usersList.find((x) => x.id === uid);
-                if (!acc) return;
-                const ok = await openConfirmDialog({
-                    title: 'Xóa vĩnh viễn thành viên',
-                    message: `Xóa vĩnh viễn "${acc.nickname}" (${acc.email}) khỏi hệ thống?\nHành động này không thể hoàn tác.`,
-                    confirmText: 'Xóa vĩnh viễn',
-                    variant: 'danger'
-                });
-                if (!ok) return;
-                try {
-                    await global.WebToolAPI.deleteUser(uid);
-                    toast(`Đã xóa ${acc.email}`, 'success');
-                    await reloadUsers();
-                } catch (err) { toast(err.message, 'error'); }
-            });
-        });
-    }
-
-    function openGuestPasswordModal() {
-        openModal(
-            '🔑 Đổi mật khẩu tài khoản Guest',
-            `
-                <form id="wt-guest-pwd-form" class="wt-stack-md">
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tài khoản Guest</label>
-                        <input class="wt-input" value="guest@softwaresupport.net" disabled>
-                    </div>
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Mật khẩu mới * (tối thiểu 6 ký tự)</label>
-                        <input id="gp-new-pwd" class="wt-input" type="password" minlength="6" maxlength="100" placeholder="Nhập mật khẩu mới..." required>
-                    </div>
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Xác nhận mật khẩu mới *</label>
-                        <input id="gp-confirm-pwd" class="wt-input" type="password" minlength="6" maxlength="100" placeholder="Nhập lại mật khẩu mới..." required>
-                    </div>
-                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--wt-text-secondary);cursor:pointer;">
-                        <input type="checkbox" id="gp-show-pwd"> Hiện mật khẩu
-                    </label>
-                    <div class="wt-row" style="justify-content:flex-end;">
-                        <button type="button" class="wt-btn" id="gp-cancel">Hủy</button>
-                        <button type="submit" class="wt-btn wt-btn-primary" id="gp-save">💾 Lưu mật khẩu mới</button>
-                    </div>
-                </form>
-            `,
-            () => {
-                document.getElementById('gp-cancel')?.addEventListener('click', closeModal);
-                document.getElementById('gp-show-pwd')?.addEventListener('change', (e) => {
-                    const t = e.target.checked ? 'text' : 'password';
-                    const p1 = document.getElementById('gp-new-pwd');
-                    const p2 = document.getElementById('gp-confirm-pwd');
-                    if (p1) p1.type = t;
-                    if (p2) p2.type = t;
-                });
-                document.getElementById('wt-guest-pwd-form')?.addEventListener('submit', async (e) => {
-                    e.preventDefault();
-                    const p1 = document.getElementById('gp-new-pwd').value;
-                    const p2 = document.getElementById('gp-confirm-pwd').value;
-                    if (p1.trim().length < 6) {
-                        toast('Mật khẩu mới phải có tối thiểu 6 ký tự.', 'error');
-                        return;
-                    }
-                    if (p1 !== p2) {
-                        toast('Mật khẩu xác nhận không khớp.', 'error');
-                        return;
-                    }
-                    const btn = document.getElementById('gp-save');
-                    if (btn) { btn.disabled = true; btn.textContent = 'Đang lưu...'; }
-                    try {
-                        await global.WebToolAPI.updateGuestPassword(p1);
-                        closeModal();
-                        toast('Đã đổi mật khẩu cho guest@softwaresupport.net thành công!', 'success');
-                    } catch (err) {
-                        toast(err.message || 'Không thể đổi mật khẩu.', 'error');
-                        if (btn) { btn.disabled = false; btn.textContent = '💾 Lưu mật khẩu mới'; }
-                    }
-                });
-            }
-        );
     }
 
     function openAddUserModal() {
@@ -7520,10 +7984,11 @@
                 <!-- Browser Permissions -->
                 <section class="wt-card wt-stack-md">
                     <h3 class="wt-card-title">🧩 Quyền trình duyệt</h3>
-                    <div style="font-size:13px;color:var(--wt-text-secondary);">Cấp quyền Clipboard và Pop-ups để dùng mượt tính năng Dán nhanh &amp; Mở Combo nhiều tab.</div>
+                    <div style="font-size:13px;color:var(--wt-text-secondary);">Cấp quyền Clipboard, Pop-ups và Thông báo Desktop để dùng mượt tính năng Dán nhanh, Mở Combo nhiều tab &amp; nhận nhắc lịch hẹn.</div>
                     <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
                         <button type="button" id="perm-clipboard-btn" class="wt-btn wt-btn-sm">${isClipboardPermOk() ? '✓ Clipboard đã bật' : '📋 Kiểm tra quyền Clipboard'}</button>
                         <button type="button" id="perm-popup-btn" class="wt-btn wt-btn-sm">${isPopupPermOk() ? '✓ Pop-up đã bật' : '🪟 Kiểm tra mở Pop-up'}</button>
+                        <button type="button" id="perm-notif-btn" class="wt-btn wt-btn-sm">${isNotificationPermOk() ? '✓ Thông báo đã bật' : (typeof Notification !== 'undefined' && Notification.permission === 'denied' ? '🚫 Thông báo đang bị chặn' : '🔔 Bật quyền Thông báo')}</button>
                     </div>
                 </section>
             </div>
@@ -7562,6 +8027,11 @@
             checkPopupPermission();
             renderSettingsView(el);
         });
+
+        document.getElementById('perm-notif-btn')?.addEventListener('click', async () => {
+            await checkNotificationPermission();
+            renderSettingsView(el);
+        });
     }
 
     // ========================================================================
@@ -7571,9 +8041,26 @@
     function renderProfileView(el) {
         const u = state.user;
         const prefs = u.ui_preferences || {};
+        const curOnboard = getMyOnboardIdentity();
+        const resources = state.onboardResources || [];
+        const resourceIds = new Set(resources.map((r) => String(r.id)));
         const timing = global.WebToolAPI.getSessionTiming();
         const loginDateStr = formatDateVN(timing.loginAt);
         const logoutDateStr = formatDateVN(timing.expiresAt);
+
+        const buildOnboardStaffOptionsHtml = (resList, selectedId, savedName) => {
+            const ids = new Set((resList || []).map((r) => String(r.id)));
+            const missingSavedOpt = selectedId && !ids.has(selectedId)
+                ? `<option value="${esc(selectedId)}" data-name="${esc(savedName || selectedId)}" selected>${esc(savedName || selectedId)}</option>`
+                : '';
+            return `
+                <option value="">— Chưa gán (tắt thông báo lịch cá nhân) —</option>
+                ${missingSavedOpt}
+                ${(resList || []).map((r) => `
+                    <option value="${esc(r.id)}" data-name="${esc(r.title)}" ${String(r.id) === selectedId ? 'selected' : ''}>${esc(r.title)}</option>
+                `).join('')}
+            `;
+        };
 
         el.innerHTML = `
             <div class="wt-grid-2">
@@ -7607,6 +8094,22 @@
                             <div>
                                 <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tên EN (dùng trong SMS)</label>
                                 <input id="pf-name-en" class="wt-input" value="${esc(prefs.smsNameEn || '')}" maxlength="60" placeholder="VD: Loc Nguyen">
+                            </div>
+                        </div>
+                        <div>
+                            <label for="pf-onboard-staff" style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Nhân viên trên Lịch Onboard</label>
+                            <div class="wt-row" style="gap:6px;">
+                                <select id="pf-onboard-staff" class="wt-select" style="flex:1;" ${isViewingAs() ? 'disabled' : ''}>
+                                    ${buildOnboardStaffOptionsHtml(resources, curOnboard.staffId, curOnboard.staffName)}
+                                </select>
+                                <button type="button" id="pf-onboard-reload" class="wt-btn wt-btn-sm" title="Tải lại danh sách nhân viên Lịch Onboard" ${isViewingAs() ? 'disabled' : ''}>🔄</button>
+                            </div>
+                            <div id="pf-onboard-hint" style="font-size:11.5px;color:var(--wt-text-muted);margin-top:4px;">
+                                ${resources.length === 0
+                                    ? 'Đang tải danh sách nhân viên từ Lịch Onboard...'
+                                    : (curOnboard.staffId
+                                        ? `✓ Đang liên kết với cột "${esc(curOnboard.staffName || curOnboard.staffId)}" để nhận nhắc lịch hẹn cá nhân.`
+                                        : 'Chọn đúng tên của bạn trên Lịch Onboard để tự động nhận thông báo lịch hẹn cá nhân.')}
                             </div>
                         </div>
                         <button type="submit" class="wt-btn wt-btn-primary" ${isViewingAs() ? 'disabled title="Đang ở chế độ xem tài khoản khác"' : ''}>💾 ${isViewingAs() ? 'Chế độ chỉ xem' : 'Lưu hồ sơ'}</button>
@@ -7654,23 +8157,86 @@
             </div>
         `;
 
+        const refreshProfileOnboardSelect = async (forceReload = false) => {
+            const sel = document.getElementById('pf-onboard-staff');
+            const hint = document.getElementById('pf-onboard-hint');
+            const rBtn = document.getElementById('pf-onboard-reload');
+            if (!sel) return;
+            const prevSelected = sel.value || curOnboard.staffId;
+            if (rBtn) rBtn.disabled = true;
+            if (hint && forceReload) hint.textContent = 'Đang tải danh sách nhân viên từ Lịch Onboard...';
+            try {
+                await loadOnboardCalendarData(state.onboardDate || getHoustonTodayStr(), forceReload);
+                if (state.activeView !== 'profile') return;
+                const liveSel = document.getElementById('pf-onboard-staff');
+                const liveHint = document.getElementById('pf-onboard-hint');
+                const freshList = state.onboardResources || [];
+                if (liveSel) {
+                    liveSel.innerHTML = buildOnboardStaffOptionsHtml(freshList, prevSelected, curOnboard.staffName);
+                }
+                if (liveHint) {
+                    if (freshList.length === 0) {
+                        liveHint.textContent = 'Chưa tải được danh sách nhân viên Lịch Onboard. Bấm 🔄 để thử lại.';
+                    } else if (prevSelected) {
+                        const opt = liveSel && liveSel.selectedIndex >= 0 ? liveSel.options[liveSel.selectedIndex] : null;
+                        const label = opt ? (opt.getAttribute('data-name') || opt.textContent || prevSelected) : prevSelected;
+                        liveHint.textContent = `✓ Đang liên kết với cột "${label}" để nhận nhắc lịch hẹn cá nhân.`;
+                    } else {
+                        liveHint.textContent = 'Chọn đúng tên của bạn trên Lịch Onboard để tự động nhận thông báo lịch hẹn cá nhân.';
+                    }
+                }
+            } catch (_) {
+                if (hint) hint.textContent = 'Không thể tải danh sách nhân viên Lịch Onboard. Bấm 🔄 để thử lại.';
+            } finally {
+                if (rBtn && !isViewingAs()) rBtn.disabled = false;
+            }
+        };
+
+        if (resources.length === 0) {
+            refreshProfileOnboardSelect(false);
+        }
+
+        document.getElementById('pf-onboard-reload')?.addEventListener('click', () => {
+            refreshProfileOnboardSelect(true);
+        });
+
         document.getElementById('wt-profile-form')?.addEventListener('submit', async (e) => {
             e.preventDefault();
             try {
                 const smsNameVn = document.getElementById('pf-name-vn').value.trim();
                 const smsNameEn = document.getElementById('pf-name-en').value.trim();
+                const obSel = document.getElementById('pf-onboard-staff');
+                const onboardStaffId = obSel ? String(obSel.value || '').trim() : curOnboard.staffId;
+                const obOpt = obSel && obSel.selectedIndex >= 0 ? obSel.options[obSel.selectedIndex] : null;
+                const onboardStaffName = onboardStaffId && obOpt
+                    ? (obOpt.getAttribute('data-name') || obOpt.textContent || '').trim()
+                    : '';
+                const onboardChanged = onboardStaffId !== curOnboard.staffId || onboardStaffName !== curOnboard.staffName;
+
                 const updated = await global.WebToolAPI.updateOwnProfile({
                     nickname: document.getElementById('pf-nickname').value,
                     full_name: document.getElementById('pf-fullname').value,
                     staff_code: document.getElementById('pf-code').value
                 });
-                const mergedPrefs = await global.WebToolAPI.updateUiPreferences({ smsNameVn, smsNameEn });
+                const mergedPrefs = await global.WebToolAPI.updateUiPreferences({
+                    smsNameVn,
+                    smsNameEn,
+                    onboardStaffId,
+                    onboardStaffName
+                });
                 updated.ui_preferences = mergedPrefs;
                 state.user = updated;
+                if (!isViewingAs()) state.realUser = updated;
+                if (onboardChanged) {
+                    state.onboardAlertSnapshot = null;
+                    state.onboardRemindedKeys = new Set();
+                    if (onboardStaffId) checkMyOnboardNotifications(true);
+                }
                 const nameEl = document.getElementById('wt-topbar-username');
                 if (nameEl) nameEl.textContent = updated.nickname;
                 updateBadges();
                 renderCustomDock();
+                renderProfileView(el);
                 toast('Đã cập nhật hồ sơ cá nhân!', 'success');
             } catch (err) { toast(err.message, 'error'); }
         });
@@ -7726,14 +8292,18 @@
 
     async function reloadUsers() {
         if (!isManagerOrAdmin()) return;
-        const [users, sessions, ipWl] = await Promise.all([
+        const [users, sessions, ipWl, logoutRules, guestPwd] = await Promise.all([
             global.WebToolAPI.listUsers(),
             global.WebToolAPI.listUserSessions().catch(() => []),
-            global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] }))
+            global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] })),
+            global.WebToolAPI.getForceLogoutRules().catch(() => ({ devices: {}, users: {} })),
+            global.WebToolAPI.getGuestPassword().catch(() => '')
         ]);
         state.usersList = users;
         state.userSessions = sessions;
         state.ipWhitelist = ipWl;
+        state.forceLogoutRules = logoutRules || { devices: {}, users: {} };
+        state.guestPassword = guestPwd || '';
         updateBadges();
         if (state.activeView === 'users' || state.activeView === 'dashboard') renderActiveView();
     }
@@ -7744,7 +8314,7 @@
             if (hb && hb.ip) state.myPublicIp = hb.ip;
         }).catch(() => {});
 
-        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users, sessions, ipWl] = await Promise.all([
+        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users, sessions, ipWl, logoutRules, guestPwd] = await Promise.all([
             global.WebToolAPI.initMainInterface(),
             global.WebToolAPI.getMoreDocuments(),
             global.WebToolAPI.getDocumentTags(),
@@ -7755,7 +8325,9 @@
             isManagerOrAdmin() ? global.WebToolAPI.getAllDocumentRequestsDetailed() : Promise.resolve([]),
             isManagerOrAdmin() ? global.WebToolAPI.listUsers() : Promise.resolve([]),
             isManagerOrAdmin() ? global.WebToolAPI.listUserSessions().catch(() => []) : Promise.resolve([]),
-            isManagerOrAdmin() ? global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] })) : Promise.resolve({ enabled: false, ips: [] })
+            isManagerOrAdmin() ? global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] })) : Promise.resolve({ enabled: false, ips: [] }),
+            global.WebToolAPI.getForceLogoutRules().catch(() => ({ devices: {}, users: {} })),
+            isManagerOrAdmin() ? global.WebToolAPI.getGuestPassword().catch(() => '') : Promise.resolve('')
         ]);
 
         state.profileLinks = mainRes.profile || [];
@@ -7770,6 +8342,8 @@
         state.usersList = users;
         state.userSessions = sessions;
         state.ipWhitelist = ipWl;
+        state.forceLogoutRules = logoutRules || { devices: {}, users: {} };
+        state.guestPassword = guestPwd || '';
         state.personalSmsList = parsePersonalSms(state.user.personal_sms || '');
         state.favoriteIds = new Set(
             String(state.user.favorite_doc_ids || '')
@@ -7801,6 +8375,20 @@
                     state.lastRefreshTs = newTs;
                 }
             },
+            onForceLogoutRules: (newRules) => {
+                state.forceLogoutRules = newRules || { devices: {}, users: {} };
+                const check = global.WebToolAPI.isCurrentDeviceForceLoggedOutSync(
+                    state.forceLogoutRules,
+                    state.realUser?.email
+                );
+                if (check.forced) {
+                    triggerRemoteForceLogout();
+                    return;
+                }
+                if (isManagerOrAdmin() && state.activeView === 'users') {
+                    renderActiveView();
+                }
+            },
             onRequestsChanged: () => {
                 if (isManagerOrAdmin()) reloadDocuments();
             },
@@ -7815,12 +8403,24 @@
             }
         });
 
-        // 60s heartbeat + IP whitelist check (for User role) + 30-day session expiry + refresh timestamp
+        // 60s heartbeat + remote force-logout check + IP whitelist check (for User role) + 30-day session expiry + refresh timestamp
         state.pollTimer = setInterval(async () => {
             if (global.WebToolAPI.isSessionExpired()) {
                 if (state.callbacks.onSessionExpired) state.callbacks.onSessionExpired();
                 return;
             }
+            try {
+                const rules = await global.WebToolAPI.getForceLogoutRules();
+                state.forceLogoutRules = rules || { devices: {}, users: {} };
+                const flCheck = global.WebToolAPI.isCurrentDeviceForceLoggedOutSync(
+                    state.forceLogoutRules,
+                    state.realUser?.email
+                );
+                if (flCheck.forced) {
+                    triggerRemoteForceLogout();
+                    return;
+                }
+            } catch (_) { }
             try {
                 const hb = await global.WebToolAPI.sendHeartbeat();
                 if (hb && hb.ip) state.myPublicIp = hb.ip;
@@ -7862,6 +8462,7 @@
     global.WebToolWorkspace = {
         async mount(mountEl, session, callbacks = {}) {
             if (state.mounted) this.unmount();
+            isHandlingForceLogout = false;
             state.mounted = true;
             state.mountEl = mountEl;
             state.session = session;
@@ -7941,6 +8542,9 @@
         state.otherLinks = [];
         state.usersList = [];
         state.userSessions = [];
+        state.forceLogoutRules = { devices: {}, users: {} };
+        state.guestPassword = '';
+        isHandlingForceLogout = false;
         state.ipWhitelist = { enabled: false, ips: [] };
         state.docRequests = [];
         state.privateConfig = {};

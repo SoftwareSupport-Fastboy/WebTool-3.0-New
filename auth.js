@@ -173,7 +173,7 @@
                 const link = document.createElement('link');
                 link.id = 'wt-workspace-css';
                 link.rel = 'stylesheet';
-                link.href = 'app-workspace.css?v=8';
+                link.href = 'app-workspace.css?v=12';
                 document.head.appendChild(link);
             }
 
@@ -186,7 +186,7 @@
             }
             const script = document.createElement('script');
             script.id = 'wt-workspace-js';
-            script.src = 'app-workspace.js?v=19';
+            script.src = 'app-workspace.js?v=25';
             script.onload = () => {
                 workspaceAssetsLoaded = true;
                 resolve();
@@ -217,7 +217,14 @@
                 if (!session.authenticated) {
                     destroyPostLoginWorkspace();
                     showAuthPanel('login');
-                    if (session.expired) {
+                    if (session.forceLoggedOut) {
+                        switchAuthTab('login');
+                        showFeedback(
+                            'auth-feedback-box',
+                            'warning',
+                            'Phiên đăng nhập trên thiết bị này đã được đăng xuất từ xa. Vui lòng đăng nhập lại.'
+                        );
+                    } else if (session.expired) {
                         switchAuthTab('login');
                         showFeedback(
                             'auth-feedback-box',
@@ -302,7 +309,8 @@
                     mountedUserEmail = session.user.email;
                     await global.WebToolWorkspace.mount(mount, session, {
                         onLogout: handleSignOut,
-                        onSessionExpired: syncSession
+                        onSessionExpired: syncSession,
+                        onForceLoggedOut: handleForceLoggedOut
                     });
                 }
             } catch (err) {
@@ -399,6 +407,15 @@
                 btn.textContent = 'Gửi đăng ký chờ duyệt';
             }
         }
+    }
+
+    async function handleForceLoggedOut() {
+        await handleSignOut();
+        showFeedback(
+            'auth-feedback-box',
+            'warning',
+            'Phiên đăng nhập trên thiết bị này đã được đăng xuất từ xa. Vui lòng đăng nhập lại.'
+        );
     }
 
     async function handleSignOut() {

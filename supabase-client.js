@@ -33,11 +33,16 @@
 
     const GUEST_EMAIL = 'guest@softwaresupport.net';
     const DEVICE_ID_STORAGE_KEY = 'wt4_device_id_v1';
+    const GUEST_PASSWORD_SETTING_KEY = 'guest_current_password';
+    const FORCE_LOGOUT_RULES_KEY = 'force_logout_rules';
+    const FORCE_LOGOUT_ACK_KEY = 'wt4_force_logout_ack_v1';
+    const FRESH_LOGIN_PENDING_KEY = 'wt4_fresh_login_pending_v1';
 
     const AUTH_STORAGE_KEY = 'webtool3-supabase-auth';
     const LOGIN_TIMESTAMP_KEY = 'webtool3_auth_login_at';
     const SESSION_MAX_AGE_DAYS = 30;
     const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+    const FORCE_LOGOUT_RETENTION_MS = (SESSION_MAX_AGE_DAYS + 5) * 24 * 60 * 60 * 1000;
 
     const cfg = global.WEBTOOL_SUPABASE_CONFIG || {};
     const rawUrl = String(cfg.url || '').trim();
@@ -69,6 +74,101 @@
         try {
             global.localStorage.removeItem(LOGIN_TIMESTAMP_KEY);
         } catch (_) { }
+    }
+
+    function readForceLogoutAckTs(email) {
+        try {
+            const raw = global.localStorage.getItem(FORCE_LOGOUT_ACK_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            const cleanEmail = String(email || '').trim().toLowerCase();
+            if (!parsed || parsed.email !== cleanEmail) return null;
+            const ts = Number(parsed.ts);
+            return Number.isFinite(ts) && ts >= 0 ? ts : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function writeForceLogoutAckTs(email, ts) {
+        try {
+            const cleanEmail = String(email || '').trim().toLowerCase();
+            const safeTs = Number.isFinite(Number(ts)) && Number(ts) >= 0 ? Number(ts) : 0;
+            global.localStorage.setItem(FORCE_LOGOUT_ACK_KEY, JSON.stringify({ email: cleanEmail, ts: safeTs }));
+        } catch (_) { }
+    }
+
+    function clearForceLogoutAckTs() {
+        try {
+            global.localStorage.removeItem(FORCE_LOGOUT_ACK_KEY);
+        } catch (_) { }
+    }
+
+    function markFreshLoginPending() {
+        try {
+            global.localStorage.setItem(FRESH_LOGIN_PENDING_KEY, String(Date.now()));
+        } catch (_) { }
+    }
+
+    function consumeFreshLoginPending() {
+        try {
+            const raw = global.localStorage.getItem(FRESH_LOGIN_PENDING_KEY);
+            global.localStorage.removeItem(FRESH_LOGIN_PENDING_KEY);
+            const ts = raw ? Number(raw) : NaN;
+            // Valid within 15 minutes of clicking Sign In
+            return Number.isFinite(ts) && ts > 0 && (Date.now() - ts) < 15 * 60 * 1000;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function normalizeForceLogoutRules(rawValue) {
+        const fallback = { devices: {}, users: {} };
+        if (!rawValue) return fallback;
+        try {
+            const parsed = typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue;
+            if (!parsed || typeof parsed !== 'object') return fallback;
+            const devices = {};
+            const users = {};
+            if (parsed.devices && typeof parsed.devices === 'object') {
+                Object.keys(parsed.devices).forEach((k) => {
+                    const n = Number(parsed.devices[k]);
+                    if (Number.isFinite(n) && n > 0) devices[String(k).trim().toLowerCase()] = n;
+                });
+            }
+            if (parsed.users && typeof parsed.users === 'object') {
+                Object.keys(parsed.users).forEach((k) => {
+                    const n = Number(parsed.users[k]);
+                    if (Number.isFinite(n) && n > 0) users[String(k).trim().toLowerCase()] = n;
+                });
+            }
+            return { devices, users };
+        } catch (_) {
+            return fallback;
+        }
+    }
+
+    function pruneForceLogoutRules(rules) {
+        const cutoff = Date.now() - FORCE_LOGOUT_RETENTION_MS;
+        const normalized = normalizeForceLogoutRules(rules);
+        const devices = {};
+        const users = {};
+        Object.keys(normalized.users).forEach((k) => {
+            if (normalized.users[k] >= cutoff) users[k] = normalized.users[k];
+        });
+        Object.keys(normalized.devices).forEach((k) => {
+            if (normalized.devices[k] >= cutoff) devices[k] = normalized.devices[k];
+        });
+        return { devices, users };
+    }
+
+    function getEffectiveForceLogoutTs(rules, email, deviceId) {
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        const cleanDev = String(deviceId || '').trim().toLowerCase();
+        if (!cleanEmail || !rules) return 0;
+        const userTs = Number((rules.users && rules.users[cleanEmail]) || 0);
+        const devTs = cleanDev ? Number((rules.devices && rules.devices[`${cleanEmail}::${cleanDev}`]) || 0) : 0;
+        return Math.max(Number.isFinite(userTs) ? userTs : 0, Number.isFinite(devTs) ? devTs : 0);
     }
 
     let supabaseClient = null;
@@ -318,6 +418,8 @@
         async signInWithGoogle() {
             const client = requireClient();
             clearLoginTimestamp();
+            clearForceLogoutAckTs();
+            markFreshLoginPending();
             const redirectTo = `${global.location.origin}${global.location.pathname}`;
             const { error } = await client.auth.signInWithOAuth({
                 provider: 'google',
@@ -344,6 +446,7 @@
                 throw new Error('Vui lòng nhập mật khẩu.');
             }
             clearLoginTimestamp();
+            clearForceLogoutAckTs();
             const { data, error } = await client.auth.signInWithPassword({
                 email: cleanedEmail,
                 password: rawPassword
@@ -355,8 +458,23 @@
                 }
                 throw mapSupabaseError(error, 'Không thể đăng nhập bằng mật khẩu.');
             }
+            const rules = await this.getForceLogoutRules().catch(() => ({ devices: {}, users: {} }));
+            const effectiveTs = getEffectiveForceLogoutTs(rules, cleanedEmail, getOrCreateDeviceId());
+            writeForceLogoutAckTs(cleanedEmail, effectiveTs);
             writeLoginTimestamp(Date.now());
             return data;
+        },
+
+        async getGuestPassword() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.appSettings)
+                .select('value')
+                .eq('key', GUEST_PASSWORD_SETTING_KEY)
+                .maybeSingle();
+
+            if (error || !data || data.value == null) return '';
+            return String(data.value);
         },
 
         async updateGuestPassword(newPassword) {
@@ -372,7 +490,20 @@
             if (error) {
                 throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền đổi mật khẩu tài khoản Guest.');
             }
-            return data || { status: 'ok', message: 'Đã cập nhật mật khẩu cho tài khoản Guest.' };
+            // Persist current guest password in app_settings so Admin/Manager can view it in the user panel
+            try {
+                const user = currentUserCache;
+                await client
+                    .from(TABLES.appSettings)
+                    .upsert({
+                        key: GUEST_PASSWORD_SETTING_KEY,
+                        value: pwd,
+                        updated_by_email: user ? user.email : null
+                    }, { onConflict: 'key' });
+            } catch (e) {
+                console.warn('Could not persist guest_current_password:', e?.message || e);
+            }
+            return data || { status: 'ok', password: pwd, message: 'Đã cập nhật mật khẩu cho tài khoản Guest.' };
         },
 
         async setMemberOnboardStaff(userId, staffId, staffName) {
@@ -397,6 +528,7 @@
             } catch (_) {}
             currentUserCache = null;
             clearLoginTimestamp();
+            clearForceLogoutAckTs();
             if (!supabaseClient) return;
             const { error } = await supabaseClient.auth.signOut({ scope: 'local' });
             if (error) {
@@ -417,14 +549,13 @@
             }
 
             const authUser = data.session.user;
+            const email = authUser.email.trim().toLowerCase();
+            const isFreshLogin = consumeFreshLoginPending();
 
             let loginAt = readLoginTimestamp();
             const serverSignInMs = authUser.last_sign_in_at ? Date.parse(authUser.last_sign_in_at) : NaN;
-            if (!loginAt) {
-                loginAt = Number.isFinite(serverSignInMs) ? serverSignInMs : Date.now();
-                writeLoginTimestamp(loginAt);
-            } else if (Number.isFinite(serverSignInMs) && serverSignInMs > loginAt) {
-                loginAt = serverSignInMs;
+            if (!loginAt || isFreshLogin) {
+                loginAt = isFreshLogin ? Date.now() : (Number.isFinite(serverSignInMs) ? serverSignInMs : Date.now());
                 writeLoginTimestamp(loginAt);
             }
 
@@ -433,7 +564,25 @@
                 return { authenticated: false, authorized: false, expired: true, configured: true };
             }
 
-            const email = authUser.email.trim().toLowerCase();
+            // Remote Force-Logout check (per-device or all-devices)
+            try {
+                const rules = await this.getForceLogoutRules();
+                const effectiveRuleTs = getEffectiveForceLogoutTs(rules, email, getOrCreateDeviceId());
+                if (isFreshLogin) {
+                    writeForceLogoutAckTs(email, effectiveRuleTs);
+                } else {
+                    const ackTs = readForceLogoutAckTs(email);
+                    const isForced = effectiveRuleTs > 0 && (ackTs !== null ? effectiveRuleTs > ackTs : effectiveRuleTs >= loginAt);
+                    if (isForced) {
+                        await this.signOut();
+                        return { authenticated: false, authorized: false, forceLoggedOut: true, configured: true };
+                    }
+                    if (ackTs === null) {
+                        writeForceLogoutAckTs(email, effectiveRuleTs);
+                    }
+                }
+            } catch (_) { }
+
             const picture =
                 (authUser.user_metadata && (authUser.user_metadata.avatar_url || authUser.user_metadata.picture)) ||
                 null;
@@ -974,6 +1123,119 @@
             return data || [];
         },
 
+        async getForceLogoutRules() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.appSettings)
+                .select('value')
+                .eq('key', FORCE_LOGOUT_RULES_KEY)
+                .maybeSingle();
+
+            if (error || !data || !data.value) {
+                return { devices: {}, users: {} };
+            }
+            return normalizeForceLogoutRules(data.value);
+        },
+
+        getForceLogoutTsForSession(rules, email, deviceId) {
+            return getEffectiveForceLogoutTs(rules, email, deviceId);
+        },
+
+        isCurrentDeviceForceLoggedOutSync(rules, emailOverride) {
+            const email = String(emailOverride || currentUserCache?.email || '').trim().toLowerCase();
+            if (!email || !rules) return { forced: false, ruleTs: 0 };
+            const effectiveRuleTs = getEffectiveForceLogoutTs(rules, email, getOrCreateDeviceId());
+            if (effectiveRuleTs <= 0) return { forced: false, ruleTs: 0 };
+            const ackTs = readForceLogoutAckTs(email);
+            const loginAt = readLoginTimestamp();
+            const forced = ackTs !== null ? effectiveRuleTs > ackTs : (!loginAt || effectiveRuleTs >= loginAt);
+            return { forced, ruleTs: effectiveRuleTs };
+        },
+
+        async checkCurrentDeviceForceLoggedOut(preloadedRules = null) {
+            if (!currentUserCache?.email) return { forced: false, ruleTs: 0 };
+            const rules = preloadedRules || await this.getForceLogoutRules().catch(() => ({ devices: {}, users: {} }));
+            return this.isCurrentDeviceForceLoggedOutSync(rules, currentUserCache.email);
+        },
+
+        async forceLogoutDevice(email, deviceId) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể đăng xuất thiết bị.');
+            const client = requireClient();
+            const cleanEmail = String(email || '').trim().toLowerCase();
+            const cleanDev = String(deviceId || '').trim();
+            if (!cleanEmail || !cleanDev) throw new Error('Thiếu thông tin tài khoản hoặc thiết bị.');
+
+            const current = await this.getForceLogoutRules().catch(() => ({ devices: {}, users: {} }));
+            const nextRules = pruneForceLogoutRules(current);
+            const key = `${cleanEmail}::${cleanDev.toLowerCase()}`;
+            const prev = Number(nextRules.devices[key] || 0);
+            nextRules.devices[key] = Math.max(Date.now(), prev + 1);
+
+            const user = currentUserCache;
+            const { error } = await client
+                .from(TABLES.appSettings)
+                .upsert({
+                    key: FORCE_LOGOUT_RULES_KEY,
+                    value: JSON.stringify(nextRules),
+                    updated_by_email: user ? user.email : null
+                }, { onConflict: 'key' });
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền đăng xuất thiết bị.');
+
+            // Best-effort mark session offline in user_sessions if RLS permits
+            try {
+                await client
+                    .from(TABLES.userSessions)
+                    .update({ is_online: false })
+                    .ilike('user_email', cleanEmail)
+                    .eq('device_id', cleanDev);
+            } catch (_) { }
+
+            return nextRules;
+        },
+
+        async forceLogoutAllDevices(email) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể đăng xuất thiết bị.');
+            const client = requireClient();
+            const cleanEmail = String(email || '').trim().toLowerCase();
+            if (!cleanEmail) throw new Error('Thiếu email tài khoản.');
+
+            const current = await this.getForceLogoutRules().catch(() => ({ devices: {}, users: {} }));
+            const nextRules = pruneForceLogoutRules(current);
+            const prev = Number(nextRules.users[cleanEmail] || 0);
+            const nextTs = Math.max(Date.now(), prev + 1);
+            nextRules.users[cleanEmail] = nextTs;
+
+            // Clean per-device entries for this email that are now superseded by the all-devices rule
+            const prefix = `${cleanEmail}::`;
+            Object.keys(nextRules.devices).forEach((k) => {
+                if (k.startsWith(prefix) && nextRules.devices[k] <= nextTs) {
+                    delete nextRules.devices[k];
+                }
+            });
+
+            const user = currentUserCache;
+            const { error } = await client
+                .from(TABLES.appSettings)
+                .upsert({
+                    key: FORCE_LOGOUT_RULES_KEY,
+                    value: JSON.stringify(nextRules),
+                    updated_by_email: user ? user.email : null
+                }, { onConflict: 'key' });
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền đăng xuất tất cả thiết bị.');
+
+            // Best-effort mark all sessions for this user offline in user_sessions if RLS permits
+            try {
+                await client
+                    .from(TABLES.userSessions)
+                    .update({ is_online: false })
+                    .ilike('user_email', cleanEmail);
+            } catch (_) { }
+
+            return nextRules;
+        },
+
         async getSharedSMS() {
             const client = requireClient();
             const { data, error } = await client
@@ -1307,9 +1569,16 @@
             if (error) throw mapSupabaseError(error, 'Không thể tải danh sách thành viên.');
 
             const roleRank = { Pending: 0, Admin: 1, Manager: 2, User: 3, Inactive: 4 };
+            const myEmail = String(currentUserCache?.email || '').trim().toLowerCase();
             return (data || [])
                 .map(normalizeUser)
                 .sort((a, b) => {
+                    if (myEmail) {
+                        const aSelf = a.email === myEmail;
+                        const bSelf = b.email === myEmail;
+                        if (aSelf && !bSelf) return -1;
+                        if (!aSelf && bSelf) return 1;
+                    }
                     const ra = roleRank[a.role] ?? 9;
                     const rb = roleRank[b.role] ?? 9;
                     if (ra !== rb) return ra - rb;
@@ -1344,6 +1613,16 @@
 
         async updateUser(userId, payload) {
             const client = requireClient();
+            if (payload.role !== undefined && payload.role !== 'User') {
+                const { data: targetRow } = await client
+                    .from(TABLES.users)
+                    .select('email')
+                    .eq('id', userId)
+                    .maybeSingle();
+                if (targetRow && String(targetRow.email || '').trim().toLowerCase() === GUEST_EMAIL) {
+                    throw new Error('Tài khoản Guest luôn cố định vai trò User và không thể thay đổi.');
+                }
+            }
             const body = {};
             if (payload.nickname !== undefined) body.nickname = String(payload.nickname).trim();
             if (payload.full_name !== undefined) body.full_name = String(payload.full_name).trim();
@@ -1367,6 +1646,14 @@
 
         async deleteUser(userId) {
             const client = requireClient();
+            const { data: targetRow } = await client
+                .from(TABLES.users)
+                .select('email')
+                .eq('id', userId)
+                .maybeSingle();
+            if (targetRow && String(targetRow.email || '').trim().toLowerCase() === GUEST_EMAIL) {
+                throw new Error('Không thể xóa tài khoản Guest mặc định của hệ thống.');
+            }
             const { error } = await client.from(TABLES.users).delete().eq('id', userId);
             if (error) throw mapSupabaseError(error, 'Không thể xóa thành viên.');
             return true;
@@ -1378,6 +1665,7 @@
 
         subscribeRealtime({
             onRefreshTimestamp,
+            onForceLogoutRules,
             onRequestsChanged,
             onDocumentsChanged,
             onAnnouncementsChanged,
@@ -1399,6 +1687,22 @@
                     (payload) => {
                         const val = payload?.new?.value;
                         if (val != null) onRefreshTimestamp(String(val));
+                    }
+                );
+            }
+
+            if (onForceLogoutRules) {
+                channel = channel.on(
+                    'postgres_changes',
+                    {
+                        event: '*',
+                        schema: 'public',
+                        table: TABLES.appSettings,
+                        filter: `key=eq.${FORCE_LOGOUT_RULES_KEY}`
+                    },
+                    (payload) => {
+                        const val = payload?.new?.value;
+                        onForceLogoutRules(normalizeForceLogoutRules(val));
                     }
                 );
             }
