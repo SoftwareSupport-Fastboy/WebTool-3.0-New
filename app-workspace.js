@@ -5972,6 +5972,7 @@
             if (!list.length) {
                 return `<tr><td colspan="3" class="wt-ob-assign-empty">Không tìm thấy thành viên phù hợp.</td></tr>`;
             }
+            const callerIsAdmin = isAdmin();
             return list.map((m) => {
                 const uid = String(m.id);
                 const origId = String(m.ui_preferences?.onboardStaffId || '').trim();
@@ -5979,6 +5980,7 @@
                 const effId = getEffectiveStaffId(m);
                 const isDirty = pendingChanges.has(uid);
                 const isAssigned = Boolean(effId);
+                const canEditRow = callerIsAdmin || m.email === state.user?.email || !['Admin', 'Manager'].includes(m.role);
                 const missingSavedOpt = origId && !resourceIds.has(origId)
                     ? `<option value="${esc(origId)}" data-sname="${esc(origName || origId)}" ${effId === origId ? 'selected' : ''}>${esc(origName || origId)} (đã lưu)</option>`
                     : '';
@@ -5996,7 +5998,7 @@
                         </td>
                         <td><span class="wt-role-badge role-${esc(m.role)}">${esc(m.role)}</span></td>
                         <td>
-                            <select class="wt-select wt-ob-assign-select ${isAssigned ? 'is-assigned' : ''} ${isDirty ? 'is-dirty' : ''}" data-assign-uid="${esc(uid)}" data-orig-sid="${esc(origId)}">
+                            <select class="wt-select wt-ob-assign-select ${isAssigned ? 'is-assigned' : ''} ${isDirty ? 'is-dirty' : ''}" data-assign-uid="${esc(uid)}" data-orig-sid="${esc(origId)}" ${!canEditRow || isViewingAs() ? 'disabled title="Chỉ Admin mới có quyền gán cho Admin / Manager khác"' : ''}>
                                 <option value="">— Chưa gán —</option>
                                 ${missingSavedOpt}
                                 ${resources.map((r) => `

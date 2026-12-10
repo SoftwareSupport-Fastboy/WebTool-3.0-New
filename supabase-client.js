@@ -509,15 +509,44 @@
         async setMemberOnboardStaff(userId, staffId, staffName) {
             if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể gán nhân viên.');
             const client = requireClient();
-            const { data, error } = await client.rpc(RPC.setMemberOnboardStaff, {
-                p_user_id: Number(userId),
-                p_staff_id: String(staffId || '').trim(),
-                p_staff_name: String(staffName || '').trim()
-            });
-            if (error) {
-                throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền gán nhân viên Lịch Onboard.');
+            const cleanUserId = String(userId || '').trim();
+            const cleanStaffId = String(staffId || '').trim();
+            const cleanStaffName = String(staffName || '').trim();
+            if (!cleanUserId) throw new Error('Thiếu ID thành viên cần gán.');
+
+            // Update wt3_users.ui_preferences directly using UUID (avoids RPC uuid/bigint mismatch)
+            const { data: existing, error: fetchErr } = await client
+                .from(TABLES.users)
+                .select('id, ui_preferences')
+                .eq('id', cleanUserId)
+                .single();
+
+            if (fetchErr || !existing) {
+                throw mapSupabaseError(fetchErr, 'Không tìm thấy thông tin thành viên cần gán.');
             }
-            return data || { status: 'ok' };
+
+            let curPrefs = existing.ui_preferences;
+            if (typeof curPrefs === 'string') {
+                try { curPrefs = JSON.parse(curPrefs); } catch (_) { curPrefs = {}; }
+            }
+            if (!curPrefs || typeof curPrefs !== 'object') curPrefs = {};
+
+            const mergedPrefs = Object.assign({}, curPrefs, {
+                onboardStaffId: cleanStaffId,
+                onboardStaffName: cleanStaffName
+            });
+
+            const { data: updated, error: updateErr } = await client
+                .from(TABLES.users)
+                .update({ ui_preferences: mergedPrefs })
+                .eq('id', cleanUserId)
+                .select('id, ui_preferences')
+                .single();
+
+            if (updateErr || !updated) {
+                throw mapSupabaseError(updateErr, 'Chỉ Admin hoặc Manager mới có quyền gán nhân viên Lịch Onboard.');
+            }
+            return { status: 'ok', id: updated.id, ui_preferences: updated.ui_preferences };
         },
 
         async signOut() {
