@@ -19,7 +19,8 @@
         announcements: 'wt3_announcements',
         sharedSms: 'wt3_shared_sms',
         appSettings: 'wt3_app_settings',
-        userSessions: 'wt3_user_sessions'
+        userSessions: 'wt3_user_sessions',
+        onboardFetchLogs: 'wt3_onboard_fetch_logs'
     };
 
     const RPC = {
@@ -35,6 +36,8 @@
     const DEVICE_ID_STORAGE_KEY = 'wt4_device_id_v1';
     const GUEST_PASSWORD_SETTING_KEY = 'guest_current_password';
     const FORCE_LOGOUT_RULES_KEY = 'force_logout_rules';
+    const ONBOARD_FETCH_CONFIG_KEY = 'onboard_fetch_config';
+    const DEFAULT_ONBOARD_FETCH_INTERVAL_SEC = 60;
     const FORCE_LOGOUT_ACK_KEY = 'wt4_force_logout_ack_v1';
     const FRESH_LOGIN_PENDING_KEY = 'wt4_fresh_login_pending_v1';
 
@@ -545,6 +548,46 @@
 
             if (updateErr || !updated) {
                 throw mapSupabaseError(updateErr, 'Chỉ Admin hoặc Manager mới có quyền gán nhân viên Lịch Onboard.');
+            }
+            return { status: 'ok', id: updated.id, ui_preferences: updated.ui_preferences };
+        },
+
+        async setMemberLichTrucStaff(userId, staffName) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể gán nhân viên.');
+            const client = requireClient();
+            const cleanUserId = String(userId || '').trim();
+            const cleanStaffName = String(staffName || '').trim();
+            if (!cleanUserId) throw new Error('Thiếu ID thành viên cần gán.');
+
+            const { data: existing, error: fetchErr } = await client
+                .from(TABLES.users)
+                .select('id, ui_preferences')
+                .eq('id', cleanUserId)
+                .single();
+
+            if (fetchErr || !existing) {
+                throw mapSupabaseError(fetchErr, 'Không tìm thấy thông tin thành viên cần gán.');
+            }
+
+            let curPrefs = existing.ui_preferences;
+            if (typeof curPrefs === 'string') {
+                try { curPrefs = JSON.parse(curPrefs); } catch (_) { curPrefs = {}; }
+            }
+            if (!curPrefs || typeof curPrefs !== 'object') curPrefs = {};
+
+            const mergedPrefs = Object.assign({}, curPrefs, {
+                lichTrucStaffName: cleanStaffName
+            });
+
+            const { data: updated, error: updateErr } = await client
+                .from(TABLES.users)
+                .update({ ui_preferences: mergedPrefs })
+                .eq('id', cleanUserId)
+                .select('id, ui_preferences')
+                .single();
+
+            if (updateErr || !updated) {
+                throw mapSupabaseError(updateErr, 'Chỉ Admin hoặc Manager mới có quyền gán nhân viên Lịch trực.');
             }
             return { status: 'ok', id: updated.id, ui_preferences: updated.ui_preferences };
         },
@@ -1265,6 +1308,124 @@
             return nextRules;
         },
 
+        normalizeOnboardFetchConfig(raw) {
+            let parsed = raw;
+            if (typeof raw === 'string') {
+                try { parsed = JSON.parse(raw); } catch (_) { parsed = {}; }
+            }
+            const rawSec = Number(parsed?.intervalSeconds);
+            let intervalSeconds = DEFAULT_ONBOARD_FETCH_INTERVAL_SEC;
+            if (Number.isFinite(rawSec)) {
+                if (rawSec <= 0) intervalSeconds = 0;
+                else intervalSeconds = Math.max(15, Math.min(3600, Math.round(rawSec)));
+            }
+            return {
+                intervalSeconds,
+                updatedBy: String(parsed?.updatedBy || '').trim(),
+                updatedAt: Number(parsed?.updatedAt || 0) || 0
+            };
+        },
+
+        async getOnboardFetchConfig() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.appSettings)
+                .select('value, updated_by_email')
+                .eq('key', ONBOARD_FETCH_CONFIG_KEY)
+                .maybeSingle();
+
+            if (error || !data || !data.value) {
+                return { intervalSeconds: DEFAULT_ONBOARD_FETCH_INTERVAL_SEC, updatedBy: '', updatedAt: 0 };
+            }
+            const norm = this.normalizeOnboardFetchConfig(data.value);
+            if (!norm.updatedBy && data.updated_by_email) norm.updatedBy = String(data.updated_by_email);
+            return norm;
+        },
+
+        async setOnboardFetchConfig(intervalSeconds) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể lưu cấu hình.');
+            const client = requireClient();
+            const rawNum = Number(intervalSeconds);
+            if (!Number.isFinite(rawNum) || rawNum < 0) {
+                throw new Error('Khoảng cách fetch không hợp lệ.');
+            }
+            const cleanSec = rawNum === 0 ? 0 : Math.max(15, Math.min(3600, Math.round(rawNum)));
+            const user = currentUserCache;
+            const payload = {
+                intervalSeconds: cleanSec,
+                updatedBy: user ? (user.nickname || user.email || '') : '',
+                updatedAt: Date.now()
+            };
+
+            const { error } = await client
+                .from(TABLES.appSettings)
+                .upsert({
+                    key: ONBOARD_FETCH_CONFIG_KEY,
+                    value: JSON.stringify(payload),
+                    updated_by_email: user ? user.email : null
+                }, { onConflict: 'key' });
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền chỉnh khoảng cách fetch Onboard.');
+            return payload;
+        },
+
+        async logOnboardApiFetch({ source = 'manual', endpoint = '', label = '', status = 0, ok = true, durationMs = 0 } = {}) {
+            if (previewModeActive) return false;
+            try {
+                const client = requireClient();
+                const user = currentUserCache;
+                if (!user || !user.email) return false;
+                const displayName = String(user.nickname || user.full_name || user.email || '').trim();
+                const { error } = await client
+                    .from(TABLES.onboardFetchLogs)
+                    .insert({
+                        user_email: String(user.email).trim().toLowerCase(),
+                        user_name: displayName,
+                        source: String(source || 'manual').slice(0, 32),
+                        endpoint: String(endpoint || '').slice(0, 240),
+                        label: String(label || '').slice(0, 120),
+                        status: Number(status) || 0,
+                        ok: Boolean(ok),
+                        duration_ms: Math.max(0, Math.round(Number(durationMs) || 0))
+                    });
+                return !error;
+            } catch (_) {
+                return false;
+            }
+        },
+
+        async getOnboardFetchLogs(limit = 1000) {
+            const client = requireClient();
+            const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 1000));
+            const { data, error } = await client
+                .from(TABLES.onboardFetchLogs)
+                .select('id, user_email, user_name, source, endpoint, label, status, ok, duration_ms, created_at')
+                .order('id', { ascending: false })
+                .limit(safeLimit);
+
+            if (error) {
+                const code = String(error.code || '');
+                const msg = String(error.message || '').toLowerCase();
+                if (code === '42P01' || code === 'PGRST205' || msg.includes('does not exist') || msg.includes('could not find the table')) {
+                    return { supported: false, missingTable: true, rows: [] };
+                }
+                throw mapSupabaseError(error, 'Không thể tải lịch sử fetch API Onboard.');
+            }
+            return { supported: true, missingTable: false, rows: data || [] };
+        },
+
+        async clearOnboardFetchLogs() {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể xóa lịch sử.');
+            const client = requireClient();
+            const { error } = await client
+                .from(TABLES.onboardFetchLogs)
+                .delete()
+                .gt('id', 0);
+
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền xóa lịch sử fetch API.');
+            return true;
+        },
+
         async getSharedSMS() {
             const client = requireClient();
             const { data, error } = await client
@@ -1695,6 +1856,8 @@
         subscribeRealtime({
             onRefreshTimestamp,
             onForceLogoutRules,
+            onOnboardFetchConfig,
+            onOnboardFetchLogInserted,
             onRequestsChanged,
             onDocumentsChanged,
             onAnnouncementsChanged,
@@ -1732,6 +1895,36 @@
                     (payload) => {
                         const val = payload?.new?.value;
                         onForceLogoutRules(normalizeForceLogoutRules(val));
+                    }
+                );
+            }
+
+            if (onOnboardFetchConfig) {
+                channel = channel.on(
+                    'postgres_changes',
+                    {
+                        event: '*',
+                        schema: 'public',
+                        table: TABLES.appSettings,
+                        filter: `key=eq.${ONBOARD_FETCH_CONFIG_KEY}`
+                    },
+                    (payload) => {
+                        const val = payload?.new?.value;
+                        onOnboardFetchConfig(WebToolAPI.normalizeOnboardFetchConfig(val));
+                    }
+                );
+            }
+
+            if (onOnboardFetchLogInserted) {
+                channel = channel.on(
+                    'postgres_changes',
+                    {
+                        event: 'INSERT',
+                        schema: 'public',
+                        table: TABLES.onboardFetchLogs
+                    },
+                    (payload) => {
+                        if (payload?.new) onOnboardFetchLogInserted(payload.new);
                     }
                 );
             }

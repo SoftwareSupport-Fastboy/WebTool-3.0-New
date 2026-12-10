@@ -155,14 +155,42 @@
         onboardFitAll: true,
         onboardLastUpdated: '',
         myOnboardAlerts: [],
+        myTodayOnboardEvents: [],
+        myTodayOnboardDate: '',
         onboardAlertSnapshot: null,
         onboardRemindedKeys: new Set(),
+        onboardFetchConfig: { intervalSeconds: 60, updatedBy: '', updatedAt: 0 },
+        onboardAutoFetchTimer: null,
+        onboardNextFetchAt: 0,
+        onboardMonCountdownTimer: null,
+        onboardFetchStats: null,
+        onboardFetchTableReady: false,
+        onboardFetchTableMissing: false,
+        onboardFetchTab: 'history', // 'history' | 'by_user'
+        onboardFetchUserFilter: '', // '' = all users; lowercase email = single user
+        onboardFetchRenderLimit: 150,
+        onboardMonitorOpen: true,
+        onboardMonitorCollapsed: false,
         passcode: '...',
         lichTrucSheets: [],
         lichTrucSelected: '',
         lichTrucRows: [],
+        myMonthLichTrucRows: [],
+        myMonthLichTrucLoadedMonth: '',
+        myMonthLichTrucLoading: false,
         lichTrucStaffFilter: '',
         lichTrucLoading: false,
+        lichTrucMode: 'schedule', // 'schedule' | 'chamcong'
+        lichTrucChamCongSelected: null, // null = all staff selected; Set<string> = subset
+        lichTrucFilterPanelOpen: false,
+        lichTrucFilterSearch: '',
+        lichTrucHiddenCols: new Set(), // Set<number> of raw column indices temporarily hidden
+        lichTrucHiddenRows: new Set(), // Set<string> of lowercase staff keys temporarily hidden
+        lichTrucColFilters: {}, // { [colIdx]: { mode: 'all'|'has_shift'|'empty'|'values', values: Set<string> } }
+        lichTrucColSort: null, // null | { colIdx: number, dir: 'asc'|'desc' }
+        lichTrucCustomOrder: null, // null | string[] (lowercase staff keys)
+        lichTrucMovingRowKey: null, // null | string (lowercase staff key currently being moved)
+        lichTrucColFilterCloseHandler: null,
         // Tip splitter state
         tipRows: [
             { name: 'Tech 1', amount: '' },
@@ -2002,6 +2030,194 @@
         }
     }
 
+    function formatMinutesCountdownVN(diffMin) {
+        const mins = Math.max(0, Math.round(diffMin));
+        if (mins === 0) return 'Ngay bây giờ';
+        const h = Math.floor(mins / 60);
+        const m = mins % 60;
+        if (h > 0 && m > 0) return `${h} giờ ${m} phút`;
+        if (h > 0) return `${h} giờ`;
+        return `${m} phút`;
+    }
+
+    function getChamCongMonthEndReminder() {
+        const now = new Date();
+        const year = now.getFullYear();
+        const monthIdx = now.getMonth();
+        const todayDate = now.getDate();
+        const lastDay = new Date(year, monthIdx + 1, 0).getDate();
+        const daysUntilEnd = lastDay - todayDate; // 7..3 days before end of month
+        const monthKey = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
+        const inWindow = daysUntilEnd >= 3 && daysUntilEnd <= 7;
+
+        const prefs = state.user?.ui_preferences || {};
+        let lsDone = '';
+        let lsSnooze = 0;
+        try {
+            lsDone = localStorage.getItem('wt4_cc_done_month') || '';
+            lsSnooze = Number(localStorage.getItem('wt4_cc_snooze_until') || 0);
+        } catch (_) { }
+
+        const doneMonth = String(prefs.chamCongDoneMonth || lsDone || '').trim();
+        const snoozeUntil = Math.max(Number(prefs.chamCongSnoozeUntil || 0), Number.isFinite(lsSnooze) ? lsSnooze : 0);
+        const isDone = doneMonth === monthKey;
+        const isSnoozed = !isDone && Number.isFinite(snoozeUntil) && snoozeUntil > Date.now();
+        const shouldRemind = inWindow && !isDone && !isSnoozed;
+
+        return {
+            inWindow,
+            shouldRemind,
+            isDone,
+            isSnoozed,
+            snoozeUntil,
+            daysUntilEnd,
+            lastDay,
+            monthNum: monthIdx + 1,
+            year,
+            monthKey
+        };
+    }
+
+    async function setChamCongReminderState({ done = false, snoozeHours = 0, reset = false } = {}) {
+        const info = getChamCongMonthEndReminder();
+        const patch = {};
+        if (reset) {
+            patch.chamCongDoneMonth = '';
+            patch.chamCongSnoozeUntil = 0;
+            try {
+                localStorage.removeItem('wt4_cc_done_month');
+                localStorage.removeItem('wt4_cc_snooze_until');
+            } catch (_) { }
+        } else if (done) {
+            patch.chamCongDoneMonth = info.monthKey;
+            patch.chamCongSnoozeUntil = 0;
+            try {
+                localStorage.setItem('wt4_cc_done_month', info.monthKey);
+                localStorage.removeItem('wt4_cc_snooze_until');
+            } catch (_) { }
+        } else if (snoozeHours > 0) {
+            const until = Date.now() + snoozeHours * 60 * 60 * 1000;
+            patch.chamCongSnoozeUntil = until;
+            try {
+                localStorage.setItem('wt4_cc_snooze_until', String(until));
+            } catch (_) { }
+        }
+        try {
+            const merged = await global.WebToolAPI.updateUiPreferences(patch);
+            if (state.user) state.user.ui_preferences = merged;
+            if (!isViewingAs() && state.realUser) state.realUser.ui_preferences = merged;
+        } catch (_) {
+            if (state.user) {
+                state.user.ui_preferences = Object.assign({}, state.user.ui_preferences || {}, patch);
+            }
+        }
+        updateBadges();
+    }
+
+    async function ensureCurrentMonthLichTrucLoaded() {
+        const apiBase = getPrivateUrl('lich_truc_api_base');
+        if (!apiBase) return;
+        const now = new Date();
+        const curMonthLabel = `${String(now.getMonth() + 1).padStart(2, '0')}.${now.getFullYear()}`;
+        if (state.myMonthLichTrucLoadedMonth === curMonthLabel && state.myMonthLichTrucRows.length > 0) return;
+        // Reuse state.lichTrucRows if already viewing current month
+        if (String(state.lichTrucSelected || '').trim() === curMonthLabel && state.lichTrucRows.length > 0) {
+            state.myMonthLichTrucRows = state.lichTrucRows;
+            state.myMonthLichTrucLoadedMonth = curMonthLabel;
+            return;
+        }
+        if (state.myMonthLichTrucLoading) return;
+        state.myMonthLichTrucLoading = true;
+        try {
+            let sheets = state.lichTrucSheets || [];
+            if (sheets.length === 0) {
+                const res = await fetch(apiBase);
+                if (res.ok) {
+                    const json = await res.json();
+                    const list = Array.isArray(json) ? json : (json?.value || json?.data || []);
+                    sheets = Array.isArray(list)
+                        ? list.map((s) => ({
+                            label: String(s.sheetName || '').trim(),
+                            raw: String(s.sheetName || ''),
+                            isHidden: Boolean(s.isHidden)
+                        })).filter((s) => s.label)
+                        : [];
+                    if (sheets.length > 0) state.lichTrucSheets = sheets;
+                }
+            }
+            const targetSheet = sheets.find((s) => s.label === curMonthLabel)
+                || sheets.slice(0, 3).find((s) => !s.label.toUpperCase().startsWith('ĐK'))
+                || sheets[0];
+            if (!targetSheet) return;
+            const res2 = await fetch(`${apiBase}?sheet=${encodeURIComponent(targetSheet.raw)}`);
+            if (!res2.ok) return;
+            const json2 = await res2.json();
+            const rows = Array.isArray(json2)
+                ? json2
+                : (Array.isArray(json2?.data) ? json2.data : (Array.isArray(json2?.values) ? json2.values : []));
+            state.myMonthLichTrucRows = rows;
+            state.myMonthLichTrucLoadedMonth = curMonthLabel;
+            state.myMonthLichTrucRawSheet = targetSheet.raw;
+
+            // Hydrate main schedule state immediately if user hasn't opened schedule tab yet
+            if (!state.lichTrucSelected && state.lichTrucRows.length === 0) {
+                state.lichTrucSelected = targetSheet.raw;
+                state.lichTrucRows = rows;
+                if (state.activeView === 'schedule') renderActiveView();
+            }
+        } catch (_) {
+            // non-fatal
+        } finally {
+            state.myMonthLichTrucLoading = false;
+        }
+    }
+
+    function getMyThisWeekLichTrucShifts() {
+        const myName = getMyLichTrucStaffName();
+        if (!myName) return [];
+        const rows = (state.myMonthLichTrucRows && state.myMonthLichTrucRows.length > 0)
+            ? state.myMonthLichTrucRows
+            : state.lichTrucRows;
+        if (!Array.isArray(rows) || rows.length < 2) return [];
+
+        const header = Array.isArray(rows[0]) ? rows[0] : [];
+        const myKey = myName.toLowerCase();
+        const myRow = rows.slice(1).find(
+            (r) => Array.isArray(r) && String(r[0] ?? '').trim().toLowerCase() === myKey
+        );
+        if (!myRow) return [];
+
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const dow = todayStart.getDay(); // 0=Sun, 1=Mon ... 6=Sat
+        const daysToSunday = dow === 0 ? 0 : (7 - dow);
+        const sundayEnd = new Date(todayStart.getFullYear(), todayStart.getMonth(), todayStart.getDate() + daysToSunday);
+
+        const dayLabels = ['Chủ nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
+        const shifts = [];
+
+        for (let col = 1; col < header.length; col++) {
+            const hText = String(header[col] ?? '');
+            const dateMatch = hText.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+            if (!dateMatch) continue;
+            const [, dd, mm, yyyy] = dateMatch;
+            const colDate = new Date(Number(yyyy), Number(mm) - 1, Number(dd));
+            if (colDate < todayStart || colDate > sundayEnd) continue;
+
+            const shiftVal = String(myRow[col] ?? '').trim();
+            if (!shiftVal || shiftVal === 'x' || shiftVal === 'X') continue;
+
+            const diffDays = Math.round((colDate.getTime() - todayStart.getTime()) / 86400000);
+            shifts.push({
+                dateStr: `${dd}/${mm}/${yyyy}`,
+                dayLabel: dayLabels[colDate.getDay()] || '',
+                shiftTime: shiftVal,
+                diffDays
+            });
+        }
+        return shifts;
+    }
+
     function openNotificationsModal() {
         const missingProfile = getMissingProfileFields();
         const missingPerms = getMissingBrowserPerms();
@@ -2012,10 +2228,81 @@
         const unreadNewStaff = !hasReadNewStaffDoc();
         const myOnboardId = getMyOnboardIdentity();
         const missingOnboardId = !myOnboardId.staffId && !myOnboardId.staffName;
+        const myLichTrucName = getMyLichTrucStaffName();
+        const missingLichTruc = !myLichTrucName;
         const latestAnns = state.announcements.slice(0, 4);
+
+        const todayCT = getHoustonTodayStr();
+        const nowCTMin = getHoustonNowMinutes();
+        const todayOnboardEvents = (state.myTodayOnboardDate === todayCT ? (state.myTodayOnboardEvents || []) : [])
+            .slice()
+            .sort((a, b) => (a._startMin ?? 0) - (b._startMin ?? 0));
+        const needFetchTodayOnboard = !missingOnboardId && Boolean(getOnboardApiConfig()) && state.myTodayOnboardDate !== todayCT;
+
+        const nowLocal = new Date();
+        const curMonthLabel = `${String(nowLocal.getMonth() + 1).padStart(2, '0')}.${nowLocal.getFullYear()}`;
+        const needFetchWeekLichTruc = !missingLichTruc && Boolean(getPrivateUrl('lich_truc_api_base')) && state.myMonthLichTrucLoadedMonth !== curMonthLabel;
+        const thisWeekShifts = getMyThisWeekLichTrucShifts();
+
+        const ccRem = getChamCongMonthEndReminder();
+
+        const completedItems = [];
+        if (missingProfile.length === 0) {
+            completedItems.push(`
+                <div class="wt-notif-done-item">
+                    <span>✓ Hồ sơ cá nhân của bạn đã được cập nhật đầy đủ.</span>
+                    <button type="button" id="notif-go-profile-done" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Xem</button>
+                </div>
+            `);
+        }
+        if (missingPerms.length === 0) {
+            completedItems.push(`
+                <div class="wt-notif-done-item">
+                    <span>✓ Quyền trình duyệt (Clipboard, Pop-up &amp; Thông báo Desktop) đã sẵn sàng.</span>
+                    <button type="button" id="notif-go-settings" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Kiểm tra lại</button>
+                </div>
+            `);
+        }
+        if (!missingOnboardId) {
+            completedItems.push(`
+                <div class="wt-notif-done-item">
+                    <span>✓ Lịch Onboard đã liên kết với: <b>${esc(myOnboardId.staffName || `#${myOnboardId.staffId}`)}</b></span>
+                    <button type="button" id="notif-pick-onboard-done" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Đổi</button>
+                </div>
+            `);
+        }
+        if (!missingLichTruc) {
+            completedItems.push(`
+                <div class="wt-notif-done-item">
+                    <span>✓ Lịch trực đã liên kết với: <b>${esc(myLichTrucName)}</b></span>
+                    <button type="button" id="notif-pick-lichtruc-done" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Đổi</button>
+                </div>
+            `);
+        }
+
+        const totalSetupChecks = 4;
+        const doneTicksHtml = completedItems
+            .map(() => `<span class="wt-notif-tick" aria-hidden="true">✓</span>`)
+            .join('');
+        const allSetupDone = completedItems.length === totalSetupChecks;
 
         openModal('🔔 Thông báo & Nhắc nhở', `
             <div class="wt-stack-md">
+                ${completedItems.length ? `
+                    <div class="wt-notif-done-wrap">
+                        <button type="button" id="notif-done-toggle" class="wt-notif-done-bar" aria-expanded="false">
+                            <span class="wt-notif-done-left">
+                                <span class="wt-notif-ticks">${doneTicksHtml}</span>
+                                <span>${allSetupDone ? 'Đã hoàn tất thiết lập' : `Đã hoàn tất ${completedItems.length}/${totalSetupChecks} mục`}</span>
+                            </span>
+                            <span class="wt-notif-done-more" id="notif-done-more-label">Xem thêm ▾</span>
+                        </button>
+                        <div id="notif-done-details" class="wt-notif-done-details hidden-el">
+                            ${completedItems.join('')}
+                        </div>
+                    </div>
+                ` : ''}
+
                 ${missingProfile.length ? `
                     <div style="padding:12px 14px;border-radius:12px;background:var(--wt-warning-soft);border:1px solid var(--wt-warning);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                         <div style="flex:1;min-width:200px;">
@@ -2026,18 +2313,14 @@
                         </div>
                         <button type="button" id="notif-go-profile" class="wt-btn wt-btn-primary wt-btn-sm">Cập nhật Hồ sơ →</button>
                     </div>
-                ` : `
-                    <div style="padding:9px 12px;border-radius:10px;background:var(--wt-success-soft);border:1px solid rgba(16,185,129,0.3);font-size:12.5px;color:var(--wt-success);font-weight:700;">
-                        ✓ Hồ sơ cá nhân của bạn đã được cập nhật đầy đủ.
-                    </div>
-                `}
+                ` : ''}
 
                 ${missingPerms.length ? `
                     <div style="padding:12px 14px;border-radius:12px;background:var(--wt-warning-soft);border:1px solid var(--wt-warning);display:flex;flex-direction:column;gap:9px;">
                         <div>
                             <div style="font-size:13.5px;font-weight:800;color:var(--wt-text);">🧩 Quyền trình duyệt cần kiểm tra</div>
                             <div style="font-size:12.5px;color:var(--wt-text-secondary);margin-top:3px;">
-                                Chưa xác nhận: <b>${esc(missingPerms.join(', '))}</b> — bật để dùng mượt Dán nhanh &amp; Mở Combo nhiều tab.
+                                Chưa xác nhận: <b>${esc(missingPerms.join(', '))}</b> — bật để dùng mượt Dán nhanh, Mở Combo nhiều tab &amp; nhận thông báo.
                             </div>
                         </div>
                         <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
@@ -2046,39 +2329,140 @@
                             <button type="button" id="notif-perm-desktop" class="wt-btn wt-btn-sm ${notifOk ? '' : 'wt-btn-primary'}">${notifOk ? '✓ Thông báo Desktop đã bật' : '🔔 Bật Thông báo Desktop'}</button>
                         </div>
                     </div>
-                ` : `
-                    <div style="padding:9px 12px;border-radius:10px;background:var(--wt-success-soft);border:1px solid rgba(16,185,129,0.3);font-size:12.5px;color:var(--wt-success);font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                        <span>✓ Quyền trình duyệt (Clipboard, Pop-up &amp; Thông báo Desktop) đã sẵn sàng.</span>
-                        <button type="button" id="notif-go-settings" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Kiểm tra lại</button>
-                    </div>
-                `}
+                ` : ''}
 
                 ${missingOnboardId ? `
                     <div style="padding:12px 14px;border-radius:12px;background:var(--wt-warning-soft);border:1px solid var(--wt-warning);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                         <div style="flex:1;min-width:200px;">
                             <div style="font-size:13.5px;font-weight:800;color:var(--wt-text);">👤 Chưa chọn nhân viên trên Lịch Onboard</div>
                             <div style="font-size:12.5px;color:var(--wt-text-secondary);margin-top:3px;">
-                                Bấm chọn bạn là nhân viên nào để nhận thông báo lịch hẹn cá nhân.
+                                Bấm chọn bạn là nhân viên nào để nhận thông báo lịch hẹn cá nhân (không bắt buộc nếu bạn là nhân viên mới chưa có tên).
                             </div>
                         </div>
                         <button type="button" id="notif-pick-onboard-id" class="wt-btn wt-btn-primary wt-btn-sm">Chọn ngay →</button>
                     </div>
-                ` : `
-                    <div style="padding:9px 12px;border-radius:10px;background:var(--wt-success-soft);border:1px solid rgba(16,185,129,0.3);font-size:12.5px;color:var(--wt-success);font-weight:700;">
-                        ✓ Lịch Onboard đã liên kết với: ${esc(myOnboardId.staffName || `#${myOnboardId.staffId}`)}
+                ` : ''}
+
+                ${missingLichTruc ? `
+                    <div style="padding:12px 14px;border-radius:12px;background:var(--wt-warning-soft);border:1px solid var(--wt-warning);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                        <div style="flex:1;min-width:200px;">
+                            <div style="font-size:13.5px;font-weight:800;color:var(--wt-text);">🗓 Chưa chọn tên trên Lịch trực cuối tuần</div>
+                            <div style="font-size:12.5px;color:var(--wt-text-secondary);margin-top:3px;">
+                                Bấm chọn tên của bạn để ghim lịch trực cá nhân lên đầu bảng &amp; điền chấm công nhanh (không bắt buộc nếu bạn là nhân viên mới).
+                            </div>
+                        </div>
+                        <button type="button" id="notif-pick-lichtruc-id" class="wt-btn wt-btn-primary wt-btn-sm">Chọn ngay →</button>
                     </div>
-                `}
+                ` : ''}
+
+                ${ccRem.shouldRemind ? `
+                    <div class="wt-notif-cc-remind">
+                        <div style="flex:1;min-width:210px;">
+                            <div style="font-size:13.5px;font-weight:800;color:var(--wt-text);">📝 Nhắc điền Chấm công Lịch trực tháng ${ccRem.monthNum}/${ccRem.year}</div>
+                            <div style="font-size:12.5px;color:var(--wt-text-secondary);margin-top:3px;">
+                                Còn <b>${ccRem.daysUntilEnd} ngày</b> nữa hết tháng (${ccRem.lastDay}/${ccRem.monthNum}). Bạn đã điền chấm công lịch trực chưa?
+                            </div>
+                        </div>
+                        <div class="wt-row" style="gap:6px;flex-wrap:wrap;">
+                            <button type="button" id="notif-cc-go" class="wt-btn wt-btn-primary wt-btn-sm">📝 Điền ngay →</button>
+                            <button type="button" id="notif-cc-done" class="wt-btn wt-btn-success wt-btn-sm">✓ Hoàn thành rồi</button>
+                            <button type="button" id="notif-cc-snooze" class="wt-btn wt-btn-sm" title="Tạm ẩn và nhắc lại sau 4 tiếng">⏰ Nhắc lại</button>
+                        </div>
+                    </div>
+                ` : (ccRem.inWindow && ccRem.isDone ? `
+                    <div class="wt-notif-cc-status is-done">
+                        <span>✓ Đã hoàn thành điền chấm công lịch trực tháng ${ccRem.monthNum}/${ccRem.year}.</span>
+                        <button type="button" id="notif-cc-reset" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Nhắc lại</button>
+                    </div>
+                ` : (ccRem.inWindow && ccRem.isSnoozed ? `
+                    <div class="wt-notif-cc-status">
+                        <span>⏰ Đã hẹn nhắc lại chấm công tháng ${ccRem.monthNum}/${ccRem.year} lúc <b>${esc(new Date(ccRem.snoozeUntil).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }))}</b></span>
+                        <button type="button" id="notif-cc-done" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">✓ Hoàn thành rồi</button>
+                    </div>
+                ` : ''))}
+
+                ${!missingOnboardId ? `
+                    <div class="wt-notif-section-card">
+                        <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;">
+                            <strong style="font-size:13px;">📅 Lịch Onboard hôm nay của bạn (${todayOnboardEvents.length})</strong>
+                            <button type="button" id="notif-go-onboard" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Xem Lịch →</button>
+                        </div>
+                        ${needFetchTodayOnboard
+                            ? `<div style="font-size:12px;color:var(--wt-text-muted);padding:6px 0;">Đang tải lịch Onboard hôm nay...</div>`
+                            : (todayOnboardEvents.length === 0
+                                ? `<div style="font-size:12px;color:var(--wt-text-muted);padding:4px 0;">Hôm nay bạn không có lịch Onboard nào.</div>`
+                                : `<div class="wt-notif-ob-list">
+                                        ${todayOnboardEvents.map((ev, idx) => {
+                                            const cust = ev?.customer?.full_name || ev.title || 'Khách hàng';
+                                            const svc = ev?.services?.name || ev.custom_service || '';
+                                            const startMin = ev._startMin ?? 0;
+                                            const endMin = ev._endMin ?? (startMin + 30);
+                                            const status = String(ev._status || ev.status || 'confirmed').toLowerCase();
+                                            const diffStart = startMin - nowCTMin;
+                                            let badgeHtml = '';
+                                            if (status === 'canceled') {
+                                                badgeHtml = `<span class="wt-notif-cd is-canceled">✕ Đã hủy</span>`;
+                                            } else if (diffStart > 0) {
+                                                badgeHtml = `<span class="wt-notif-cd ${diffStart <= 60 ? 'is-soon' : 'is-upcoming'}">⏳ Còn ${esc(formatMinutesCountdownVN(diffStart))}</span>`;
+                                            } else if (nowCTMin < endMin) {
+                                                badgeHtml = `<span class="wt-notif-cd is-live">🟢 Đang diễn ra (còn ${esc(formatMinutesCountdownVN(endMin - nowCTMin))})</span>`;
+                                            } else {
+                                                badgeHtml = `<span class="wt-notif-cd is-past">✓ Đã qua</span>`;
+                                            }
+                                            return `
+                                                <button type="button" class="wt-notif-ob-item" data-notif-ob-idx="${idx}" title="Bấm để xem chi tiết lịch Onboard">
+                                                    <div class="wt-notif-ob-top">
+                                                        <span class="wt-notif-ob-time">🕒 ${esc(formatMinutes12h(startMin))} – ${esc(formatMinutes12h(endMin))} (CT)</span>
+                                                        ${badgeHtml}
+                                                    </div>
+                                                    <div class="wt-notif-ob-title">${esc(cust)}${svc ? ` <span style="font-weight:500;color:var(--wt-text-muted);">• ${esc(svc)}</span>` : ''}</div>
+                                                </button>
+                                            `;
+                                        }).join('')}
+                                   </div>`)}
+                    </div>
+                ` : ''}
+
+                ${!missingLichTruc ? `
+                    <div class="wt-notif-section-card">
+                        <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;">
+                            <strong style="font-size:13px;">🗓 Lịch trực tuần này của bạn (tới T7 &amp; CN)</strong>
+                            <button type="button" id="notif-go-schedule" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Xem Lịch trực →</button>
+                        </div>
+                        ${needFetchWeekLichTruc
+                            ? `<div style="font-size:12px;color:var(--wt-text-muted);padding:6px 0;">Đang tải lịch trực tuần này...</div>`
+                            : (thisWeekShifts.length === 0
+                                ? `<div style="font-size:12px;color:var(--wt-text-muted);padding:4px 0;">Tuần này (tới Chủ nhật) bạn không có ca trực cuối tuần nào.</div>`
+                                : `<div class="wt-notif-lt-list">
+                                        ${thisWeekShifts.map((sh) => {
+                                            const tag = sh.diffDays === 0
+                                                ? `<span class="wt-notif-cd is-live">🔥 Hôm nay</span>`
+                                                : (sh.diffDays === 1
+                                                    ? `<span class="wt-notif-cd is-soon">⏰ Ngày mai</span>`
+                                                    : `<span class="wt-notif-cd is-upcoming">Còn ${sh.diffDays} ngày</span>`);
+                                            return `
+                                                <button type="button" class="wt-notif-lt-item" data-notif-open-schedule="1" title="Bấm để mở Lịch trực">
+                                                    <div class="wt-notif-ob-top">
+                                                        <span style="font-weight:700;font-size:12.5px;">${esc(sh.dayLabel)}, ${esc(sh.dateStr)}</span>
+                                                        ${tag}
+                                                    </div>
+                                                    <div style="font-size:12px;color:var(--wt-text-secondary);font-family:monospace;">🕒 ${esc(sh.shiftTime)} (giờ VN)</div>
+                                                </button>
+                                            `;
+                                        }).join('')}
+                                   </div>`)}
+                    </div>
+                ` : ''}
 
                 ${state.myOnboardAlerts.length ? `
                     <div style="padding:12px 14px;border-radius:12px;background:var(--wt-accent-soft);border:1px solid var(--wt-accent);display:flex;flex-direction:column;gap:8px;">
                         <div class="wt-row-between">
-                            <strong style="font-size:13px;">📅 Thông báo Lịch Onboard của bạn (${state.myOnboardAlerts.length})</strong>
+                            <strong style="font-size:13px;">🔔 Nhắc nhở mới (${state.myOnboardAlerts.length})</strong>
                             <div class="wt-row" style="gap:6px;">
-                                <button type="button" id="notif-go-onboard" class="wt-btn wt-btn-primary wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Xem Lịch →</button>
                                 <button type="button" id="notif-clear-onboard" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Đã xem</button>
                             </div>
                         </div>
-                        <div class="wt-stack-md" style="gap:6px;max-height:170px;overflow-y:auto;">
+                        <div class="wt-stack-md" style="gap:6px;max-height:150px;overflow-y:auto;">
                             ${state.myOnboardAlerts.slice(0, 8).map((al) => `
                                 <div style="padding:7px 10px;border-radius:8px;background:var(--wt-bg-elevated);border:1px solid var(--wt-border);font-size:12px;">
                                     <div style="font-weight:700;">${esc(al.title)}</div>
@@ -2117,19 +2501,111 @@
                     </div>
                 ` : `<div style="font-size:12.5px;color:var(--wt-text-muted);text-align:center;padding:12px;">Chưa có thông báo nào.</div>`}
             </div>
-        `, () => {
-            document.getElementById('notif-pick-onboard-id')?.addEventListener('click', async () => {
+        `, (backdrop) => {
+            if (backdrop) backdrop.dataset.modalType = 'notifications';
+            document.getElementById('notif-done-toggle')?.addEventListener('click', (e) => {
+                const details = document.getElementById('notif-done-details');
+                const lbl = document.getElementById('notif-done-more-label');
+                if (!details) return;
+                const willOpen = details.classList.contains('hidden-el');
+                details.classList.toggle('hidden-el', !willOpen);
+                e.currentTarget.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+                if (lbl) lbl.textContent = willOpen ? 'Thu gọn ▴' : 'Xem thêm ▾';
+            });
+            const openOnboardPickerFromNotif = async () => {
                 closeModal();
                 navigate('onboard');
                 if (!state.onboardResources || state.onboardResources.length === 0) {
                     await loadOnboardCalendarData(state.onboardDate || getHoustonTodayStr(), false);
                 }
                 openOnboardIdentityModal();
+            };
+            document.getElementById('notif-pick-onboard-id')?.addEventListener('click', openOnboardPickerFromNotif);
+            document.getElementById('notif-pick-onboard-done')?.addEventListener('click', openOnboardPickerFromNotif);
+            const openLichTrucPickerFromNotif = async () => {
+                closeModal();
+                navigate('schedule');
+                if (!state.lichTrucRows || state.lichTrucRows.length === 0) {
+                    await loadLichTrucData(true);
+                }
+                openLichTrucIdentityModal();
+            };
+            document.getElementById('notif-pick-lichtruc-id')?.addEventListener('click', openLichTrucPickerFromNotif);
+            document.getElementById('notif-pick-lichtruc-done')?.addEventListener('click', openLichTrucPickerFromNotif);
+            document.getElementById('notif-go-profile-done')?.addEventListener('click', () => {
+                closeModal();
+                navigate('profile');
             });
             document.getElementById('notif-go-onboard')?.addEventListener('click', () => {
                 closeModal();
                 navigate('onboard');
             });
+            const openCurrentMonthSchedule = () => {
+                closeModal();
+                const targetRaw = state.myMonthLichTrucRawSheet ||
+                    (state.lichTrucSheets || []).find((s) => s.label === curMonthLabel)?.raw || '';
+                if (targetRaw) {
+                    state.lichTrucSelected = targetRaw;
+                    state.lichTrucChamCongSelected = null;
+                    if (state.myMonthLichTrucLoadedMonth === curMonthLabel && state.myMonthLichTrucRows.length > 0) {
+                        state.lichTrucRows = state.myMonthLichTrucRows;
+                    } else {
+                        state.lichTrucRows = [];
+                    }
+                }
+                navigate('schedule');
+                if (state.lichTrucRows.length === 0) {
+                    loadLichTrucData(state.lichTrucSheets.length === 0);
+                }
+            };
+            document.getElementById('notif-go-schedule')?.addEventListener('click', openCurrentMonthSchedule);
+            document.querySelectorAll('[data-notif-open-schedule]').forEach((btn) => {
+                btn.addEventListener('click', openCurrentMonthSchedule);
+            });
+            document.querySelectorAll('[data-notif-ob-idx]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const idx = Number(btn.getAttribute('data-notif-ob-idx'));
+                    const ev = todayOnboardEvents[idx];
+                    if (ev) openOnboardEventModal(ev);
+                });
+            });
+            document.getElementById('notif-cc-go')?.addEventListener('click', () => {
+                state.lichTrucMode = 'chamcong';
+                openCurrentMonthSchedule();
+            });
+            document.getElementById('notif-cc-done')?.addEventListener('click', async () => {
+                await setChamCongReminderState({ done: true });
+                toast(`Đã đánh dấu hoàn thành chấm công tháng ${ccRem.monthNum}/${ccRem.year}!`, 'success');
+                openNotificationsModal();
+            });
+            document.getElementById('notif-cc-snooze')?.addEventListener('click', async () => {
+                await setChamCongReminderState({ snoozeHours: 4 });
+                toast('Sẽ nhắc lại bạn điền chấm công sau 4 tiếng!', 'info');
+                openNotificationsModal();
+            });
+            document.getElementById('notif-cc-reset')?.addEventListener('click', async () => {
+                await setChamCongReminderState({ reset: true });
+                toast('Đã bật lại lời nhắc điền chấm công tháng này.', 'info');
+                openNotificationsModal();
+            });
+
+            // Background-fetch today's Onboard & this week's Lịch trực if not yet cached, then refresh modal only if still on notifications
+            if (needFetchTodayOnboard) {
+                checkMyOnboardNotifications(true).then(() => {
+                    const bd = document.getElementById('wt-modal-backdrop');
+                    if (bd?.dataset.modalType === 'notifications' && state.myTodayOnboardDate === todayCT) {
+                        openNotificationsModal();
+                    }
+                }).catch(() => {});
+            }
+            if (needFetchWeekLichTruc) {
+                ensureCurrentMonthLichTrucLoaded().then(() => {
+                    const bd = document.getElementById('wt-modal-backdrop');
+                    if (bd?.dataset.modalType === 'notifications' && state.myMonthLichTrucLoadedMonth === curMonthLabel) {
+                        openNotificationsModal();
+                    }
+                }).catch(() => {});
+            }
             document.getElementById('notif-clear-onboard')?.addEventListener('click', () => {
                 state.myOnboardAlerts = [];
                 updateBadges();
@@ -2177,8 +2653,10 @@
         const unreadNewStaff = !hasReadNewStaffDoc() ? 1 : 0;
         const myOnboardId = getMyOnboardIdentity();
         const missingOnboardId = (!myOnboardId.staffId && !myOnboardId.staffName) ? 1 : 0;
+        const missingLichTruc = !getMyLichTrucStaffName() ? 1 : 0;
+        const ccRemindCount = getChamCongMonthEndReminder().shouldRemind ? 1 : 0;
         const onboardAlertCount = (state.myOnboardAlerts || []).length;
-        const totalBell = unreadAnn + (missingProfile.length ? 1 : 0) + (missingPerms.length ? 1 : 0) + unreadNewStaff + missingOnboardId + onboardAlertCount;
+        const totalBell = unreadAnn + (missingProfile.length ? 1 : 0) + (missingPerms.length ? 1 : 0) + unreadNewStaff + missingOnboardId + missingLichTruc + ccRemindCount + onboardAlertCount;
 
         const bellBtn = document.getElementById('wt-bell-btn');
         const bellBadge = document.getElementById('wt-bell-badge');
@@ -2192,6 +2670,8 @@
             if (missingProfile.length) tips.push(`Hồ sơ thiếu: ${missingProfile.join(', ')}`);
             if (missingPerms.length) tips.push(`Chưa kiểm tra: ${missingPerms.join(', ')}`);
             if (missingOnboardId) tips.push('Chưa chọn nhân viên Lịch Onboard');
+            if (missingLichTruc) tips.push('Chưa chọn tên Lịch trực');
+            if (ccRemindCount) tips.push('Nhắc điền chấm công lịch trực cuối tháng');
             bellBtn.title = tips.length ? `Thông báo & Nhắc nhở — ${tips.join(' • ')}` : 'Thông báo & Nhắc nhở';
         }
         if (navAnn) {
@@ -3415,6 +3895,13 @@
     }
 
     function navigate(view, opts = {}) {
+        if (view !== 'schedule') {
+            closeLichTrucColFilterPopover();
+            state.lichTrucMovingRowKey = null;
+        }
+        if (view !== 'onboard') {
+            removeOnboardFetchMonitor();
+        }
         if (view === 'users' && !isManagerOrAdmin()) view = 'dashboard';
         state.activeView = view;
         document.querySelectorAll('[data-nav]').forEach((btn) => {
@@ -5550,51 +6037,867 @@
         }
     }
 
+    const ONBOARD_FETCH_LOG_STORAGE_KEY = 'wt4_onboard_fetch_log_v1';
+    const ONBOARD_MON_POS_STORAGE_KEY = 'wt4_onboard_mon_pos_v1';
+    const ONBOARD_FETCH_HISTORY_MAX = 1000;
+
+    function normalizeDbOnboardFetchRow(row) {
+        if (!row) return null;
+        return {
+            id: Number(row.id) || (Date.now() + Math.random()),
+            dbId: Number(row.id) || null,
+            at: row.created_at || new Date().toISOString(),
+            userEmail: String(row.user_email || '').trim().toLowerCase(),
+            userName: String(row.user_name || row.user_email || 'Ẩn danh').trim(),
+            source: String(row.source || 'manual'),
+            endpoint: String(row.endpoint || ''),
+            label: String(row.label || describeOnboardEndpoint(row.endpoint)),
+            status: Number(row.status) || 0,
+            ok: row.ok !== false,
+            durationMs: Math.max(0, Math.round(Number(row.duration_ms) || 0)),
+            isOptimistic: false
+        };
+    }
+
+    function getOnboardFetchStats() {
+        if (state.onboardFetchStats) return state.onboardFetchStats;
+        let saved = null;
+        try {
+            saved = JSON.parse(localStorage.getItem(ONBOARD_FETCH_LOG_STORAGE_KEY) || 'null');
+        } catch (_) { saved = null; }
+        const myEmail = String(state.realUser?.email || state.user?.email || '').trim().toLowerCase();
+        const myName = String(state.realUser?.nickname || state.realUser?.full_name || state.user?.nickname || myEmail || 'Bạn').trim();
+        const history = Array.isArray(saved?.history)
+            ? saved.history.slice(0, ONBOARD_FETCH_HISTORY_MAX).map((h) => ({
+                ...h,
+                userEmail: String(h.userEmail || myEmail).trim().toLowerCase(),
+                userName: String(h.userName || myName).trim()
+            }))
+            : [];
+        const totalCount = Number.isFinite(Number(saved?.totalCount))
+            ? Math.max(history.length, Number(saved.totalCount))
+            : history.length;
+        state.onboardFetchStats = {
+            totalCount,
+            sessionCount: 0,
+            history
+        };
+        return state.onboardFetchStats;
+    }
+
+    function persistOnboardFetchStats() {
+        if (state.onboardFetchTableReady) return; // DB is source of truth once wt3_onboard_fetch_logs exists
+        const stats = getOnboardFetchStats();
+        stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+        try {
+            localStorage.setItem(ONBOARD_FETCH_LOG_STORAGE_KEY, JSON.stringify({
+                totalCount: stats.totalCount,
+                history: stats.history
+            }));
+        } catch (_) { }
+    }
+
+    async function loadTeamOnboardFetchLogs(force = false) {
+        if (!isManagerOrAdmin()) return;
+        try {
+            const res = await global.WebToolAPI.getOnboardFetchLogs(ONBOARD_FETCH_HISTORY_MAX);
+            if (res.missingTable) {
+                state.onboardFetchTableReady = false;
+                state.onboardFetchTableMissing = true;
+                updateOnboardFetchMonitorUI();
+                return;
+            }
+            const prevSessionCount = state.onboardFetchStats?.sessionCount || 0;
+            const rows = (res.rows || []).map(normalizeDbOnboardFetchRow).filter(Boolean).slice(0, ONBOARD_FETCH_HISTORY_MAX);
+            state.onboardFetchTableReady = true;
+            state.onboardFetchTableMissing = false;
+            state.onboardFetchStats = {
+                totalCount: rows.length,
+                sessionCount: prevSessionCount,
+                history: rows
+            };
+            updateOnboardFetchMonitorUI();
+            const badgeEl = document.getElementById('ob-monitor-btn-badge');
+            if (badgeEl) badgeEl.textContent = String(rows.length);
+        } catch (err) {
+            if (force) toast(err.message || 'Không thể tải lịch sử fetch API.', 'error');
+        }
+    }
+
+    function handleIncomingOnboardFetchLog(rawRow) {
+        if (!isManagerOrAdmin() || !rawRow) return;
+        const item = normalizeDbOnboardFetchRow(rawRow);
+        if (!item) return;
+        state.onboardFetchTableReady = true;
+        state.onboardFetchTableMissing = false;
+        const stats = getOnboardFetchStats();
+
+        // Deduplicate if already present by dbId
+        if (item.dbId && stats.history.some((h) => h.dbId === item.dbId)) {
+            return;
+        }
+
+        // Replace matching optimistic entry from current browser (within 15s) to avoid double counting
+        const itemTs = Date.parse(item.at) || Date.now();
+        const optIdx = stats.history.findIndex((h) =>
+            h.isOptimistic &&
+            h.userEmail === item.userEmail &&
+            h.endpoint === item.endpoint &&
+            Math.abs((Date.parse(h.at) || 0) - itemTs) <= 15000
+        );
+        if (optIdx >= 0) {
+            stats.history[optIdx] = item;
+        } else {
+            stats.history.unshift(item);
+            stats.sessionCount += 1;
+            if (stats.history.length > ONBOARD_FETCH_HISTORY_MAX) {
+                stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+            }
+        }
+        stats.totalCount = stats.history.length;
+        updateOnboardFetchMonitorUI();
+        const badgeEl = document.getElementById('ob-monitor-btn-badge');
+        if (badgeEl) badgeEl.textContent = String(stats.history.length);
+    }
+
+    function describeOnboardEndpoint(path) {
+        const p = String(path || '');
+        if (p.includes('/list/resource')) return 'Danh sách NV';
+        if (p.includes('/list/all')) {
+            const m = p.match(/start_time=([^&]+)/);
+            return m ? `Lịch hẹn (${decodeURIComponent(m[1])})` : 'Lịch hẹn';
+        }
+        if (p.includes('config.passcode')) return 'Passcode';
+        if (p.includes('/user/form/login')) return 'Đăng nhập API';
+        if (p.includes('dns.fast-boy.net')) return 'Lấy Domain DNS';
+        return p.split('?')[0].slice(0, 36) || 'API Call';
+    }
+
+    function recordOnboardApiFetch({ source = 'manual', endpoint = '', label = '', status = 0, ok = true, durationMs = 0 } = {}) {
+        const myEmail = String(state.realUser?.email || state.user?.email || '').trim().toLowerCase();
+        const myName = String(state.realUser?.nickname || state.realUser?.full_name || state.user?.nickname || myEmail || 'Bạn').trim();
+        const cleanLabel = label || describeOnboardEndpoint(endpoint);
+        const cleanDur = Math.max(0, Math.round(Number(durationMs) || 0));
+
+        // 1. Send to central Supabase table wt3_onboard_fetch_logs for ALL users (User, Manager, Admin)
+        global.WebToolAPI?.logOnboardApiFetch?.({
+            source,
+            endpoint: String(endpoint || ''),
+            label: cleanLabel,
+            status: Number(status) || 0,
+            ok: Boolean(ok),
+            durationMs: cleanDur
+        }).catch(() => { });
+
+        // 2. Update local/optimistic view immediately
+        const stats = getOnboardFetchStats();
+        stats.sessionCount += 1;
+        stats.history.unshift({
+            id: Date.now() + Math.random(),
+            dbId: null,
+            at: new Date().toISOString(),
+            userEmail: myEmail,
+            userName: myName,
+            source,
+            endpoint: String(endpoint || ''),
+            label: cleanLabel,
+            status: Number(status) || 0,
+            ok: Boolean(ok),
+            durationMs: cleanDur,
+            isOptimistic: Boolean(state.onboardFetchTableReady)
+        });
+        if (stats.history.length > ONBOARD_FETCH_HISTORY_MAX) {
+            stats.history = stats.history.slice(0, ONBOARD_FETCH_HISTORY_MAX);
+        }
+        stats.totalCount = state.onboardFetchTableReady ? stats.history.length : (stats.totalCount + 1);
+        persistOnboardFetchStats();
+        updateOnboardFetchMonitorUI();
+        const badgeEl = document.getElementById('ob-monitor-btn-badge');
+        if (badgeEl) badgeEl.textContent = String(state.onboardFetchTableReady ? stats.history.length : stats.sessionCount);
+    }
+
+    async function clearOnboardFetchHistory() {
+        if (state.onboardFetchTableReady) {
+            await global.WebToolAPI.clearOnboardFetchLogs();
+        }
+        state.onboardFetchStats = { totalCount: 0, sessionCount: 0, history: [] };
+        state.onboardFetchUserFilter = '';
+        state.onboardFetchRenderLimit = 150;
+        try { localStorage.removeItem(ONBOARD_FETCH_LOG_STORAGE_KEY); } catch (_) { }
+        updateOnboardFetchMonitorUI();
+        const badgeEl = document.getElementById('ob-monitor-btn-badge');
+        if (badgeEl) badgeEl.textContent = '0';
+    }
+
+    function formatOnboardIntervalLabel(sec) {
+        const s = Number(sec) || 0;
+        if (s <= 0) return 'Tắt tự động';
+        if (s < 60) return `${s}s`;
+        if (s % 60 === 0) return `${s / 60} phút`;
+        return `${Math.floor(s / 60)}p ${s % 60}s`;
+    }
+
+    function formatFetchSourceBadge(source) {
+        switch (source) {
+            case 'auto': return { text: 'Tự động', cls: 'src-auto' };
+            case 'manual': return { text: 'Thủ công', cls: 'src-manual' };
+            case 'notify': return { text: 'Nhắc lịch', cls: 'src-notify' };
+            case 'auth': return { text: 'Auth', cls: 'src-auth' };
+            case 'init': return { text: 'Khởi tạo', cls: 'src-init' };
+            default: return { text: source || 'API', cls: 'src-init' };
+        }
+    }
+
+    function readOnboardMonPos() {
+        try {
+            const raw = JSON.parse(localStorage.getItem(ONBOARD_MON_POS_STORAGE_KEY) || 'null');
+            if (raw && typeof raw === 'object') return raw;
+        } catch (_) { }
+        return {};
+    }
+
+    function saveOnboardMonPos(patch) {
+        const next = { ...readOnboardMonPos(), ...patch };
+        try {
+            localStorage.setItem(ONBOARD_MON_POS_STORAGE_KEY, JSON.stringify(next));
+        } catch (_) { }
+    }
+
+    function clampOnboardMonitorPosition(box) {
+        if (!box) return;
+        const rect = box.getBoundingClientRect();
+        const margin = 10;
+        const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+        const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+        const left = Math.max(margin, Math.min(rect.left, maxLeft));
+        const top = Math.max(margin, Math.min(rect.top, maxTop));
+        box.style.left = `${Math.round(left)}px`;
+        box.style.top = `${Math.round(top)}px`;
+        box.style.right = 'auto';
+        box.style.bottom = 'auto';
+    }
+
+    function removeOnboardFetchMonitor() {
+        if (state.onboardMonCountdownTimer) {
+            clearInterval(state.onboardMonCountdownTimer);
+            state.onboardMonCountdownTimer = null;
+        }
+        document.getElementById('wt-onboard-fetch-widget')?.remove();
+    }
+
+    function getActiveMonitorWindowSec() {
+        const inp = document.getElementById('wt-ob-mon-interval-input');
+        const inpVal = inp ? Number(inp.value) : NaN;
+        if (Number.isFinite(inpVal) && inpVal > 0) return Math.min(3600, Math.round(inpVal));
+        const cfgSec = Number(state.onboardFetchConfig?.intervalSeconds) || 0;
+        return cfgSec > 0 ? cfgSec : 60;
+    }
+
+    function countOnboardFetchesInWindow(windowSec, userEmailFilter = '') {
+        const stats = getOnboardFetchStats();
+        const cutoff = Date.now() - Math.max(1, windowSec) * 1000;
+        let count = 0;
+        for (const item of stats.history) {
+            const ts = Date.parse(item.at);
+            if (!Number.isFinite(ts)) continue;
+            if (ts < cutoff) break; // history is newest-first
+            if (userEmailFilter && item.userEmail !== userEmailFilter) continue;
+            count++;
+        }
+        return count;
+    }
+
+    function buildPerStaffFetchSummary(windowSec) {
+        const stats = getOnboardFetchStats();
+        const cutoff = Date.now() - Math.max(1, windowSec) * 1000;
+        const byUser = new Map();
+        for (const item of stats.history) {
+            const key = item.userEmail || item.userName || 'unknown';
+            if (!byUser.has(key)) {
+                byUser.set(key, {
+                    email: item.userEmail || '',
+                    name: item.userName || item.userEmail || 'Ẩn danh',
+                    total: 0,
+                    inWindow: 0,
+                    lastAt: item.at || ''
+                });
+            }
+            const rec = byUser.get(key);
+            rec.total += 1;
+            const ts = Date.parse(item.at);
+            if (Number.isFinite(ts) && ts >= cutoff) rec.inWindow += 1;
+            if (!rec.name && item.userName) rec.name = item.userName;
+        }
+        return Array.from(byUser.values()).sort((a, b) => (b.inWindow - a.inWindow) || (b.total - a.total) || a.name.localeCompare(b.name, 'vi'));
+    }
+
+    function updateOnboardMonCountdownText() {
+        const el = document.getElementById('wt-ob-mon-countdown');
+        const pillCountdown = document.getElementById('wt-ob-mon-pill-cd');
+        const winCountEl = document.querySelector('[data-ob-mon="window-count"]');
+        const winLabelEl = document.querySelector('[data-ob-mon="window-label"]');
+
+        const sec = Number(state.onboardFetchConfig?.intervalSeconds) || 0;
+        let text = 'Đang tạm dừng';
+        let shortText = 'Off';
+        if (sec > 0 && state.onboardNextFetchAt > 0) {
+            const rem = Math.max(0, Math.ceil((state.onboardNextFetchAt - Date.now()) / 1000));
+            text = `Tiếp theo sau ${rem}s`;
+            shortText = `${rem}s`;
+        } else if (sec > 0) {
+            text = `Mỗi ${formatOnboardIntervalLabel(sec)}`;
+            shortText = `${sec}s`;
+        }
+        if (el) el.textContent = text;
+        if (pillCountdown) pillCountdown.textContent = shortText;
+
+        const windowSec = getActiveMonitorWindowSec();
+        const windowCount = countOnboardFetchesInWindow(windowSec, state.onboardFetchUserFilter);
+        if (winCountEl) winCountEl.textContent = `${windowCount} lần`;
+        if (winLabelEl) {
+            const suffix = state.onboardFetchUserFilter ? ' (đang lọc NV)' : '';
+            winLabelEl.textContent = `Trong vòng ${formatOnboardIntervalLabel(windowSec)}${suffix}`;
+        }
+
+        // Keep per-user in-window badges fresh if currently viewing the By-Staff tab
+        if (state.onboardFetchTab === 'by_user') {
+            const staffRows = buildPerStaffFetchSummary(windowSec);
+            const winLbl = formatOnboardIntervalLabel(windowSec);
+            document.querySelectorAll('[data-ob-staff-win]').forEach((badge) => {
+                const emailKey = badge.getAttribute('data-ob-staff-win');
+                const found = staffRows.find((s) => (s.email || s.name) === emailKey);
+                badge.textContent = `${found ? found.inWindow : 0} / ${winLbl}`;
+            });
+        }
+    }
+
+    function updateOnboardFetchMonitorUI() {
+        const box = document.getElementById('wt-onboard-fetch-widget');
+        if (!box) return;
+        const stats = getOnboardFetchStats();
+        const cfg = state.onboardFetchConfig || { intervalSeconds: 60, updatedBy: '', updatedAt: 0 };
+        const sec = Number(cfg.intervalSeconds) || 0;
+        const windowSec = getActiveMonitorWindowSec();
+        const staffSummary = buildPerStaffFetchSummary(windowSec);
+
+        box.classList.toggle('is-collapsed', Boolean(state.onboardMonitorCollapsed));
+
+        const totalEl = box.querySelector('[data-ob-mon="total"]');
+        const totalLblEl = box.querySelector('[data-ob-mon="total-lbl"]');
+        const staffCntEl = box.querySelector('[data-ob-mon="staff-count"]');
+        const intervalEl = box.querySelector('[data-ob-mon="interval"]');
+        const histCountEl = box.querySelector('[data-ob-mon="hist-count"]');
+        const staffTabCntEl = box.querySelector('[data-ob-mon="staff-tab-count"]');
+        const pillSumEl = box.querySelector('[data-ob-mon="pill-summary"]');
+        const metaEl = box.querySelector('[data-ob-mon="meta"]');
+        const noticeEl = box.querySelector('#wt-ob-mon-db-notice');
+        const inp = box.querySelector('#wt-ob-mon-interval-input');
+
+        if (totalEl) totalEl.textContent = `${stats.history.length}`;
+        if (totalLblEl) totalLblEl.textContent = state.onboardFetchTableReady ? `Toàn team (/${ONBOARD_FETCH_HISTORY_MAX})` : `Máy này (/${ONBOARD_FETCH_HISTORY_MAX})`;
+        if (staffCntEl) staffCntEl.textContent = `${staffSummary.length} NV`;
+        if (intervalEl) intervalEl.textContent = formatOnboardIntervalLabel(sec);
+        if (histCountEl) histCountEl.textContent = `${stats.history.length}/${ONBOARD_FETCH_HISTORY_MAX}`;
+        if (staffTabCntEl) staffTabCntEl.textContent = String(staffSummary.length);
+        if (pillSumEl) pillSumEl.textContent = `${stats.history.length} lượt • ${staffSummary.length} NV`;
+
+        if (noticeEl) {
+            if (state.onboardFetchTableMissing) {
+                noticeEl.classList.remove('hidden-el');
+                noticeEl.textContent = '⚠ Chưa tạo bảng wt3_onboard_fetch_logs trên Supabase — đang tạm chỉ đếm trên máy bạn.';
+            } else {
+                noticeEl.classList.add('hidden-el');
+            }
+        }
+
+        if (metaEl) {
+            const updTime = cfg.updatedAt
+                ? new Date(cfg.updatedAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })
+                : '';
+            metaEl.textContent = cfg.updatedBy
+                ? `Đang áp dụng toàn bộ user • Lưu bởi ${cfg.updatedBy}${updTime ? ` (${updTime})` : ''}`
+                : 'Đang áp dụng mặc định cho toàn bộ user';
+        }
+
+        if (inp && document.activeElement !== inp) {
+            inp.value = String(sec);
+        }
+        box.querySelectorAll('[data-ob-mon-preset]').forEach((b) => {
+            b.classList.toggle('wt-btn-primary', Number(b.getAttribute('data-ob-mon-preset')) === sec);
+        });
+
+        box.querySelectorAll('[data-ob-mon-tab]').forEach((b) => {
+            b.classList.toggle('active', b.getAttribute('data-ob-mon-tab') === state.onboardFetchTab);
+        });
+
+        // Filter indicator chip when viewing history filtered by a single staff member
+        const filterBar = box.querySelector('#wt-ob-mon-user-filter-bar');
+        if (filterBar) {
+            if (state.onboardFetchUserFilter) {
+                const matchedStaff = staffSummary.find((s) => s.email === state.onboardFetchUserFilter);
+                const filterLabel = matchedStaff?.name || state.onboardFetchUserFilter;
+                filterBar.classList.remove('hidden-el');
+                filterBar.innerHTML = `
+                    <span>Đang lọc theo: <b>${esc(filterLabel)}</b></span>
+                    <button type="button" id="wt-ob-mon-clear-user-filter" class="wt-ob-mon-link-btn">✕ Hiện tất cả NV</button>
+                `;
+                filterBar.querySelector('#wt-ob-mon-clear-user-filter')?.addEventListener('click', () => {
+                    state.onboardFetchUserFilter = '';
+                    state.onboardFetchRenderLimit = 150;
+                    updateOnboardFetchMonitorUI();
+                });
+            } else {
+                filterBar.classList.add('hidden-el');
+                filterBar.innerHTML = '';
+            }
+        }
+
+        const listEl = box.querySelector('#wt-ob-mon-history');
+        if (listEl) {
+            if (state.onboardFetchTab === 'by_user') {
+                if (staffSummary.length === 0) {
+                    listEl.innerHTML = `<div class="wt-ob-mon-empty">Chưa có dữ liệu fetch từ nhân viên nào.</div>`;
+                } else {
+                    const maxTotal = Math.max(1, staffSummary[0].total);
+                    const winLbl = formatOnboardIntervalLabel(windowSec);
+                    listEl.innerHTML = staffSummary.map((st, idx) => {
+                        const pct = Math.max(4, Math.round((st.total / maxTotal) * 100));
+                        const lastD = st.lastAt ? new Date(st.lastAt) : null;
+                        const lastTime = lastD && !isNaN(lastD.getTime())
+                            ? lastD.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                            : '';
+                        const staffKey = st.email || st.name;
+                        const isFiltered = Boolean(st.email && state.onboardFetchUserFilter === st.email);
+                        return `
+                            <button type="button" class="wt-ob-mon-staff-row ${isFiltered ? 'is-selected' : ''}" data-ob-filter-user="${esc(st.email)}" title="Bấm để xem lịch sử fetch của ${esc(st.name)}${st.email ? ` (${st.email})` : ''}">
+                                <div class="wt-ob-mon-staff-top">
+                                    <span class="wt-ob-mon-idx">#${idx + 1}</span>
+                                    <span class="wt-ob-mon-staff-name">${esc(st.name)}</span>
+                                    <span class="wt-ob-mon-staff-win" data-ob-staff-win="${esc(staffKey)}">${st.inWindow} / ${esc(winLbl)}</span>
+                                    <span class="wt-ob-mon-staff-total">${st.total} lượt</span>
+                                </div>
+                                <div class="wt-ob-mon-staff-sub">
+                                    <div class="wt-ob-mon-staff-bar"><div class="wt-ob-mon-staff-bar-fill" style="width:${pct}%;"></div></div>
+                                    ${lastTime ? `<span class="wt-ob-mon-staff-last">${esc(lastTime)}</span>` : ''}
+                                </div>
+                            </button>
+                        `;
+                    }).join('');
+                    listEl.querySelectorAll('[data-ob-filter-user]').forEach((btn) => {
+                        btn.addEventListener('click', () => {
+                            const email = btn.getAttribute('data-ob-filter-user') || '';
+                            if (!email) return;
+                            state.onboardFetchUserFilter = email;
+                            state.onboardFetchTab = 'history';
+                            state.onboardFetchRenderLimit = 150;
+                            updateOnboardFetchMonitorUI();
+                        });
+                    });
+                }
+            } else {
+                const filteredHistory = state.onboardFetchUserFilter
+                    ? stats.history.filter((h) => h.userEmail === state.onboardFetchUserFilter)
+                    : stats.history;
+                if (filteredHistory.length === 0) {
+                    listEl.innerHTML = `<div class="wt-ob-mon-empty">Chưa ghi nhận lượt fetch API nào.</div>`;
+                } else {
+                    const renderCap = Math.max(150, state.onboardFetchRenderLimit || 150);
+                    const slice = filteredHistory.slice(0, renderCap);
+                    const rowsHtml = slice.map((item, idx) => {
+                        const d = new Date(item.at);
+                        const timeStr = isNaN(d.getTime()) ? '' : d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                        const dateStr = isNaN(d.getTime()) ? '' : d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
+                        const src = formatFetchSourceBadge(item.source);
+                        const shortUser = String(item.userName || item.userEmail || '').split('@')[0];
+                        return `
+                            <div class="wt-ob-mon-row ${item.ok ? '' : 'is-err'}" title="${esc(`${item.userName || item.userEmail} • ${item.endpoint || item.label} • HTTP ${item.status || '?'} • ${item.durationMs}ms`)}">
+                                <span class="wt-ob-mon-idx">#${idx + 1}</span>
+                                <span class="wt-ob-mon-dot ${item.ok ? 'ok' : 'err'}"></span>
+                                <span class="wt-ob-mon-time">${esc(timeStr)} <small>${esc(dateStr)}</small></span>
+                                <span class="wt-ob-mon-user" title="${esc(item.userEmail || item.userName)}">${esc(shortUser)}</span>
+                                <span class="wt-ob-mon-src ${src.cls}">${esc(src.text)}</span>
+                                <span class="wt-ob-mon-lbl">${esc(item.label)}</span>
+                                <span class="wt-ob-mon-ms">${item.durationMs}ms</span>
+                            </div>
+                        `;
+                    }).join('');
+                    const moreHtml = filteredHistory.length > slice.length
+                        ? `<button type="button" id="wt-ob-mon-show-more" class="wt-btn wt-btn-sm" style="margin-top:4px;width:100%;font-size:11px;padding:4px 8px;">Xem thêm (${slice.length}/${filteredHistory.length})</button>`
+                        : '';
+                    listEl.innerHTML = rowsHtml + moreHtml;
+                    listEl.querySelector('#wt-ob-mon-show-more')?.addEventListener('click', () => {
+                        state.onboardFetchRenderLimit = renderCap + 200;
+                        updateOnboardFetchMonitorUI();
+                    });
+                }
+            }
+        }
+        updateOnboardMonCountdownText();
+    }
+
+    function syncOnboardFetchMonitor() {
+        const shouldShow = state.mounted && state.activeView === 'onboard' && isManagerOrAdmin() && state.onboardMonitorOpen;
+        if (!shouldShow) {
+            removeOnboardFetchMonitor();
+            return;
+        }
+        let box = document.getElementById('wt-onboard-fetch-widget');
+        if (box) {
+            updateOnboardFetchMonitorUI();
+            return;
+        }
+
+        const savedPos = readOnboardMonPos();
+        if (typeof savedPos.collapsed === 'boolean') {
+            state.onboardMonitorCollapsed = savedPos.collapsed;
+        }
+
+        box = document.createElement('div');
+        box.id = 'wt-onboard-fetch-widget';
+        box.className = `wt-ob-mon ${state.onboardMonitorCollapsed ? 'is-collapsed' : ''}`;
+        box.innerHTML = `
+            <div class="wt-ob-mon-header" id="wt-ob-mon-drag-handle" title="Kéo để di chuyển bảng">
+                <div class="wt-ob-mon-title-wrap">
+                    <span class="wt-ob-mon-grip">⠿</span>
+                    <span class="wt-ob-mon-title">📡 Fetch API Onboard</span>
+                    <span class="wt-ob-mon-role-tag">Admin/Manager</span>
+                </div>
+                <div class="wt-ob-mon-hdr-actions">
+                    <button type="button" class="wt-ob-mon-hdr-btn" id="wt-ob-mon-reload-logs" title="Tải lại log từ Supabase">↻</button>
+                    <button type="button" class="wt-ob-mon-hdr-btn" id="wt-ob-mon-collapse" title="Thu gọn / Mở rộng">${state.onboardMonitorCollapsed ? '+' : '–'}</button>
+                    <button type="button" class="wt-ob-mon-hdr-btn" id="wt-ob-mon-close" title="Ẩn tạm bảng (mở lại ở thanh công cụ)">✕</button>
+                </div>
+            </div>
+
+            <div class="wt-ob-mon-collapsed-bar">
+                <span data-ob-mon="pill-summary">0 lượt • 0 NV</span>
+                <span class="wt-ob-mon-pill-cd">⏱ <b id="wt-ob-mon-pill-cd">--</b></span>
+            </div>
+
+            <div class="wt-ob-mon-body">
+                <div id="wt-ob-mon-db-notice" class="wt-ob-mon-db-notice hidden-el"></div>
+
+                <div class="wt-ob-mon-kpis">
+                    <div class="wt-ob-mon-kpi">
+                        <div class="wt-ob-mon-kpi-val" data-ob-mon="total">0</div>
+                        <div class="wt-ob-mon-kpi-lbl" data-ob-mon="total-lbl">Toàn team (/1000)</div>
+                    </div>
+                    <button type="button" class="wt-ob-mon-kpi wt-ob-mon-kpi-clickable" id="wt-ob-mon-kpi-staff-btn" title="Bấm để xem thống kê chi tiết từng nhân viên">
+                        <div class="wt-ob-mon-kpi-val" data-ob-mon="staff-count">0 NV</div>
+                        <div class="wt-ob-mon-kpi-lbl">Xem theo nhân viên ▾</div>
+                    </button>
+                    <div class="wt-ob-mon-kpi wt-ob-mon-kpi-window">
+                        <div class="wt-ob-mon-kpi-val wt-ob-mon-kpi-accent" data-ob-mon="window-count">0 lần</div>
+                        <div class="wt-ob-mon-kpi-lbl" data-ob-mon="window-label">Trong vòng 1 phút</div>
+                    </div>
+                    <div class="wt-ob-mon-kpi">
+                        <div class="wt-ob-mon-kpi-val wt-ob-mon-kpi-accent" data-ob-mon="interval">60s</div>
+                        <div class="wt-ob-mon-kpi-lbl" id="wt-ob-mon-countdown">Đang chờ...</div>
+                    </div>
+                </div>
+
+                <div class="wt-ob-mon-config">
+                    <div class="wt-row-between" style="gap:6px;margin-bottom:5px;">
+                        <span class="wt-ob-mon-sec-title">⏱ Khoảng cách tự động fetch (Toàn bộ User)</span>
+                        <button type="button" class="wt-btn wt-btn-sm" id="wt-ob-mon-fetch-now" style="padding:2px 7px;font-size:11px;" title="Gọi fetch ngay lập tức">⚡ Fetch ngay</button>
+                    </div>
+                    <div class="wt-ob-mon-presets">
+                        <button type="button" class="wt-btn wt-btn-sm" data-ob-mon-preset="30">30s</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-ob-mon-preset="60">1p</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-ob-mon-preset="120">2p</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-ob-mon-preset="300">5p</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-ob-mon-preset="600">10p</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-ob-mon-preset="0" title="Tắt tự động fetch (chỉ fetch khi mở hoặc bấm Làm mới)">Tắt</button>
+                    </div>
+                    <div class="wt-ob-mon-input-row">
+                        <input type="number" id="wt-ob-mon-interval-input" class="wt-input" min="0" max="3600" step="5" placeholder="Giây (15-3600, 0=Tắt)" value="${esc(state.onboardFetchConfig?.intervalSeconds ?? 60)}">
+                        <span style="font-size:11.5px;color:var(--wt-text-muted);flex-shrink:0;">giây</span>
+                        <button type="button" id="wt-ob-mon-save-interval" class="wt-btn wt-btn-primary wt-btn-sm" style="flex-shrink:0;">💾 Lưu tất cả</button>
+                    </div>
+                    <div class="wt-ob-mon-meta" data-ob-mon="meta"></div>
+                </div>
+
+                <div class="wt-ob-mon-hist-wrap">
+                    <div class="wt-ob-mon-subtabs-row">
+                        <div class="wt-ob-mon-subtabs">
+                            <button type="button" class="wt-ob-mon-tab active" data-ob-mon-tab="history">🕒 Lịch sử (<span data-ob-mon="hist-count">0/1000</span>)</button>
+                            <button type="button" class="wt-ob-mon-tab" data-ob-mon-tab="by_user">👥 Theo NV (<span data-ob-mon="staff-tab-count">0</span>)</button>
+                        </div>
+                        <button type="button" id="wt-ob-mon-clear-hist" class="wt-ob-mon-link-btn" title="Xóa toàn bộ lịch sử fetch API">🗑 Xóa</button>
+                    </div>
+                    <div id="wt-ob-mon-user-filter-bar" class="wt-ob-mon-filter-bar hidden-el"></div>
+                    <div class="wt-ob-mon-history" id="wt-ob-mon-history"></div>
+                </div>
+            </div>
+        `;
+
+        document.body.appendChild(box);
+
+        // Apply saved position or default bottom-right above dock
+        if (Number.isFinite(savedPos.left) && Number.isFinite(savedPos.top)) {
+            box.style.left = `${savedPos.left}px`;
+            box.style.top = `${savedPos.top}px`;
+            box.style.right = 'auto';
+            box.style.bottom = 'auto';
+            clampOnboardMonitorPosition(box);
+        }
+
+        // Smooth dragging by header (pointer events support mouse + touch)
+        const handle = box.querySelector('#wt-ob-mon-drag-handle');
+        let dragState = null;
+        handle?.addEventListener('pointerdown', (e) => {
+            if (e.target.closest('button')) return;
+            const rect = box.getBoundingClientRect();
+            dragState = {
+                pointerId: e.pointerId,
+                offsetX: e.clientX - rect.left,
+                offsetY: e.clientY - rect.top
+            };
+            box.classList.add('is-dragging');
+            try { handle.setPointerCapture(e.pointerId); } catch (_) { }
+            e.preventDefault();
+        });
+        handle?.addEventListener('pointermove', (e) => {
+            if (!dragState || e.pointerId !== dragState.pointerId) return;
+            const rect = box.getBoundingClientRect();
+            const margin = 8;
+            const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+            const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+            const nextLeft = Math.max(margin, Math.min(e.clientX - dragState.offsetX, maxLeft));
+            const nextTop = Math.max(margin, Math.min(e.clientY - dragState.offsetY, maxTop));
+            box.style.left = `${Math.round(nextLeft)}px`;
+            box.style.top = `${Math.round(nextTop)}px`;
+            box.style.right = 'auto';
+            box.style.bottom = 'auto';
+        });
+        const finishDrag = (e) => {
+            if (!dragState || e.pointerId !== dragState.pointerId) return;
+            dragState = null;
+            box.classList.remove('is-dragging');
+            const rect = box.getBoundingClientRect();
+            saveOnboardMonPos({ left: Math.round(rect.left), top: Math.round(rect.top) });
+        };
+        handle?.addEventListener('pointerup', finishDrag);
+        handle?.addEventListener('pointercancel', finishDrag);
+
+        // Reload logs from Supabase
+        box.querySelector('#wt-ob-mon-reload-logs')?.addEventListener('click', () => {
+            loadTeamOnboardFetchLogs(true);
+        });
+
+        // Collapse / Expand
+        box.querySelector('#wt-ob-mon-collapse')?.addEventListener('click', () => {
+            state.onboardMonitorCollapsed = !state.onboardMonitorCollapsed;
+            saveOnboardMonPos({ collapsed: state.onboardMonitorCollapsed });
+            const btn = box.querySelector('#wt-ob-mon-collapse');
+            if (btn) btn.textContent = state.onboardMonitorCollapsed ? '+' : '–';
+            box.classList.toggle('is-collapsed', state.onboardMonitorCollapsed);
+            setTimeout(() => clampOnboardMonitorPosition(box), 0);
+        });
+
+        // Close
+        box.querySelector('#wt-ob-mon-close')?.addEventListener('click', () => {
+            state.onboardMonitorOpen = false;
+            removeOnboardFetchMonitor();
+            document.getElementById('ob-monitor-toggle-btn')?.classList.remove('wt-btn-primary');
+        });
+
+        // Quick jump to By-Staff tab when clicking the Staff KPI card
+        box.querySelector('#wt-ob-mon-kpi-staff-btn')?.addEventListener('click', () => {
+            state.onboardFetchTab = state.onboardFetchTab === 'by_user' ? 'history' : 'by_user';
+            updateOnboardFetchMonitorUI();
+        });
+
+        // Sub-tabs: History vs By-Staff
+        box.querySelectorAll('[data-ob-mon-tab]').forEach((b) => {
+            b.addEventListener('click', () => {
+                state.onboardFetchTab = b.getAttribute('data-ob-mon-tab') || 'history';
+                updateOnboardFetchMonitorUI();
+            });
+        });
+
+        // Presets populate input & immediately update rolling-window stat box
+        box.querySelectorAll('[data-ob-mon-preset]').forEach((b) => {
+            b.addEventListener('click', () => {
+                const val = Number(b.getAttribute('data-ob-mon-preset'));
+                const inp = box.querySelector('#wt-ob-mon-interval-input');
+                if (inp) inp.value = String(val);
+                box.querySelectorAll('[data-ob-mon-preset]').forEach((x) => x.classList.toggle('wt-btn-primary', x === b));
+                updateOnboardMonCountdownText();
+            });
+        });
+
+        box.querySelector('#wt-ob-mon-interval-input')?.addEventListener('input', () => {
+            updateOnboardMonCountdownText();
+        });
+
+        // Save global fetch interval to Supabase wt3_app_settings (applies to ALL users via Realtime)
+        box.querySelector('#wt-ob-mon-save-interval')?.addEventListener('click', async () => {
+            const inp = box.querySelector('#wt-ob-mon-interval-input');
+            const saveBtn = box.querySelector('#wt-ob-mon-save-interval');
+            const rawVal = Number(inp?.value);
+            if (!Number.isFinite(rawVal) || rawVal < 0 || (rawVal > 0 && rawVal < 15) || rawVal > 3600) {
+                toast('Nhập 0 (tắt) hoặc từ 15 đến 3600 giây.', 'warning');
+                return;
+            }
+            if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Đang lưu...'; }
+            try {
+                const saved = await global.WebToolAPI.setOnboardFetchConfig(rawVal);
+                state.onboardFetchConfig = saved;
+                startOnboardAutoFetchTimer();
+                updateOnboardFetchMonitorUI();
+                toast(
+                    saved.intervalSeconds === 0
+                        ? 'Đã tắt tự động fetch Lịch Onboard cho toàn bộ user.'
+                        : `Đã đặt chu kỳ fetch Lịch Onboard: ${formatOnboardIntervalLabel(saved.intervalSeconds)} (áp dụng toàn bộ user).`,
+                    'success'
+                );
+            } catch (err) {
+                toast(err.message || 'Không thể lưu cấu hình fetch Onboard.', 'error');
+            } finally {
+                if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '💾 Lưu tất cả'; }
+            }
+        });
+
+        // Manual immediate fetch
+        box.querySelector('#wt-ob-mon-fetch-now')?.addEventListener('click', () => {
+            loadOnboardCalendarData(state.onboardDate, true, { source: 'manual', silent: false });
+        });
+
+        // Clear history (DB for team or local fallback)
+        box.querySelector('#wt-ob-mon-clear-hist')?.addEventListener('click', async () => {
+            try {
+                await clearOnboardFetchHistory();
+                toast(state.onboardFetchTableReady ? 'Đã xóa toàn bộ lịch sử fetch API của team.' : 'Đã xóa lịch sử fetch API trên trình duyệt này.', 'info');
+            } catch (err) {
+                toast(err.message || 'Không thể xóa lịch sử fetch API.', 'error');
+            }
+        });
+
+        // Ensure latest team logs from Supabase are loaded on open
+        if (!state.onboardFetchTableReady && !state.onboardFetchTableMissing) {
+            loadTeamOnboardFetchLogs(false);
+        }
+
+        updateOnboardFetchMonitorUI();
+
+        if (!state.onboardMonCountdownTimer) {
+            state.onboardMonCountdownTimer = setInterval(updateOnboardMonCountdownText, 1000);
+        }
+    }
+
+    function startOnboardAutoFetchTimer() {
+        if (state.onboardAutoFetchTimer) {
+            clearInterval(state.onboardAutoFetchTimer);
+            state.onboardAutoFetchTimer = null;
+        }
+        const sec = Number(state.onboardFetchConfig?.intervalSeconds);
+        const intervalSec = Number.isFinite(sec) ? sec : 60;
+        if (intervalSec <= 0) {
+            state.onboardNextFetchAt = 0;
+            updateOnboardMonCountdownText();
+            return;
+        }
+        const intervalMs = Math.max(15, Math.min(3600, intervalSec)) * 1000;
+        state.onboardNextFetchAt = Date.now() + intervalMs;
+        updateOnboardMonCountdownText();
+
+        state.onboardAutoFetchTimer = setInterval(async () => {
+            state.onboardNextFetchAt = Date.now() + intervalMs;
+            updateOnboardMonCountdownText();
+            if (!state.mounted || !getOnboardApiConfig()) return;
+            try {
+                if (state.activeView === 'onboard') {
+                    if (!state.onboardLoading) {
+                        await loadOnboardCalendarData(state.onboardDate, true, { source: 'auto', silent: true });
+                    }
+                    // If currently viewing another date, still check today's personal reminders
+                    if (state.onboardDate !== getHoustonTodayStr()) {
+                        await checkMyOnboardNotifications(true, { source: 'auto' });
+                    }
+                } else {
+                    await checkMyOnboardNotifications(true, { source: 'auto' });
+                }
+                updateBadges();
+            } catch (_) { }
+        }, intervalMs);
+    }
+
+    let onboardAuthInFlight = null;
+
     async function ensureOnboardAuth(forceRelogin = false) {
         if (!forceRelogin && state.onboardAuth && state.onboardAuth.token) {
             return state.onboardAuth;
+        }
+        if (!forceRelogin && onboardAuthInFlight) {
+            return onboardAuthInFlight;
         }
         const cfg = getOnboardApiConfig();
         if (!cfg) {
             throw new Error('Chưa cấu hình onboard_api_config trong bảng wt3_app_settings trên Supabase.');
         }
 
-        let domain = cfg.domain;
-        if (!domain) {
-            const dnsRes = await fetch(`https://dns.fast-boy.net/site/get-info?id=${encodeURIComponent(cfg.clientId)}&type=new`);
-            const dnsJson = await dnsRes.json();
-            domain = String(dnsJson?.result?.data?.domain || '').trim().replace(/\/+$/, '');
-        }
-        if (!domain) {
-            throw new Error('Không lấy được domain API của GoBooking.');
-        }
+        const runAuth = async () => {
+            let domain = cfg.domain;
+            if (!domain) {
+                const t0 = performance.now();
+                const dnsRes = await fetch(`https://dns.fast-boy.net/site/get-info?id=${encodeURIComponent(cfg.clientId)}&type=new`);
+                recordOnboardApiFetch({
+                    source: 'auth',
+                    endpoint: 'https://dns.fast-boy.net/site/get-info',
+                    label: 'Lấy Domain DNS',
+                    status: dnsRes.status,
+                    ok: dnsRes.ok,
+                    durationMs: performance.now() - t0
+                });
+                const dnsJson = await dnsRes.json();
+                domain = String(dnsJson?.result?.data?.domain || '').trim().replace(/\/+$/, '');
+            }
+            if (!domain) {
+                throw new Error('Không lấy được domain API của GoBooking.');
+            }
 
-        const body = new URLSearchParams({
-            username: cfg.username,
-            password: cfg.password
-        }).toString();
+            const body = new URLSearchParams({
+                username: cfg.username,
+                password: cfg.password
+            }).toString();
 
-        const loginRes = await fetch(`${domain}/v1/user/form/login`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'G-ClientID': cfg.clientId
-            },
-            body
-        });
-        const loginJson = await loginRes.json();
-        const token = loginJson?.result?.data?.access_token;
-        if (!loginRes.ok || !token) {
-            throw new Error(loginJson?.result?.message || loginJson?.message || 'Đăng nhập API GoBooking thất bại.');
-        }
+            const tLogin = performance.now();
+            const loginRes = await fetch(`${domain}/v1/user/form/login`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'G-ClientID': cfg.clientId
+                },
+                body
+            });
+            const loginJson = await loginRes.json();
+            const token = loginJson?.result?.data?.access_token;
+            recordOnboardApiFetch({
+                source: 'auth',
+                endpoint: '/v1/user/form/login',
+                label: 'Đăng nhập API',
+                status: loginRes.status,
+                ok: Boolean(loginRes.ok && token),
+                durationMs: performance.now() - tLogin
+            });
+            if (!loginRes.ok || !token) {
+                throw new Error(loginJson?.result?.message || loginJson?.message || 'Đăng nhập API GoBooking thất bại.');
+            }
 
-        state.onboardAuth = {
-            token,
-            domain,
-            clientId: cfg.clientId,
-            bookingWebUrl: cfg.bookingWebUrl
+            state.onboardAuth = {
+                token,
+                domain,
+                clientId: cfg.clientId,
+                bookingWebUrl: cfg.bookingWebUrl
+            };
+            return state.onboardAuth;
         };
-        return state.onboardAuth;
+
+        onboardAuthInFlight = runAuth().finally(() => {
+            onboardAuthInFlight = null;
+        });
+        return onboardAuthInFlight;
     }
 
     function buildOnboardExternalUrl() {
@@ -5605,18 +6908,40 @@
         return getPrivateUrl('onboard_v3_url') || getPrivateUrl('onboard_v2_url') || '';
     }
 
-    async function onboardApiGet(path, allowRetry = true) {
+    async function onboardApiGet(path, allowRetry = true, meta = {}) {
         const auth = await ensureOnboardAuth(false);
-        const res = await fetch(`${auth.domain}${path}`, {
-            method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${auth.token}`,
-                'G-ClientID': auth.clientId
-            }
+        const t0 = performance.now();
+        let res;
+        try {
+            res = await fetch(`${auth.domain}${path}`, {
+                method: 'GET',
+                headers: {
+                    'Authorization': `Bearer ${auth.token}`,
+                    'G-ClientID': auth.clientId
+                }
+            });
+        } catch (netErr) {
+            recordOnboardApiFetch({
+                source: meta.source || 'manual',
+                endpoint: path,
+                label: meta.label || describeOnboardEndpoint(path),
+                status: 0,
+                ok: false,
+                durationMs: performance.now() - t0
+            });
+            throw netErr;
+        }
+        recordOnboardApiFetch({
+            source: meta.source || 'manual',
+            endpoint: path,
+            label: meta.label || describeOnboardEndpoint(path),
+            status: res.status,
+            ok: res.ok,
+            durationMs: performance.now() - t0
         });
         if ((res.status === 401 || res.status === 403) && allowRetry) {
             await ensureOnboardAuth(true);
-            return onboardApiGet(path, false);
+            return onboardApiGet(path, false, meta);
         }
         const json = await res.json();
         if (!res.ok) {
@@ -5628,7 +6953,7 @@
     async function fetchGoBookingPasscode() {
         try {
             if (getOnboardApiConfig()) {
-                const pcJson = await onboardApiGet('/v1/settings/key-storage/get?key=config.passcode');
+                const pcJson = await onboardApiGet('/v1/settings/key-storage/get?key=config.passcode', true, { source: 'init', label: 'Passcode' });
                 const val = pcJson?.result?.data?.value;
                 if (val) {
                     state.passcode = String(val);
@@ -5657,7 +6982,7 @@
         if (btn) btn.textContent = `🔑 Passcode: ${state.passcode}`;
     }
 
-    async function loadOnboardCalendarData(dateStr, forceReload = false) {
+    async function loadOnboardCalendarData(dateStr, forceReload = false, opts = {}) {
         const targetDate = dateStr || state.onboardDate || getHoustonTodayStr();
         state.onboardDate = targetDate;
 
@@ -5665,16 +6990,24 @@
             return;
         }
 
-        state.onboardLoading = true;
-        state.onboardError = '';
-        if (state.activeView === 'onboard') renderActiveView();
+        const source = opts.source || (forceReload ? 'manual' : 'init');
+        const isSilent = Boolean(opts.silent && state.onboardResources.length > 0 && state.onboardLoadedDate === targetDate);
+        const prevBoard = document.getElementById('wt-ob-board-wrap');
+        const savedScrollTop = isSilent && prevBoard ? prevBoard.scrollTop : null;
+        const savedScrollLeft = isSilent && prevBoard ? prevBoard.scrollLeft : null;
+
+        state.onboardLoading = !isSilent;
+        if (!isSilent) {
+            state.onboardError = '';
+            if (state.activeView === 'onboard') renderActiveView();
+        }
 
         try {
             await ensureOnboardAuth(false);
             const [resJson, apptJson, pcJson] = await Promise.all([
-                onboardApiGet(`/v1/appointment/appointment/list/resource?start_time=${encodeURIComponent(targetDate)}&type=1d`),
-                onboardApiGet(`/v1/appointment/appointment/list/all?type=1d&start_time=${encodeURIComponent(targetDate)}&status=confirmed,done,canceled,scheduled`),
-                onboardApiGet('/v1/settings/key-storage/get?key=config.passcode').catch(() => null)
+                onboardApiGet(`/v1/appointment/appointment/list/resource?start_time=${encodeURIComponent(targetDate)}&type=1d`, true, { source }),
+                onboardApiGet(`/v1/appointment/appointment/list/all?type=1d&start_time=${encodeURIComponent(targetDate)}&status=confirmed,done,canceled,scheduled`, true, { source }),
+                onboardApiGet('/v1/settings/key-storage/get?key=config.passcode', true, { source }).catch(() => null)
             ]);
 
             const resources = Array.isArray(resJson?.result?.data) ? resJson.result.data : [];
@@ -5685,15 +7018,32 @@
             state.onboardResources = resources;
             state.onboardAppointments = appointments;
             state.onboardLoadedDate = targetDate;
+            state.onboardError = '';
             state.onboardLastUpdated = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
             const pcVal = pcJson?.result?.data?.value;
             if (pcVal) state.passcode = String(pcVal);
+
+            // Reuse today's fetched appointments for personal notifications without making a duplicate API call
+            if (targetDate === getHoustonTodayStr()) {
+                processMyOnboardAppointments(appointments, targetDate);
+            }
         } catch (err) {
-            state.onboardError = err.message || 'Không thể tải dữ liệu Lịch Onboard.';
+            if (!isSilent) {
+                state.onboardError = err.message || 'Không thể tải dữ liệu Lịch Onboard.';
+            }
         } finally {
             state.onboardLoading = false;
-            if (state.activeView === 'onboard') renderActiveView();
+            if (state.activeView === 'onboard') {
+                renderActiveView();
+                if (savedScrollTop !== null || savedScrollLeft !== null) {
+                    const nextBoard = document.getElementById('wt-ob-board-wrap');
+                    if (nextBoard) {
+                        if (savedScrollTop !== null) nextBoard.scrollTop = savedScrollTop;
+                        if (savedScrollLeft !== null) nextBoard.scrollLeft = savedScrollLeft;
+                    }
+                }
+            }
         }
     }
 
@@ -5782,7 +7132,74 @@
         return false;
     }
 
-    async function checkMyOnboardNotifications(silent = true) {
+    function processMyOnboardAppointments(allRows, today) {
+        const identity = getMyOnboardIdentity();
+        if (!identity.staffId && !identity.staffName) return;
+        const myRows = (allRows || []).filter((r) => isEventForMyStaff(r, identity));
+        const nowMin = getHoustonNowMinutes();
+
+        // Store today's appointments for the Notifications modal (with _startMin/_endMin/_status/_staffTitle for click-to-view)
+        state.myTodayOnboardEvents = myRows.map((r) => {
+            const startMin = parseTimeToMinutes(r.start) ?? 0;
+            const dur = Number(r?.services?.duration || r.duration || 30);
+            const endMin = parseTimeToMinutes(r.end) ?? (startMin + (Number.isFinite(dur) && dur > 0 ? dur : 30));
+            return Object.assign({}, r, {
+                _startMin: startMin,
+                _endMin: endMin > startMin ? endMin : startMin + 30,
+                _status: String(r.status || 'confirmed').toLowerCase(),
+                _staffTitle: r?.staff?.name || identity.staffName || ''
+            });
+        }).sort((a, b) => a._startMin - b._startMin);
+        state.myTodayOnboardDate = today;
+
+        const nextMap = new Map();
+        myRows.forEach((r) => {
+            const key = `${r.id}_${r.child_appointment_id || r.id}`;
+            const startMin = parseTimeToMinutes(r.start) ?? 0;
+            const status = String(r.status || 'confirmed').toLowerCase();
+            const cust = r?.customer?.full_name || r.title || 'Khách hàng';
+            const svc = r?.services?.name || '';
+            nextMap.set(key, { key, startMin, status, cust, svc, start: r.start });
+
+            // 1. Multi-stage reminders: 1 hour before, 5 minutes before, and right now
+            if (status === 'confirmed' || status === 'scheduled') {
+                const diff = startMin - nowMin;
+                const detailText = `${formatMinutes12h(startMin)} CT — ${cust}${svc ? ` (${svc})` : ''}`;
+
+                // Stage 1: 1 hour before (6 <= diff <= 60)
+                if (identity.notify60m && diff <= 60 && diff > 5) {
+                    const remKey = `${today}:${key}:${startMin}:60m`;
+                    if (!state.onboardRemindedKeys.has(remKey)) {
+                        state.onboardRemindedKeys.add(remKey);
+                        const label = diff >= 58 ? 'còn 1 tiếng' : `còn ${diff} phút`;
+                        pushOnboardAlert(`⏰ Nhắc lịch Onboard (${label})`, detailText);
+                    }
+                }
+
+                // Stage 2: 5 minutes before (1 <= diff <= 5)
+                if (identity.notify5m && diff <= 5 && diff >= 1) {
+                    const remKey = `${today}:${key}:${startMin}:5m`;
+                    if (!state.onboardRemindedKeys.has(remKey)) {
+                        state.onboardRemindedKeys.add(remKey);
+                        pushOnboardAlert(`⏰ Sắp tới lịch Onboard (còn ${diff} phút)`, detailText);
+                    }
+                }
+
+                // Stage 3: Right now (-1 <= diff <= 0)
+                if (identity.notifyNow && diff <= 0 && diff >= -1) {
+                    const remKey = `${today}:${key}:${startMin}:now`;
+                    if (!state.onboardRemindedKeys.has(remKey)) {
+                        state.onboardRemindedKeys.add(remKey);
+                        pushOnboardAlert('🔔 ĐẾN GIỜ lịch Onboard ngay bây giờ!', detailText);
+                    }
+                }
+            }
+        });
+
+        state.onboardAlertSnapshot = { date: today, map: nextMap };
+    }
+
+    async function checkMyOnboardNotifications(silent = true, opts = {}) {
         const identity = getMyOnboardIdentity();
         if (!identity.staffId && !identity.staffName) return;
         if (!getOnboardApiConfig()) return;
@@ -5790,57 +7207,12 @@
         try {
             const today = getHoustonTodayStr();
             const apptJson = await onboardApiGet(
-                `/v1/appointment/appointment/list/all?type=1d&start_time=${encodeURIComponent(today)}&status=confirmed,done,canceled,scheduled`
+                `/v1/appointment/appointment/list/all?type=1d&start_time=${encodeURIComponent(today)}&status=confirmed,done,canceled,scheduled`,
+                true,
+                { source: opts.source || 'notify' }
             );
             const allRows = Array.isArray(apptJson?.result?.data) ? apptJson.result.data : [];
-            const myRows = allRows.filter((r) => isEventForMyStaff(r, identity));
-            const nowMin = getHoustonNowMinutes();
-
-            const nextMap = new Map();
-            myRows.forEach((r) => {
-                const key = `${r.id}_${r.child_appointment_id || r.id}`;
-                const startMin = parseTimeToMinutes(r.start) ?? 0;
-                const status = String(r.status || 'confirmed').toLowerCase();
-                const cust = r?.customer?.full_name || r.title || 'Khách hàng';
-                const svc = r?.services?.name || '';
-                nextMap.set(key, { key, startMin, status, cust, svc, start: r.start });
-
-                // 1. Multi-stage reminders: 1 hour before, 5 minutes before, and right now
-                if (status === 'confirmed' || status === 'scheduled') {
-                    const diff = startMin - nowMin;
-                    const detailText = `${formatMinutes12h(startMin)} CT — ${cust}${svc ? ` (${svc})` : ''}`;
-
-                    // Stage 1: 1 hour before (6 <= diff <= 60)
-                    if (identity.notify60m && diff <= 60 && diff > 5) {
-                        const remKey = `${today}:${key}:${startMin}:60m`;
-                        if (!state.onboardRemindedKeys.has(remKey)) {
-                            state.onboardRemindedKeys.add(remKey);
-                            const label = diff >= 58 ? 'còn 1 tiếng' : `còn ${diff} phút`;
-                            pushOnboardAlert(`⏰ Nhắc lịch Onboard (${label})`, detailText);
-                        }
-                    }
-
-                    // Stage 2: 5 minutes before (1 <= diff <= 5)
-                    if (identity.notify5m && diff <= 5 && diff >= 1) {
-                        const remKey = `${today}:${key}:${startMin}:5m`;
-                        if (!state.onboardRemindedKeys.has(remKey)) {
-                            state.onboardRemindedKeys.add(remKey);
-                            pushOnboardAlert(`⏰ Sắp tới lịch Onboard (còn ${diff} phút)`, detailText);
-                        }
-                    }
-
-                    // Stage 3: Right now (-1 <= diff <= 0)
-                    if (identity.notifyNow && diff <= 0 && diff >= -1) {
-                        const remKey = `${today}:${key}:${startMin}:now`;
-                        if (!state.onboardRemindedKeys.has(remKey)) {
-                            state.onboardRemindedKeys.add(remKey);
-                            pushOnboardAlert('🔔 ĐẾN GIỜ lịch Onboard ngay bây giờ!', detailText);
-                        }
-                    }
-                }
-            });
-
-            state.onboardAlertSnapshot = { date: today, map: nextMap };
+            processMyOnboardAppointments(allRows, today);
         } catch (err) {
             if (!silent) toast('Không thể kiểm tra thông báo Lịch Onboard: ' + (err.message || ''), 'error');
         }
@@ -5854,8 +7226,9 @@
             '👤 Chọn nhân viên của bạn trên Lịch Onboard',
             `
                 <form id="wt-ob-identity-form" class="wt-stack-md">
-                    <div style="font-size:12.5px;color:var(--wt-text-secondary);">
-                        Chọn đúng tên của bạn trên Lịch Onboard để cột của bạn được đánh dấu nổi bật và website tự động gửi thông báo khi sắp tới giờ hẹn hoặc khi có lịch mới/thay đổi.
+                    <div style="font-size:12.5px;color:var(--wt-text-secondary);line-height:1.5;">
+                        Chọn đúng tên của bạn trên Lịch Onboard để cột của bạn được đánh dấu nổi bật và website tự động gửi thông báo khi sắp tới giờ hẹn hoặc khi có lịch mới/thay đổi.<br>
+                        <span style="color:var(--wt-text-muted);">💡 Không bắt buộc: nếu chưa thấy tên trong danh sách tức là bạn là nhân viên mới, cứ để trống — khi nào có tên rồi thì nhớ chọn vào để chúng tôi nhắc hẹn cho bạn nhé.</span>
                     </div>
                     <div>
                         <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Bạn là nhân viên nào?</label>
@@ -6593,6 +7966,7 @@
                             👤 ${myIdentity.staffName ? `Tôi: ${esc(myIdentity.staffName)}` : 'Tôi là ai?'}
                         </button>
                         ${isManagerOrAdmin() ? `<button type="button" id="ob-assign-staff-btn" class="wt-btn wt-btn-sm" style="display:inline-flex;flex-direction:column;align-items:center;line-height:1.15;padding:4px 10px;" title="Gán sẵn nhân viên Lịch Onboard cho các thành viên"><span>🛠 Gán nhân viên</span><span style="font-size:9.5px;font-weight:500;color:var(--wt-text-muted);">Chỉ Admin &amp; Manager thấy</span></button>` : ''}
+                        ${isManagerOrAdmin() ? `<button type="button" id="ob-monitor-toggle-btn" class="wt-btn wt-btn-sm ${state.onboardMonitorOpen ? 'wt-btn-primary' : ''}" title="Bật / tắt bảng nổi theo dõi Fetch API toàn team &amp; chu kỳ tải">📡 <span id="ob-monitor-btn-badge">${state.onboardFetchTableReady ? getOnboardFetchStats().history.length : getOnboardFetchStats().sessionCount}</span></button>` : ''}
                         <button type="button" id="onboard-reload-btn" class="wt-btn wt-btn-sm" ${state.onboardLoading ? 'disabled' : ''}>🔄 Làm mới</button>
                         <button type="button" id="onboard-open-newtab" class="wt-btn wt-btn-primary wt-btn-sm" ${!hasApiConfig && !externalUrl ? 'disabled' : ''}>Mở GoBooking (Tab mới) ↗</button>
                     </div>
@@ -6675,6 +8049,12 @@
         document.getElementById('ob-assign-staff-btn')?.addEventListener('click', () => {
             openAssignOnboardStaffModal();
         });
+        document.getElementById('ob-monitor-toggle-btn')?.addEventListener('click', () => {
+            state.onboardMonitorOpen = !state.onboardMonitorOpen;
+            if (state.onboardMonitorOpen) state.onboardMonitorCollapsed = false;
+            document.getElementById('ob-monitor-toggle-btn')?.classList.toggle('wt-btn-primary', state.onboardMonitorOpen);
+            syncOnboardFetchMonitor();
+        });
         document.getElementById('onboard-passcode-btn')?.addEventListener('click', async () => {
             await fetchGoBookingPasscode();
             if (state.passcode && state.passcode !== 'Không lấy được' && state.passcode !== 'Chưa cấu hình') {
@@ -6723,13 +8103,546 @@
         }
 
         if (state.passcode === '...' && !hasApiConfig) fetchGoBookingPasscode();
+
+        // Proactively show floating draggable API fetch monitor for Admin & Manager
+        syncOnboardFetchMonitor();
     }
 
     // ========================================================================
-    // VIEW 6: LỊCH TRỰC (PRESERVING LIVE APPS SCRIPT API)
+    // VIEW 6: LỊCH TRỰC & ĐIỀN CHẤM CÔNG LỊCH TRỰC (PRESERVING LIVE APPS SCRIPT API)
     // ========================================================================
 
     let activeLichTrucReqId = 0;
+
+    const LICH_TRUC_NAME_MAP = {
+        'Loc Nguyen (SS-02)': { code: 'SS-15', name: 'Nguyễn Trọng Tấn Lộc' },
+        'Tra Le Leader (SS-02)': { code: 'SS-17', name: 'Lê Thị Mỹ Trà' },
+        'Long Ngo Leader (SS-01) (Ryan)': { code: 'SS-20', name: 'Ngô Thành Long' },
+        'Triet Huynh (SS-03)': { code: 'SS-21', name: 'Huỳnh Minh Triết' },
+        'Phuc Phan (SS-02)': { code: 'SS-23', name: 'Phan Vĩnh Phúc' },
+        'Vinh Dang Leader (SS-03)': { code: 'SS-27', name: 'Đặng Quang Vinh' },
+        'Lan Anh Tran (SS 03)': { code: 'SS-30', name: 'Trần Thị Lan Anh' },
+        'Dung Pham (SS-03)': { code: 'SS-34', name: 'Phạm Trung Dũng' },
+        'Khoi Le (SS-03)': { code: 'SS-36', name: 'Lê Minh Khôi' },
+        'Phong Nguyen (SS-01)': { code: 'SS-37', name: 'Nguyễn Thanh Phong' },
+        'Nhu Tran (Derek SS-01)': { code: 'SS-44', name: 'Trần Thị Quỳnh Như' },
+        'Tai Tran (SS-01)': { code: 'SS-13', name: 'Trần Thiện Tài' },
+        'Nhu Tran (Oliver SS-02)': { code: 'SS-50', name: 'Trần Quỳnh Như' },
+        'Dai Phan (SS-01)': { code: 'SS-54', name: 'Phan Lê Quang Đại' },
+        'Minh Nguyen (SS-02)': { code: 'SS-51', name: 'Nguyễn Văn Duy Minh' },
+        'Tien Vo (SS-01)': { code: 'SS-52', name: 'Võ Minh Tiến' },
+        'Thuan Ho (SS-01)': { code: 'SS-53', name: 'Hồ Trần Công Thuận' },
+        'Hanh An SS_02': { code: 'SS-55', name: 'Cù Vũ Hạnh Ân' },
+        'Triet Vu (SS - 01)': { code: 'SS-09', name: 'Vũ Dương Minh Triết' },
+        'Gia Huy SS - 03': { code: 'SS-56', name: 'Nguyễn Ngô Gia Huy' },
+        'Huyen Ngo (SS-03)': { code: 'SS-62', name: 'Ngô Thị Ngọc Huyền' },
+        'Phuong Pham (SS-02)': { code: '', name: 'Phạm Lam Phương' },
+        'Thong Tran (SS-03)': { code: '', name: 'Trần Minh Thông' },
+        'Long Bui (SS-02)': { code: 'SS-10', name: 'Bùi Thiên Long' }
+    };
+
+    function formatStaffCodeSS(rawCode) {
+        const c = String(rawCode || '').trim();
+        if (!c) return '';
+        if (/^ss[-\s]?\d+/i.test(c)) return c.toUpperCase().replace(/^SS\s*/i, 'SS-').replace(/^SS--/, 'SS-');
+        if (/^\d+$/.test(c)) return `SS-${c.padStart(2, '0')}`;
+        return c;
+    }
+
+    function resolveChamCongStaffInfo(originalName) {
+        const cleaned = String(originalName || '').trim();
+        const key = cleaned.toLowerCase();
+
+        // Check live linked members in state.usersList & state.user first
+        const allUsers = [...(state.usersList || [])];
+        if (state.user && !allUsers.some((u) => u.email === state.user.email)) {
+            allUsers.push(state.user);
+        }
+        const linkedUser = allUsers.find(
+            (u) => String(u.ui_preferences?.lichTrucStaffName || '').trim().toLowerCase() === key
+        );
+
+        // Fallback static NAME_MAP (case-insensitive)
+        let staticInfo = LICH_TRUC_NAME_MAP[cleaned] || null;
+        if (!staticInfo) {
+            const matchedKey = Object.keys(LICH_TRUC_NAME_MAP).find((k) => k.toLowerCase() === key);
+            if (matchedKey) staticInfo = LICH_TRUC_NAME_MAP[matchedKey];
+        }
+
+        const code = (linkedUser?.staff_code ? formatStaffCodeSS(linkedUser.staff_code) : '') || (staticInfo?.code || '');
+        const name = (linkedUser?.full_name ? linkedUser.full_name.trim() : '') || (staticInfo?.name || cleaned);
+        return { code, name, originalName: cleaned };
+    }
+
+    function parseTimeToMinutes12h(timeStr) {
+        const match = String(timeStr || '').match(/(\d{1,2}):(\d{2})\s?(AM|PM)/i);
+        if (!match) return null;
+        let hour = parseInt(match[1], 10);
+        const minute = parseInt(match[2], 10);
+        const period = match[3].toUpperCase();
+        if (period === 'PM' && hour !== 12) hour += 12;
+        if (period === 'AM' && hour === 12) hour = 0;
+        return hour * 60 + minute;
+    }
+
+    function buildChamCongData(rows) {
+        const DEPARTMENT = 'Software Support';
+        const TITLE = 'Nhân viên hỗ trợ kỹ thuật';
+        if (!Array.isArray(rows) || rows.length < 2) {
+            return { entries: [], staffNames: [] };
+        }
+        const header = Array.isArray(rows[0]) ? rows[0] : [];
+        const entries = [];
+        const uniqueNames = new Set();
+
+        for (let i = 1; i < rows.length; i++) {
+            const row = rows[i];
+            if (!Array.isArray(row) || row.length === 0) continue;
+            const originalName = String(row[0] ?? '').trim();
+            if (!originalName) continue;
+            const upperOrig = originalName.toUpperCase();
+            if (upperOrig.includes('LỊCH TRỰC THÁNG') || upperOrig.includes('SOFTWARE SUPPORT')) continue;
+
+            const info = resolveChamCongStaffInfo(originalName);
+            const code = info.code;
+            const name = info.name;
+            if (name && name.trim() !== '') uniqueNames.add(name.trim());
+
+            for (let col = 1; col < row.length; col++) {
+                const shiftStr = String(row[col] ?? '').trim();
+                const headerText = String(header[col] ?? '');
+                if (!shiftStr || !headerText) continue;
+
+                const dateMatch = headerText.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+                if (!dateMatch) continue;
+                const [, dd, mm, yyyy] = dateMatch;
+                const dayDisplay = `${dd}/${mm}/${yyyy}`;
+                const dateFormula = `=DATE(${yyyy},${Number(mm)},${Number(dd)})`;
+
+                const timeMatch = shiftStr.match(/(\d{1,2}:\d{2}\s?[AP]M)\s*-\s*(\d{1,2}:\d{2}\s?[AP]M)/i);
+                if (!timeMatch) continue;
+
+                const startTime = timeMatch[1].replace(/\s+/g, '').toUpperCase();
+                const endTime = timeMatch[2].replace(/\s+/g, '').toUpperCase();
+                const startMin = parseTimeToMinutes12h(startTime);
+                const endMin = parseTimeToMinutes12h(endTime);
+                if (startMin === null || endMin === null) continue;
+
+                let diffMin = endMin - startMin;
+                if (diffMin < 0) diffMin += 24 * 60;
+                let hours = diffMin / 60;
+                hours = Number.isInteger(hours) ? hours : Number(hours.toFixed(1));
+
+                entries.push({
+                    code,
+                    name,
+                    originalName,
+                    department: DEPARTMENT,
+                    title: TITLE,
+                    dayDisplay,
+                    dateFormula,
+                    startTime,
+                    endTime,
+                    hours
+                });
+            }
+        }
+
+        const staffNames = Array.from(uniqueNames).sort((a, b) => a.localeCompare(b, 'vi'));
+        return { entries, staffNames };
+    }
+
+    function getMyLichTrucStaffName() {
+        return String(state.user?.ui_preferences?.lichTrucStaffName || '').trim();
+    }
+
+    function getLichTrucStaffNames() {
+        const seen = new Set();
+        const names = [];
+        (state.lichTrucRows || []).slice(1).forEach((r) => {
+            if (!Array.isArray(r) || r.every((c) => String(c ?? '').trim() === '')) return;
+            const joinedLower = r.map((c) => String(c ?? '')).join(' ').toLowerCase();
+            if (joinedLower.includes('software support') || joinedLower.includes('lịch trực')) return;
+            const name = String(r[0] ?? '').trim();
+            if (!name) return;
+            const key = name.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                names.push(name);
+            }
+        });
+        return names;
+    }
+
+    function openLichTrucIdentityModal() {
+        const curName = getMyLichTrucStaffName();
+        const staffNames = getLichTrucStaffNames();
+        const hasExact = curName && staffNames.some((n) => n.toLowerCase() === curName.toLowerCase());
+        const missingSavedOpt = curName && !hasExact
+            ? `<option value="${esc(curName)}" selected>${esc(curName)} (đã lưu)</option>`
+            : '';
+
+        openModal(
+            '👤 Chọn tên của bạn trên Lịch trực',
+            `
+                <form id="wt-lt-identity-form" class="wt-stack-md">
+                    <div style="font-size:12.5px;color:var(--wt-text-secondary);line-height:1.5;">
+                        Chọn đúng dòng tên của bạn trên Lịch trực để dòng của bạn luôn được ghim lên đầu bảng và đánh dấu nổi bật khi xem lịch trực hàng tháng.<br>
+                        <span style="color:var(--wt-text-muted);">💡 Không bắt buộc: nếu chưa thấy tên trong danh sách tức là bạn là nhân viên mới, cứ để trống — khi nào có tên trên Lịch trực rồi thì nhớ chọn vào nhé.</span>
+                    </div>
+                    <div>
+                        <label for="lt-my-staff-select" style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Bạn là nhân viên nào trên Lịch trực?</label>
+                        <select id="lt-my-staff-select" class="wt-select">
+                            <option value="">— Chưa chọn —</option>
+                            ${missingSavedOpt}
+                            ${staffNames.map((n) => `
+                                <option value="${esc(n)}" ${n.toLowerCase() === curName.toLowerCase() ? 'selected' : ''}>${esc(n)}</option>
+                            `).join('')}
+                        </select>
+                    </div>
+                    <div class="wt-row" style="justify-content:flex-end;">
+                        <button type="button" class="wt-btn" id="lt-id-cancel">Hủy</button>
+                        <button type="submit" class="wt-btn wt-btn-primary" id="lt-id-save" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu cài đặt</button>
+                    </div>
+                </form>
+            `,
+            () => {
+                document.getElementById('lt-id-cancel')?.addEventListener('click', closeModal);
+                document.getElementById('wt-lt-identity-form')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const sel = document.getElementById('lt-my-staff-select');
+                    const staffName = sel ? String(sel.value || '').trim() : '';
+                    const btn = document.getElementById('lt-id-save');
+                    if (btn) { btn.disabled = true; btn.textContent = 'Đang lưu...'; }
+                    try {
+                        const merged = await global.WebToolAPI.updateUiPreferences({
+                            lichTrucStaffName: staffName
+                        });
+                        if (state.user) state.user.ui_preferences = merged;
+                        if (!isViewingAs() && state.realUser) state.realUser.ui_preferences = merged;
+                        closeModal();
+                        if (staffName) {
+                            toast(`Đã chọn "${staffName}" trên Lịch trực!`, 'success');
+                        } else {
+                            toast('Đã bỏ liên kết tên trên Lịch trực.', 'info');
+                        }
+                        updateBadges();
+                        if (state.activeView === 'schedule') renderActiveView();
+                    } catch (err) {
+                        toast(err.message || 'Không thể lưu cài đặt.', 'error');
+                        if (btn) { btn.disabled = false; btn.textContent = '💾 Lưu cài đặt'; }
+                    }
+                });
+            }
+        );
+    }
+
+    function openAssignLichTrucStaffModal() {
+        if (!isManagerOrAdmin()) return;
+        const staffNames = getLichTrucStaffNames();
+        const staffKeySet = new Set(staffNames.map((n) => n.toLowerCase()));
+        const activeMembers = (state.usersList || [])
+            .filter((u) => ['Admin', 'Manager', 'User'].includes(u.role))
+            .sort((a, b) => (a.nickname || '').localeCompare(b.nickname || '', 'vi'));
+
+        const pendingChanges = new Map();
+        let activeFilter = 'all';
+        let searchQuery = '';
+
+        const getEffectiveName = (m) => {
+            const uid = String(m.id);
+            if (pendingChanges.has(uid)) return String(pendingChanges.get(uid) || '').trim();
+            return String(m.ui_preferences?.lichTrucStaffName || '').trim();
+        };
+
+        const getCounts = () => {
+            let assigned = 0;
+            activeMembers.forEach((m) => {
+                if (getEffectiveName(m)) assigned++;
+            });
+            return {
+                all: activeMembers.length,
+                assigned,
+                unassigned: activeMembers.length - assigned
+            };
+        };
+
+        const buildRowsHtml = () => {
+            const q = searchQuery.trim().toLowerCase();
+            const list = activeMembers.filter((m) => {
+                const eff = getEffectiveName(m);
+                if (activeFilter === 'assigned' && !eff) return false;
+                if (activeFilter === 'unassigned' && eff) return false;
+                if (q && !`${m.nickname} ${m.full_name} ${m.email} ${eff}`.toLowerCase().includes(q)) return false;
+                return true;
+            });
+            if (!list.length) {
+                return `<tr><td colspan="3" class="wt-ob-assign-empty">Không tìm thấy thành viên phù hợp.</td></tr>`;
+            }
+            const callerIsAdmin = isAdmin();
+            return list.map((m) => {
+                const uid = String(m.id);
+                const origName = String(m.ui_preferences?.lichTrucStaffName || '').trim();
+                const effName = getEffectiveName(m);
+                const isDirty = pendingChanges.has(uid);
+                const isAssigned = Boolean(effName);
+                const canEditRow = callerIsAdmin || m.email === state.user?.email || !['Admin', 'Manager'].includes(m.role);
+                const missingSavedOpt = origName && !staffKeySet.has(origName.toLowerCase())
+                    ? `<option value="${esc(origName)}" ${effName.toLowerCase() === origName.toLowerCase() ? 'selected' : ''}>${esc(origName)} (đã lưu)</option>`
+                    : '';
+
+                return `
+                    <tr class="wt-ob-assign-row ${isDirty ? 'is-dirty' : ''} ${isAssigned ? 'is-assigned' : ''}">
+                        <td>
+                            <div class="wt-ob-assign-member">
+                                <div class="wt-ob-assign-name">
+                                    <span>${esc(m.nickname)}</span>
+                                    ${isDirty ? `<span class="wt-ob-dirty-dot">● Đã đổi</span>` : ''}
+                                </div>
+                                <div class="wt-ob-assign-sub">${esc(m.full_name || m.email)}</div>
+                            </div>
+                        </td>
+                        <td><span class="wt-role-badge role-${esc(m.role)}">${esc(m.role)}</span></td>
+                        <td>
+                            <select class="wt-select wt-ob-assign-select ${isAssigned ? 'is-assigned' : ''} ${isDirty ? 'is-dirty' : ''}" data-lt-assign-uid="${esc(uid)}" data-orig-name="${esc(origName)}" ${!canEditRow || isViewingAs() ? 'disabled title="Chỉ Admin mới có quyền gán cho Admin / Manager khác"' : ''}>
+                                <option value="">— Chưa gán —</option>
+                                ${missingSavedOpt}
+                                ${staffNames.map((n) => `
+                                    <option value="${esc(n)}" ${n.toLowerCase() === effName.toLowerCase() ? 'selected' : ''}>${esc(n)}</option>
+                                `).join('')}
+                            </select>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        };
+
+        const initialCounts = getCounts();
+
+        openModal(
+            '🛠 Gán nhân viên Lịch trực cho thành viên',
+            `
+                <div class="wt-ob-assign-body">
+                    <div class="wt-ob-assign-top">
+                        <div class="wt-ob-assign-desc">
+                            Chọn sẵn dòng tên trên Lịch trực cho từng thành viên để lịch trực của họ tự động nổi bật trên cùng. Không bắt buộc gán hết — bạn có thể gán từng người rồi bấm <strong>Lưu</strong> ngay.
+                        </div>
+                        <div class="wt-ob-assign-toolbar">
+                            <input type="text" id="lt-assign-search" class="wt-input" style="flex:1;min-width:200px;" placeholder="🔍 Tìm tên, nickname hoặc email thành viên...">
+                            <div class="wt-ob-assign-filters" role="tablist">
+                                <button type="button" class="wt-ob-filter-pill active" data-lt-filter="all">Tất cả (<span id="lt-cnt-all">${initialCounts.all}</span>)</button>
+                                <button type="button" class="wt-ob-filter-pill" data-lt-filter="assigned">Đã gán (<span id="lt-cnt-assigned">${initialCounts.assigned}</span>)</button>
+                                <button type="button" class="wt-ob-filter-pill" data-lt-filter="unassigned">Chưa gán (<span id="lt-cnt-unassigned">${initialCounts.unassigned}</span>)</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="wt-ob-assign-scroll">
+                        <table class="wt-table wt-ob-assign-table">
+                            <thead>
+                                <tr>
+                                    <th>Thành viên</th>
+                                    <th style="width:110px;">Vai trò</th>
+                                    <th style="width:280px;">Nhân viên trên Lịch trực</th>
+                                </tr>
+                            </thead>
+                            <tbody id="lt-assign-tbody">
+                                ${buildRowsHtml()}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <div class="wt-ob-assign-footer">
+                        <div id="lt-assign-status" class="wt-ob-assign-status">
+                            Đã gán <b>${initialCounts.assigned}/${initialCounts.all}</b> thành viên • Không bắt buộc gán hết
+                        </div>
+                        <div class="wt-row" style="gap:8px;">
+                            <button type="button" class="wt-btn" id="lt-assign-cancel">Đóng</button>
+                            <button type="button" class="wt-btn wt-btn-primary" id="lt-assign-save-all" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu thay đổi</button>
+                        </div>
+                    </div>
+                </div>
+            `,
+            (backdrop) => {
+                backdrop.querySelector('.wt-modal')?.classList.add('wt-modal-assign');
+
+                const updateSummaryUI = () => {
+                    const c = getCounts();
+                    const elAll = document.getElementById('lt-cnt-all');
+                    const elAsg = document.getElementById('lt-cnt-assigned');
+                    const elUna = document.getElementById('lt-cnt-unassigned');
+                    if (elAll) elAll.textContent = String(c.all);
+                    if (elAsg) elAsg.textContent = String(c.assigned);
+                    if (elUna) elUna.textContent = String(c.unassigned);
+
+                    const statusEl = document.getElementById('lt-assign-status');
+                    if (statusEl) {
+                        if (pendingChanges.size > 0) {
+                            statusEl.innerHTML = `<span class="wt-ob-status-dirty">⚡ ${pendingChanges.size} thay đổi chưa lưu</span> <span>• Đã gán ${c.assigned}/${c.all}</span>`;
+                        } else {
+                            statusEl.innerHTML = `Đã gán <b>${c.assigned}/${c.all}</b> thành viên • Không bắt buộc gán hết`;
+                        }
+                    }
+
+                    const saveBtn = document.getElementById('lt-assign-save-all');
+                    if (saveBtn && !saveBtn.dataset.saving) {
+                        saveBtn.textContent = pendingChanges.size > 0
+                            ? `💾 Lưu (${pendingChanges.size})`
+                            : '💾 Lưu thay đổi';
+                    }
+                };
+
+                const rerenderRows = () => {
+                    const tbody = document.getElementById('lt-assign-tbody');
+                    if (tbody) {
+                        tbody.innerHTML = buildRowsHtml();
+                        bindSelectListeners();
+                    }
+                    updateSummaryUI();
+                };
+
+                const bindSelectListeners = () => {
+                    document.querySelectorAll('#lt-assign-tbody [data-lt-assign-uid]').forEach((sel) => {
+                        const uid = sel.getAttribute('data-lt-assign-uid');
+                        sel.addEventListener('change', () => {
+                            const orig = sel.getAttribute('data-orig-name') || '';
+                            const val = String(sel.value || '').trim();
+                            if (val === orig) {
+                                pendingChanges.delete(uid);
+                            } else {
+                                pendingChanges.set(uid, val);
+                            }
+
+                            const row = sel.closest('tr');
+                            const isDirty = pendingChanges.has(uid);
+                            const isAssigned = Boolean(val);
+                            sel.classList.toggle('is-assigned', isAssigned);
+                            sel.classList.toggle('is-dirty', isDirty);
+                            if (row) {
+                                row.classList.toggle('is-assigned', isAssigned);
+                                row.classList.toggle('is-dirty', isDirty);
+                                const nameWrap = row.querySelector('.wt-ob-assign-name');
+                                const existingDot = nameWrap?.querySelector('.wt-ob-dirty-dot');
+                                if (isDirty && nameWrap && !existingDot) {
+                                    const dot = document.createElement('span');
+                                    dot.className = 'wt-ob-dirty-dot';
+                                    dot.textContent = '● Đã đổi';
+                                    nameWrap.appendChild(dot);
+                                } else if (!isDirty && existingDot) {
+                                    existingDot.remove();
+                                }
+                            }
+                            updateSummaryUI();
+                        });
+                    });
+                };
+
+                bindSelectListeners();
+                updateSummaryUI();
+
+                document.getElementById('lt-assign-search')?.addEventListener('input', (e) => {
+                    searchQuery = e.target.value || '';
+                    rerenderRows();
+                });
+
+                document.querySelectorAll('[data-lt-filter]').forEach((pill) => {
+                    pill.addEventListener('click', () => {
+                        activeFilter = pill.getAttribute('data-lt-filter') || 'all';
+                        document.querySelectorAll('[data-lt-filter]').forEach((p) => {
+                            p.classList.toggle('active', p === pill);
+                        });
+                        rerenderRows();
+                    });
+                });
+
+                document.getElementById('lt-assign-cancel')?.addEventListener('click', closeModal);
+
+                document.getElementById('lt-assign-save-all')?.addEventListener('click', async () => {
+                    if (pendingChanges.size === 0) {
+                        closeModal();
+                        toast('Không có thay đổi mới nào cần lưu.', 'info');
+                        return;
+                    }
+                    const btn = document.getElementById('lt-assign-save-all');
+                    if (btn) {
+                        btn.disabled = true;
+                        btn.dataset.saving = '1';
+                        btn.textContent = `Đang lưu (${pendingChanges.size})...`;
+                    }
+                    try {
+                        const entries = Array.from(pendingChanges.entries());
+                        const results = await Promise.allSettled(
+                            entries.map(([uid, staffName]) =>
+                                global.WebToolAPI.setMemberLichTrucStaff(uid, staffName)
+                            )
+                        );
+
+                        const succeeded = [];
+                        const failed = [];
+                        results.forEach((res, idx) => {
+                            const [uid, staffName] = entries[idx];
+                            if (res.status === 'fulfilled') {
+                                succeeded.push([uid, staffName]);
+                            } else {
+                                failed.push({ uid, err: res.reason });
+                            }
+                        });
+
+                        const myUid = String(state.user?.id || '');
+                        const selfHit = succeeded.find(([uid]) => uid === myUid);
+                        if (selfHit) {
+                            state.user.ui_preferences = Object.assign({}, state.user.ui_preferences || {}, {
+                                lichTrucStaffName: selfHit[1]
+                            });
+                            if (!isViewingAs() && state.realUser) {
+                                state.realUser.ui_preferences = state.user.ui_preferences;
+                            }
+                        }
+
+                        if (succeeded.length > 0) {
+                            await reloadUsers();
+                            updateBadges();
+                            if (state.activeView === 'schedule') renderActiveView();
+                        }
+
+                        if (failed.length === 0) {
+                            closeModal();
+                            toast(`Đã lưu gán nhân viên Lịch trực cho ${succeeded.length} thành viên!`, 'success');
+                        } else {
+                            succeeded.forEach(([uid, staffName]) => {
+                                pendingChanges.delete(uid);
+                                const member = activeMembers.find((m) => String(m.id) === uid);
+                                if (member) {
+                                    member.ui_preferences = Object.assign({}, member.ui_preferences || {}, {
+                                        lichTrucStaffName: staffName
+                                    });
+                                }
+                            });
+                            const firstMsg = failed[0]?.err?.message || 'Không thể lưu một số thành viên.';
+                            toast(
+                                succeeded.length > 0
+                                    ? `Đã lưu ${succeeded.length} thành viên, nhưng ${failed.length} mục lỗi: ${firstMsg}`
+                                    : firstMsg,
+                                'error'
+                            );
+                            if (btn) {
+                                delete btn.dataset.saving;
+                                btn.disabled = false;
+                            }
+                            rerenderRows();
+                        }
+                    } catch (err) {
+                        toast(err.message || 'Không thể lưu phân công nhân viên Lịch trực.', 'error');
+                        if (btn) {
+                            delete btn.dataset.saving;
+                            btn.disabled = false;
+                        }
+                        updateSummaryUI();
+                    }
+                });
+            }
+        );
+    }
 
     function pickDefaultLichTrucSheet(sheets) {
         if (!Array.isArray(sheets) || sheets.length === 0) return '';
@@ -6802,20 +8715,102 @@
         }
     }
 
-    function renderScheduleView(el) {
+    function closeLichTrucColFilterPopover() {
+        document.getElementById('wt-lt-col-popover')?.remove();
+        if (state.lichTrucColFilterCloseHandler) {
+            document.removeEventListener('mousedown', state.lichTrucColFilterCloseHandler);
+            state.lichTrucColFilterCloseHandler = null;
+        }
+    }
+
+    function resetLichTrucInteractions() {
+        state.lichTrucHiddenCols = new Set();
+        state.lichTrucHiddenRows = new Set();
+        state.lichTrucColFilters = {};
+        state.lichTrucColSort = null;
+        state.lichTrucCustomOrder = null;
+        state.lichTrucMovingRowKey = null;
+        closeLichTrucColFilterPopover();
+    }
+
+    function parseLichTrucCellTimeRange(cellVal) {
+        const raw = String(cellVal ?? '').trim();
+        if (!raw || raw === 'x' || raw === 'X') {
+            return { raw: '', startMin: null, endMin: null, sortStart: null, sortEnd: null, hasShift: false };
+        }
+        // US-hours workday in VN time runs PM (evening/night) -> AM (early morning/noon):
+        // Map 12:00PM..11:59PM -> 0..719, then 12:00AM..11:59AM -> 720..1439
+        const toPmFirstMin = (min24) => (min24 === null || min24 === undefined) ? null : ((min24 + 720) % 1440);
+        const buildRange = (startMin, endMin) => {
+            const sortStart = toPmFirstMin(startMin);
+            let sortEnd = null;
+            if (sortStart !== null && endMin !== null) {
+                let dur = endMin - startMin;
+                if (dur <= 0) dur += 1440;
+                sortEnd = sortStart + dur;
+            }
+            return { raw, startMin, endMin, sortStart, sortEnd, hasShift: true };
+        };
+        const m12 = raw.match(/(\d{1,2}:\d{2}\s?[AP]M)(?:\s*-\s*(\d{1,2}:\d{2}\s?[AP]M))?/i);
+        if (m12) {
+            const startMin = parseTimeToMinutes12h(m12[1]);
+            const endMin = m12[2] ? parseTimeToMinutes12h(m12[2]) : null;
+            return buildRange(startMin, endMin);
+        }
+        const m24 = raw.match(/(\d{1,2}):(\d{2})/);
+        if (m24) {
+            const startMin = parseInt(m24[1], 10) * 60 + parseInt(m24[2], 10);
+            return buildRange(startMin, null);
+        }
+        return { raw, startMin: null, endMin: null, sortStart: null, sortEnd: null, hasShift: true };
+    }
+
+    function isLichTrucColFilterActive(colIdx) {
+        const f = state.lichTrucColFilters?.[colIdx];
+        if (!f) return false;
+        return f.mode && f.mode !== 'all';
+    }
+
+    function renderScheduleView(el, opts = {}) {
+        if (!opts.keepPopover) {
+            closeLichTrucColFilterPopover();
+        }
+        const prevWrap = el.querySelector('.wt-lt-wrap');
+        const savedScrollTop = opts.preserveScroll && prevWrap ? prevWrap.scrollTop : null;
+        const savedScrollLeft = opts.preserveScroll && prevWrap ? prevWrap.scrollLeft : null;
+
         const apiBase = getPrivateUrl('lich_truc_api_base');
         const sheetUrl = getPrivateUrl('lich_truc_sheet_url');
-        if (apiBase && !state.lichTrucLoading && state.lichTrucSheets.length === 0) {
-            loadLichTrucData(true);
+        if (apiBase && !state.lichTrucLoading) {
+            if (state.lichTrucSheets.length === 0) {
+                loadLichTrucData(true);
+            } else if (!state.lichTrucSelected || state.lichTrucRows.length === 0) {
+                if (!state.lichTrucSelected) {
+                    state.lichTrucSelected = pickDefaultLichTrucSheet(state.lichTrucSheets);
+                }
+                if (state.myMonthLichTrucRawSheet && state.lichTrucSelected === state.myMonthLichTrucRawSheet && state.myMonthLichTrucRows.length > 0) {
+                    state.lichTrucRows = state.myMonthLichTrucRows;
+                } else {
+                    loadLichTrucData(false);
+                }
+            }
         }
 
         const q = state.lichTrucStaffFilter.trim().toLowerCase();
         const rawHeader = Array.isArray(state.lichTrucRows[0]) ? state.lichTrucRows[0] : [];
         // Keep column indices excluding any "Tổng" summary column (matches WebTool 3.0)
-        const visibleColIndices = rawHeader
+        const baseColIndices = rawHeader
             .map((h, idx) => ({ h: String(h ?? '').trim(), idx }))
             .filter(({ h, idx }) => idx === 0 || !h.toLowerCase().includes('tổng'))
             .map((x) => x.idx);
+
+        const hiddenColsSet = state.lichTrucHiddenCols instanceof Set ? state.lichTrucHiddenCols : new Set();
+        const hiddenRowsSet = state.lichTrucHiddenRows instanceof Set ? state.lichTrucHiddenRows : new Set();
+
+        const visibleColIndices = baseColIndices.filter((idx) => idx === 0 || !hiddenColsSet.has(idx));
+        const hiddenColEntries = baseColIndices
+            .filter((idx) => idx !== 0 && hiddenColsSet.has(idx))
+            .map((idx) => ({ idx, label: String(rawHeader[idx] ?? '').replace(/\n/g, ' ').trim() || `Cột ${idx}` }));
         const headerRow = visibleColIndices.map((idx) => rawHeader[idx] ?? '');
 
         const cleanCell = (val) => {
@@ -6823,53 +8818,399 @@
             return (s === 'x' || s === 'X') ? '' : String(val ?? '');
         };
 
-        const bodyRows = state.lichTrucRows.slice(1).filter((r) => {
+        const myLichTrucName = getMyLichTrucStaffName();
+        const myLichTrucKey = myLichTrucName.toLowerCase();
+
+        const isRowMine = (r) => Boolean(myLichTrucKey && String(r[0] ?? '').trim().toLowerCase() === myLichTrucKey);
+        const isRowSubHeader = (r) => r.some((c) => String(c ?? '').toLowerCase().includes('lịch trực'));
+        const getRowStaffKey = (r) => String(r[0] ?? '').trim().toLowerCase();
+
+        const allStaffItems = getLichTrucStaffNames().map((orig) => {
+            const info = resolveChamCongStaffInfo(orig);
+            return {
+                orig,
+                key: orig.toLowerCase(),
+                fullName: info.name,
+                code: info.code
+            };
+        });
+        const staffNameByKey = new Map(allStaffItems.map((s) => [s.key, s.orig]));
+        const totalStaffCount = allStaffItems.length;
+        const selectedStaffSet = state.lichTrucChamCongSelected instanceof Set ? state.lichTrucChamCongSelected : null;
+        const allStaffChecked = selectedStaffSet === null || (totalStaffCount > 0 && allStaffItems.every((s) => selectedStaffSet.has(s.key)));
+        const selectedStaffCount = selectedStaffSet === null
+            ? totalStaffCount
+            : allStaffItems.filter((s) => selectedStaffSet.has(s.key)).length;
+        const isStaffFiltered = selectedStaffSet !== null && selectedStaffCount < totalStaffCount;
+
+        // Base valid rows (used to build per-column unique shift time options)
+        const baseStaffRows = state.lichTrucRows.slice(1).filter((r) => {
             if (!Array.isArray(r) || r.every((c) => String(c ?? '').trim() === '')) return false;
             const joinedLower = r.map((c) => String(c ?? '')).join(' ').toLowerCase();
             if (joinedLower.includes('software support')) return false;
-            if (!q) return true;
-            return joinedLower.includes(q);
+            return true;
         });
+
+        const activeColFilterEntries = Object.entries(state.lichTrucColFilters || {})
+            .map(([k, f]) => ({ colIdx: Number(k), filter: f }))
+            .filter(({ colIdx, filter }) => filter && filter.mode && filter.mode !== 'all' && baseColIndices.includes(colIdx));
+
+        const bodyRows = baseStaffRows.filter((r) => {
+            const isSubHdr = isRowSubHeader(r);
+            if (isSubHdr) return true;
+            const rowOrig = String(r[0] ?? '').trim();
+            const rowKey = rowOrig.toLowerCase();
+            if (hiddenRowsSet.has(rowKey)) return false;
+            if (selectedStaffSet !== null && !selectedStaffSet.has(rowKey)) return false;
+            if (q) {
+                const joinedLower = r.map((c) => String(c ?? '')).join(' ').toLowerCase();
+                const resolved = resolveChamCongStaffInfo(rowOrig);
+                if (!joinedLower.includes(q) && !`${resolved.code} ${resolved.name}`.toLowerCase().includes(q)) return false;
+            }
+            // Per-column time filters (AND across active columns)
+            for (const { colIdx, filter } of activeColFilterEntries) {
+                const cellVal = cleanCell(r[colIdx] ?? '').trim();
+                if (filter.mode === 'has_shift' && !cellVal) return false;
+                if (filter.mode === 'empty' && cellVal) return false;
+                if (filter.mode === 'values') {
+                    const allowed = filter.values instanceof Set ? filter.values : new Set();
+                    const normVal = cellVal || '__EMPTY__';
+                    if (!allowed.has(normVal)) return false;
+                }
+            }
+            return true;
+        });
+
+        // Row ordering:
+        // 1. Column time sort (when active)
+        // 2. Manual custom row order (when user has moved rows)
+        // 3. Default: pin own schedule row to the top (when no subheaders)
+        const hasSubHeaders = bodyRows.some((r) => isRowSubHeader(r));
+        const activeSort = state.lichTrucColSort && baseColIndices.includes(state.lichTrucColSort.colIdx)
+            ? state.lichTrucColSort
+            : null;
+
+        if (!hasSubHeaders) {
+            if (activeSort) {
+                const { colIdx, dir } = activeSort;
+                bodyRows.sort((a, b) => {
+                    const pa = parseLichTrucCellTimeRange(a[colIdx]);
+                    const pb = parseLichTrucCellTimeRange(b[colIdx]);
+                    const aHas = pa.hasShift;
+                    const bHas = pb.hasShift;
+                    if (aHas && !bHas) return -1;
+                    if (!aHas && bHas) return 1;
+                    if (!aHas && !bHas) return String(a[0] ?? '').localeCompare(String(b[0] ?? ''), 'vi');
+                    const aMin = pa.sortStart !== null ? pa.sortStart : 99999;
+                    const bMin = pb.sortStart !== null ? pb.sortStart : 99999;
+                    if (aMin !== bMin) return dir === 'asc' ? (aMin - bMin) : (bMin - aMin);
+                    const aEnd = pa.sortEnd !== null ? pa.sortEnd : 99999;
+                    const bEnd = pb.sortEnd !== null ? pb.sortEnd : 99999;
+                    if (aEnd !== bEnd) return dir === 'asc' ? (aEnd - bEnd) : (bEnd - aEnd);
+                    return pa.raw.localeCompare(pb.raw, 'vi');
+                });
+            } else if (Array.isArray(state.lichTrucCustomOrder) && state.lichTrucCustomOrder.length > 0) {
+                const orderIdxMap = new Map(state.lichTrucCustomOrder.map((k, i) => [k, i]));
+                bodyRows.sort((a, b) => {
+                    const ia = orderIdxMap.has(getRowStaffKey(a)) ? orderIdxMap.get(getRowStaffKey(a)) : 99999;
+                    const ib = orderIdxMap.has(getRowStaffKey(b)) ? orderIdxMap.get(getRowStaffKey(b)) : 99999;
+                    return ia - ib;
+                });
+            } else if (myLichTrucKey) {
+                bodyRows.sort((a, b) => {
+                    const aMine = isRowMine(a);
+                    const bMine = isRowMine(b);
+                    if (aMine && !bMine) return -1;
+                    if (!aMine && bMine) return 1;
+                    return 0;
+                });
+            }
+        }
+
+        // Validate moving row still exists in visible bodyRows
+        if (state.lichTrucMovingRowKey && !bodyRows.some((r) => !isRowSubHeader(r) && getRowStaffKey(r) === state.lichTrucMovingRowKey)) {
+            state.lichTrucMovingRowKey = null;
+        }
+        const movingRowKey = state.lichTrucMovingRowKey;
+        const movingRowName = movingRowKey ? (staffNameByKey.get(movingRowKey) || movingRowKey) : '';
+
+        const hasCustomOrder = Array.isArray(state.lichTrucCustomOrder) && state.lichTrucCustomOrder.length > 0;
+        const hasAnyInteraction = hiddenColEntries.length > 0 || hiddenRowsSet.size > 0 || activeColFilterEntries.length > 0 || Boolean(activeSort) || hasCustomOrder;
 
         const formatCellHtml = (val) => esc(cleanCell(val)).replace(/\n/g, '<br>');
 
+        // Build Chấm Công dataset from the same monthly sheet
+        const chamCong = buildChamCongData(state.lichTrucRows);
+        const myChamCongName = myLichTrucName ? resolveChamCongStaffInfo(myLichTrucName).name : '';
+        const isChamCongMode = state.lichTrucMode === 'chamcong';
+
+        // Filter Chấm Công entries by unified selected staff checkboxes AND search input
+        const visibleChamCongEntries = chamCong.entries.filter((item) => {
+            const origKey = String(item.originalName || '').trim().toLowerCase();
+            if (selectedStaffSet !== null && !selectedStaffSet.has(origKey)) return false;
+            if (q && !`${item.code} ${item.name} ${item.originalName} ${item.dayDisplay}`.toLowerCase().includes(q)) return false;
+            return true;
+        });
+        const totalChamCongHours = visibleChamCongEntries.reduce((sum, x) => sum + (Number(x.hours) || 0), 0);
+        const totalChamCongHoursLabel = Number.isInteger(totalChamCongHours) ? totalChamCongHours : Number(totalChamCongHours.toFixed(1));
+
+        const dropdownStaffItems = allStaffItems.filter((s) => {
+            if (!q) return true;
+            return `${s.orig} ${s.fullName} ${s.code}`.toLowerCase().includes(q);
+        });
+
+        const myShortLichTrucName = myLichTrucName ? myLichTrucName.replace(/\s*\([^)]*\)/g, '').trim() : '';
+
+        const buildColFilterSummaryLabel = (colIdx) => {
+            const hLabel = String(rawHeader[colIdx] ?? '').replace(/\n/g, ' ').trim();
+            const f = state.lichTrucColFilters?.[colIdx];
+            if (!f) return hLabel;
+            if (f.mode === 'has_shift') return `${hLabel}: Có ca`;
+            if (f.mode === 'empty') return `${hLabel}: Trống ca`;
+            if (f.mode === 'values') {
+                const count = f.values instanceof Set ? f.values.size : 0;
+                return `${hLabel}: ${count} khung giờ`;
+            }
+            return hLabel;
+        };
+
         el.innerHTML = `
             <div class="wt-stack-md">
-                <div class="wt-card" style="padding:14px 16px;">
-                    <div class="wt-row-between">
-                        <div class="wt-row">
-                            <select id="lt-sheet-select" class="wt-select" style="width:auto;min-width:190px;">
+                <div class="wt-card wt-lt-toolbar-card">
+                    <div class="wt-lt-toolbar">
+                        <div class="wt-lt-toolbar-left">
+                            <select id="lt-sheet-select" class="wt-select wt-lt-month-select" title="Chọn tháng Lịch trực">
                                 ${state.lichTrucSheets.length === 0
-                ? `<option value="">${apiBase ? 'Đang tải danh sách tháng...' : 'Chưa cấu hình API Lịch trực'}</option>`
-                : state.lichTrucSheets.map((s) => `<option value="${esc(s.raw)}" ${s.raw === state.lichTrucSelected ? 'selected' : ''}>📅 Tháng ${esc(s.label)}</option>`).join('')}
+                ? `<option value="">${apiBase ? 'Đang tải...' : 'Chưa cấu hình'}</option>`
+                : state.lichTrucSheets.map((s) => `<option value="${esc(s.raw)}" ${s.raw === state.lichTrucSelected ? 'selected' : ''}>📅 ${esc(s.label)}</option>`).join('')}
                             </select>
-                            <input id="lt-staff-filter" class="wt-input" style="width:220px;" type="text" placeholder="🔍 Lọc theo tên nhân viên..." value="${esc(state.lichTrucStaffFilter)}">
+                            <div class="wt-subtabs wt-lt-mode-tabs" role="tablist">
+                                <button type="button" class="wt-subtab-btn ${!isChamCongMode ? 'active' : ''}" data-lt-mode="schedule" title="Xem Lịch trực cuối tuần">📅 Lịch trực</button>
+                                <button type="button" class="wt-subtab-btn ${isChamCongMode ? 'active' : ''}" data-lt-mode="chamcong" title="Xem &amp; copy bảng Điền Chấm Công Lịch Trực">📝 Chấm công</button>
+                            </div>
+                            <div class="wt-lt-combo" id="lt-staff-combo">
+                                <div class="wt-lt-combo-box ${state.lichTrucFilterPanelOpen ? 'is-open' : ''}">
+                                    <input id="lt-staff-filter" class="wt-lt-combo-input" type="text" autocomplete="off" placeholder="🔍 Tìm nhân viên..." value="${esc(state.lichTrucStaffFilter)}">
+                                    ${state.lichTrucStaffFilter ? `<button type="button" id="lt-staff-clear-q" class="wt-lt-combo-clear" title="Xóa từ khóa tìm kiếm">✕</button>` : ''}
+                                    <button type="button" id="lt-staff-dd-toggle" class="wt-lt-combo-count ${isStaffFiltered ? 'is-filtered' : ''}" title="Chọn / bỏ chọn nhân viên (${selectedStaffCount}/${totalStaffCount})">
+                                        <span>${selectedStaffCount}/${totalStaffCount}</span>
+                                        <span style="font-size:10px;opacity:0.8;">▾</span>
+                                    </button>
+                                </div>
+                                <div id="lt-staff-dropdown" class="wt-lt-combo-dropdown ${state.lichTrucFilterPanelOpen ? '' : 'hidden-el'}">
+                                    <div class="wt-lt-combo-dd-head">
+                                        <label class="wt-lt-combo-all-row">
+                                            <input type="checkbox" id="lt-dd-all-staffs" ${allStaffChecked ? 'checked' : ''}>
+                                            <span>All Staffs (${selectedStaffCount}/${totalStaffCount})</span>
+                                        </label>
+                                        ${myLichTrucKey ? `
+                                            <button type="button" id="lt-dd-only-me" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">
+                                                ${selectedStaffSet && selectedStaffSet.size === 1 && selectedStaffSet.has(myLichTrucKey) ? 'Hiện tất cả' : 'Chỉ tôi'}
+                                            </button>
+                                        ` : ''}
+                                    </div>
+                                    <div class="wt-lt-combo-dd-list" id="lt-staff-dd-list">
+                                        ${dropdownStaffItems.length === 0
+                                            ? `<div style="padding:14px;text-align:center;font-size:12px;color:var(--wt-text-muted);">Không tìm thấy nhân viên phù hợp.</div>`
+                                            : dropdownStaffItems.map((s) => {
+                                                const checked = selectedStaffSet === null || selectedStaffSet.has(s.key);
+                                                const showSub = s.fullName && s.fullName.toLowerCase() !== s.orig.toLowerCase();
+                                                return `
+                                                    <label class="wt-lt-combo-item ${checked ? 'is-checked' : ''}">
+                                                        <input type="checkbox" data-lt-staff-key="${esc(s.key)}" ${checked ? 'checked' : ''}>
+                                                        <span class="wt-lt-combo-item-text">
+                                                            <span class="wt-lt-combo-item-main">${esc(isChamCongMode ? s.fullName : s.orig)}</span>
+                                                            ${showSub ? `<span class="wt-lt-combo-item-sub">${esc(isChamCongMode ? s.orig : s.fullName)}${s.code ? ` • ${esc(s.code)}` : ''}</span>` : ''}
+                                                        </span>
+                                                    </label>
+                                                `;
+                                            }).join('')}
+                                    </div>
+                                </div>
+                            </div>
                         </div>
-                        <div class="wt-row">
-                            <button type="button" id="lt-copy-rows" class="wt-btn wt-btn-sm">📋 Copy các dòng đang hiện</button>
-                            ${sheetUrl ? `<a class="wt-btn wt-btn-sm" href="${esc(sheetUrl)}" target="_blank" rel="noopener noreferrer">Google Sheet ↗</a>` : ''}
-                            <button type="button" id="lt-refresh" class="wt-btn wt-btn-sm">🔄 Làm mới</button>
+                        <div class="wt-lt-toolbar-right">
+                            <button type="button" id="lt-identity-btn" class="wt-btn wt-btn-primary wt-btn-sm wt-lt-id-btn" title="${myLichTrucName ? `Đang chọn: ${esc(myLichTrucName)} — bấm để đổi` : 'Chọn tên của bạn trên Lịch trực để ghim lên đầu bảng'}">
+                                <span>👤</span>
+                                <span class="wt-lt-id-text">${myShortLichTrucName ? esc(myShortLichTrucName) : 'Tôi là ai?'}</span>
+                            </button>
+                            ${isManagerOrAdmin() ? `<button type="button" id="lt-assign-staff-btn" class="wt-btn wt-btn-sm" style="display:inline-flex;flex-direction:column;align-items:center;line-height:1.12;padding:3px 9px;height:34px;justify-content:center;" title="Gán sẵn tên Lịch trực cho các thành viên"><span style="font-size:11.5px;">🛠 Gán nhân viên</span><span style="font-size:9px;font-weight:500;color:var(--wt-text-muted);">Chỉ Admin &amp; Manager thấy</span></button>` : ''}
+                            <button type="button" id="lt-copy-rows" class="wt-btn wt-btn-sm wt-lt-icon-btn ${isChamCongMode ? 'wt-btn-primary' : ''}" title="${isChamCongMode ? 'Copy các dòng chấm công (tự đổi Ngày sang =DATE(yyyy,mm,dd) cho Google Sheet)' : 'Copy các dòng lịch trực đang hiển thị'}" aria-label="Copy">📋</button>
+                            ${sheetUrl ? `<a class="wt-btn wt-btn-sm wt-lt-icon-btn" href="${esc(sheetUrl)}" target="_blank" rel="noopener noreferrer" title="Mở Google Sheet gốc" aria-label="Google Sheet"><svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path fill="#0F9D58" d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path fill="#87CEAC" d="M14.5 2v5.5H20L14.5 2z"/><path fill="#FFFFFF" d="M7.5 11h9v1.5h-9V11zm0 3h9v1.5h-9V14zm0 3h9v1.5h-9V17zm3.5-6h1.5v7.5H11V11z"/></svg></a>` : ''}
+                            <button type="button" id="lt-refresh" class="wt-btn wt-btn-sm wt-lt-icon-btn" title="Làm mới dữ liệu Lịch trực" aria-label="Làm mới">🔄</button>
                         </div>
                     </div>
+
+                    ${!isChamCongMode && movingRowKey ? `
+                        <div class="wt-lt-moving-banner">
+                            <div class="wt-lt-moving-banner-text">
+                                <span>⠿ Đang di chuyển hàng: <b>${esc(movingRowName)}</b></span>
+                                <span class="wt-lt-moving-banner-hint">— Bấm nút <b>"↓ Đặt ở dưới đây"</b> ở hàng mong muốn để chèn vào ngay bên dưới.</span>
+                            </div>
+                            <div class="wt-row" style="gap:6px;flex-shrink:0;">
+                                <button type="button" id="lt-move-to-top" class="wt-btn wt-btn-primary wt-btn-sm">↑ Đặt lên đầu bảng</button>
+                                <button type="button" id="lt-move-cancel" class="wt-btn wt-btn-sm">✕ Hủy</button>
+                            </div>
+                        </div>
+                    ` : ''}
+
+                    ${!isChamCongMode && hasAnyInteraction ? `
+                        <div class="wt-lt-status-bar">
+                            <div class="wt-lt-status-chips">
+                                ${hiddenColEntries.map((c) => `
+                                    <button type="button" class="wt-lt-status-chip" data-lt-unhide-col="${c.idx}" title="Bấm để hiện lại cột ${esc(c.label)}">
+                                        <span>👁 Cột ẩn: ${esc(c.label)}</span>
+                                        <span class="wt-lt-chip-x">+</span>
+                                    </button>
+                                `).join('')}
+                                ${hiddenRowsSet.size > 0 ? `
+                                    <button type="button" id="lt-unhide-all-rows" class="wt-lt-status-chip" title="Bấm để hiện lại ${hiddenRowsSet.size} hàng nhân viên đã tạm ẩn">
+                                        <span>👤 Đang ẩn ${hiddenRowsSet.size} hàng</span>
+                                        <span class="wt-lt-chip-x">Hiện lại</span>
+                                    </button>
+                                ` : ''}
+                                ${activeColFilterEntries.map(({ colIdx }) => `
+                                    <button type="button" class="wt-lt-status-chip is-filter" data-lt-clear-col-filter="${colIdx}" title="Bấm để bỏ lọc thời gian cột này">
+                                        <span>⏱ ${esc(buildColFilterSummaryLabel(colIdx))}</span>
+                                        <span class="wt-lt-chip-x">✕</span>
+                                    </button>
+                                `).join('')}
+                                ${activeSort ? `
+                                    <button type="button" id="lt-clear-col-sort" class="wt-lt-status-chip is-filter" title="Bấm để bỏ sắp xếp theo giờ">
+                                        <span>${activeSort.dir === 'asc' ? '↑ PM → AM' : '↓ AM → PM'}: ${esc(String(rawHeader[activeSort.colIdx] ?? '').replace(/\n/g, ' ').trim())}</span>
+                                        <span class="wt-lt-chip-x">✕</span>
+                                    </button>
+                                ` : ''}
+                                ${hasCustomOrder ? `
+                                    <button type="button" id="lt-reset-row-order" class="wt-lt-status-chip" title="Khôi phục thứ tự hàng mặc định">
+                                        <span>↕ Đã sắp xếp lại hàng</span>
+                                        <span class="wt-lt-chip-x">Mặc định</span>
+                                    </button>
+                                ` : ''}
+                            </div>
+                            <button type="button" id="lt-reset-all-interactions" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;flex-shrink:0;" title="Hiện lại tất cả cột/hàng đã ẩn, bỏ lọc giờ và khôi phục thứ tự gốc">↺ Khôi phục tất cả</button>
+                        </div>
+                    ` : ''}
+
+                    ${isChamCongMode ? `
+                        <div class="wt-lt-cc-banner">
+                            <div>
+                                <strong>📝 Bạn đang xem mục Điền Chấm Công Lịch Trực</strong>
+                                <span style="margin-left:8px;opacity:0.85;">• ${visibleChamCongEntries.length} dòng • Tổng <b>${totalChamCongHoursLabel}</b> giờ • Khi copy, cột Ngày tự đổi sang <code>=DATE(yyyy,mm,dd)</code> để dán thẳng vào Google Sheet.</span>
+                            </div>
+                            ${myLichTrucKey ? `
+                                <button type="button" id="lt-cc-only-me" class="wt-btn wt-btn-sm">
+                                    ${selectedStaffSet && selectedStaffSet.size === 1 && selectedStaffSet.has(myLichTrucKey) ? '👥 Hiện tất cả NV' : '👤 Chỉ chấm công của tôi'}
+                                </button>
+                            ` : ''}
+                        </div>
+                    ` : ''}
                 </div>
 
                 ${!apiBase
                 ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);padding:32px;">Chưa cấu hình <code>lich_truc_api_base</code> trong bảng <code>wt3_app_settings</code> trên Supabase.</div>`
                 : state.lichTrucLoading
                 ? `<div class="wt-card" style="text-align:center;padding:36px;"><div class="wt-spinner" style="margin:0 auto 10px;"></div>Đang tải Lịch trực...</div>`
+                : isChamCongMode
+                    ? (visibleChamCongEntries.length === 0
+                        ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);padding:32px;">Không có dòng chấm công nào phù hợp với bộ lọc hiện tại.</div>`
+                        : `<div class="wt-table-wrap wt-lt-wrap">
+                                <table class="wt-table wt-lt-table wt-lt-cc-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Mã số</th>
+                                            <th>Họ tên</th>
+                                            <th>Phòng</th>
+                                            <th>Chức vụ</th>
+                                            <th>Ngày làm việc</th>
+                                            <th>Ngoài giờ từ</th>
+                                            <th>Ngoài giờ đến</th>
+                                            <th>Tổng giờ</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        ${visibleChamCongEntries.map((item) => {
+                                            const isMine = Boolean(myChamCongName && item.name.toLowerCase() === myChamCongName.toLowerCase());
+                                            return `
+                                                <tr class="${isMine ? 'wt-lt-my-row' : ''}">
+                                                    <td style="font-family:monospace;font-weight:700;">${esc(item.code)}</td>
+                                                    <td style="font-weight:700;">${isMine ? `★ ${esc(item.name)}` : esc(item.name)}</td>
+                                                    <td>${esc(item.department)}</td>
+                                                    <td>${esc(item.title)}</td>
+                                                    <td style="font-family:monospace;font-weight:600;" title="Copy ra Google Sheet: ${esc(item.dateFormula)}">${esc(item.dayDisplay)}</td>
+                                                    <td style="font-family:monospace;">${esc(item.startTime)}</td>
+                                                    <td style="font-family:monospace;">${esc(item.endTime)}</td>
+                                                    <td style="font-weight:700;text-align:center;">${esc(item.hours)}</td>
+                                                </tr>
+                                            `;
+                                        }).join('')}
+                                    </tbody>
+                                </table>
+                           </div>`)
                 : bodyRows.length === 0
-                    ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);padding:32px;">Không có dữ liệu lịch trực phù hợp.</div>`
+                    ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);padding:32px;">Không có dữ liệu lịch trực phù hợp.${hasAnyInteraction ? ` <button type="button" id="lt-empty-reset-btn" class="wt-btn wt-btn-sm wt-btn-primary" style="margin-left:8px;">↺ Khôi phục bảng</button>` : ''}</div>`
                     : `<div class="wt-table-wrap wt-lt-wrap">
-                            <table class="wt-table wt-lt-table">
+                            <table class="wt-table wt-lt-table ${movingRowKey ? 'is-moving-mode' : ''}">
                                 <thead>
-                                    <tr>${headerRow.map((h) => `<th>${formatCellHtml(h)}</th>`).join('')}</tr>
+                                    <tr>${visibleColIndices.map((colIdx, pos) => {
+                                        const h = rawHeader[colIdx] ?? '';
+                                        if (pos === 0) {
+                                            return `<th>
+                                                <div class="wt-lt-th-first">
+                                                    <div>${formatCellHtml(h)}</div>
+                                                    ${movingRowKey ? `<button type="button" class="wt-lt-insert-below-btn wt-lt-insert-top-btn" data-lt-insert-top="1" title="Đặt hàng đang di chuyển lên đầu bảng">↑ Đặt lên đầu</button>` : ''}
+                                                </div>
+                                            </th>`;
+                                        }
+                                        const colFiltered = isLichTrucColFilterActive(colIdx);
+                                        const colSortedDir = activeSort && activeSort.colIdx === colIdx ? activeSort.dir : '';
+                                        const filterActive = colFiltered || Boolean(colSortedDir);
+                                        const sortBadge = colSortedDir === 'asc' ? '↑' : (colSortedDir === 'desc' ? '↓' : '');
+                                        return `<th class="${filterActive ? 'wt-lt-th-filtered' : ''}">
+                                            <div class="wt-lt-th-inner">
+                                                <div class="wt-lt-th-actions">
+                                                    <button type="button" class="wt-lt-th-btn wt-lt-th-btn-filter ${filterActive ? 'is-active' : ''}" data-lt-col-filter="${colIdx}" title="Lọc / sắp xếp thời gian của cột này">
+                                                        <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 3h13v1.8h-13V3zm2.2 4.1h8.6v1.8H3.7V7.1zm2.5 4.1h3.6V13H6.2v-1.8z"/></svg>
+                                                        ${sortBadge ? `<span class="wt-lt-th-sort-dir">${sortBadge}</span>` : ''}
+                                                        ${colFiltered ? `<span class="wt-lt-th-dot"></span>` : ''}
+                                                    </button>
+                                                    <button type="button" class="wt-lt-th-btn wt-lt-th-btn-hide" data-lt-hide-col="${colIdx}" title="Tạm ẩn cột này">✕</button>
+                                                </div>
+                                                <div class="wt-lt-th-label">${formatCellHtml(h)}</div>
+                                            </div>
+                                        </th>`;
+                                    }).join('')}</tr>
                                 </thead>
                                 <tbody>
                                     ${bodyRows.map((row) => {
-                                        const isSubHeader = row.some((c) => String(c ?? '').toLowerCase().includes('lịch trực'));
-                                        return `<tr class="${isSubHeader ? 'wt-lt-subheader' : ''}">${visibleColIndices.map((colIdx, pos) => {
+                                        const isSubHeader = isRowSubHeader(row);
+                                        const rowKey = getRowStaffKey(row);
+                                        const isMine = !isSubHeader && isRowMine(row);
+                                        const isMovingThis = !isSubHeader && Boolean(movingRowKey && rowKey === movingRowKey);
+                                        const canInsertBelow = !isSubHeader && Boolean(movingRowKey && rowKey !== movingRowKey);
+                                        return `<tr class="${isSubHeader ? 'wt-lt-subheader' : ''} ${isMine ? 'wt-lt-my-row' : ''} ${isMovingThis ? 'wt-lt-row-is-moving' : ''}">${visibleColIndices.map((colIdx, pos) => {
                                             const rawVal = cleanCell(row[colIdx] ?? '');
                                             const hasShift = pos > 0 && !isSubHeader && rawVal.trim() !== '';
+                                            if (pos === 0 && !isSubHeader) {
+                                                const nameHtml = isMine
+                                                    ? `<span class="wt-lt-my-name">★ ${formatCellHtml(rawVal)} <span class="wt-self-pill">Bạn</span></span>`
+                                                    : `<span class="wt-lt-row-name">${formatCellHtml(rawVal)}</span>`;
+                                                return `<td class="wt-lt-staff-col">
+                                                    <div class="wt-lt-row-cell">
+                                                        <div class="wt-lt-row-actions">
+                                                            <button type="button" class="wt-lt-row-btn wt-lt-row-btn-hide" data-lt-hide-row="${esc(rowKey)}" title="Tạm ẩn hàng này">✕</button>
+                                                            <button type="button" class="wt-lt-row-btn wt-lt-row-btn-move ${isMovingThis ? 'is-active' : ''}" data-lt-move-row="${esc(rowKey)}" title="${isMovingThis ? 'Hủy di chuyển hàng này' : 'Di chuyển hàng này'}">
+                                                                <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="2" r="1.15"/><circle cx="8.5" cy="2" r="1.15"/><circle cx="3.5" cy="6" r="1.15"/><circle cx="8.5" cy="6" r="1.15"/><circle cx="3.5" cy="10" r="1.15"/><circle cx="8.5" cy="10" r="1.15"/></svg>
+                                                            </button>
+                                                        </div>
+                                                        <div class="wt-lt-row-main">
+                                                            ${nameHtml}
+                                                            ${isMovingThis ? `<span class="wt-lt-moving-tag">Đang di chuyển</span>` : ''}
+                                                            ${canInsertBelow ? `<button type="button" class="wt-lt-insert-below-btn" data-lt-insert-after="${esc(rowKey)}" title="Chèn '${esc(movingRowName)}' xuống ngay dưới hàng này">↓ Đặt ở dưới đây</button>` : ''}
+                                                        </div>
+                                                    </div>
+                                                </td>`;
+                                            }
                                             return `<td class="${pos === 0 ? 'wt-lt-staff-col' : ''} ${hasShift ? 'wt-lt-has-shift' : ''}">${formatCellHtml(rawVal)}</td>`;
                                         }).join('')}</tr>`;
                                     }).join('')}
@@ -6879,19 +9220,505 @@
             </div>
         `;
 
+        if (savedScrollTop !== null || savedScrollLeft !== null) {
+            const newWrap = el.querySelector('.wt-lt-wrap');
+            if (newWrap) {
+                if (savedScrollTop !== null) newWrap.scrollTop = savedScrollTop;
+                if (savedScrollLeft !== null) newWrap.scrollLeft = savedScrollLeft;
+            }
+        }
+
+        const rerenderPreserve = (keepPopover = false) => renderScheduleView(el, { preserveScroll: true, keepPopover });
+
+        const applyRowMove = (targetKeyOrTop) => {
+            const srcKey = state.lichTrucMovingRowKey;
+            if (!srcKey) return;
+            // Build complete baseline order from current displayed rows + any hidden rows
+            const currentOrder = [];
+            const seen = new Set();
+            bodyRows.forEach((r) => {
+                if (isRowSubHeader(r)) return;
+                const k = getRowStaffKey(r);
+                if (k && !seen.has(k)) { seen.add(k); currentOrder.push(k); }
+            });
+            allStaffItems.forEach((s) => {
+                if (s.key && !seen.has(s.key)) { seen.add(s.key); currentOrder.push(s.key); }
+            });
+            const withoutSrc = currentOrder.filter((k) => k !== srcKey);
+            if (targetKeyOrTop === '__TOP__') {
+                withoutSrc.unshift(srcKey);
+            } else {
+                const targetIdx = withoutSrc.indexOf(targetKeyOrTop);
+                if (targetIdx >= 0) withoutSrc.splice(targetIdx + 1, 0, srcKey);
+                else withoutSrc.push(srcKey);
+            }
+            state.lichTrucCustomOrder = withoutSrc;
+            state.lichTrucColSort = null;
+            state.lichTrucMovingRowKey = null;
+            rerenderPreserve(false);
+        };
+
+        // Open floating column time filter/sort popover
+        const openColFilterPopover = (colIdx, anchorBtn) => {
+            const existing = document.getElementById('wt-lt-col-popover');
+            const alreadySame = existing && Number(existing.getAttribute('data-col-idx')) === colIdx;
+            closeLichTrucColFilterPopover();
+            if (alreadySame) return;
+
+            const colTitle = String(rawHeader[colIdx] ?? '').replace(/\n/g, ' ').trim() || `Cột ${colIdx}`;
+            // Count unique shift values across all non-subheader rows for this column
+            const valueCounts = new Map();
+            let emptyCount = 0;
+            let hasShiftCount = 0;
+            baseStaffRows.forEach((r) => {
+                if (isRowSubHeader(r)) return;
+                const val = cleanCell(r[colIdx] ?? '').trim();
+                if (!val) {
+                    emptyCount++;
+                } else {
+                    hasShiftCount++;
+                    valueCounts.set(val, (valueCounts.get(val) || 0) + 1);
+                }
+            });
+
+            const uniqueTimeOptions = Array.from(valueCounts.entries())
+                .map(([val, count]) => ({
+                    val,
+                    count,
+                    parsed: parseLichTrucCellTimeRange(val)
+                }))
+                .sort((a, b) => {
+                    const am = a.parsed.sortStart !== null ? a.parsed.sortStart : 99999;
+                    const bm = b.parsed.sortStart !== null ? b.parsed.sortStart : 99999;
+                    if (am !== bm) return am - bm;
+                    const ae = a.parsed.sortEnd !== null ? a.parsed.sortEnd : 99999;
+                    const be = b.parsed.sortEnd !== null ? b.parsed.sortEnd : 99999;
+                    if (ae !== be) return ae - be;
+                    return a.val.localeCompare(b.val, 'vi');
+                });
+
+            const popover = document.createElement('div');
+            popover.id = 'wt-lt-col-popover';
+            popover.className = 'wt-lt-col-popover';
+            popover.setAttribute('data-col-idx', String(colIdx));
+
+            const renderPopoverContent = () => {
+                const curSort = state.lichTrucColSort && state.lichTrucColSort.colIdx === colIdx ? state.lichTrucColSort.dir : '';
+                const curFilter = state.lichTrucColFilters?.[colIdx] || { mode: 'all', values: null };
+                const mode = curFilter.mode || 'all';
+                const checkedSet = mode === 'values' && curFilter.values instanceof Set
+                    ? curFilter.values
+                    : (mode === 'has_shift'
+                        ? new Set(uniqueTimeOptions.map((o) => o.val))
+                        : (mode === 'empty'
+                            ? new Set(['__EMPTY__'])
+                            : new Set([...uniqueTimeOptions.map((o) => o.val), '__EMPTY__'])));
+
+                popover.innerHTML = `
+                    <div class="wt-lt-col-pop-head">
+                        <div class="wt-lt-col-pop-title" title="${esc(colTitle)}">⏱ ${esc(colTitle)}</div>
+                        <button type="button" class="wt-lt-col-pop-close" data-pop-close="1" title="Đóng">✕</button>
+                    </div>
+                    <div class="wt-lt-col-pop-section">
+                        <div class="wt-lt-col-pop-label">Sắp xếp theo giờ ca (VN: PM → AM)</div>
+                        <div class="wt-lt-col-pop-btn-row">
+                            <button type="button" class="wt-btn wt-btn-sm ${curSort === 'asc' ? 'wt-btn-primary' : ''}" data-pop-sort="asc" title="Từ ca tối/khuya (PM) tới ca sáng (AM)">↑ PM → AM</button>
+                            <button type="button" class="wt-btn wt-btn-sm ${curSort === 'desc' ? 'wt-btn-primary' : ''}" data-pop-sort="desc" title="Từ ca sáng (AM) ngược về ca tối/khuya (PM)">↓ AM → PM</button>
+                        </div>
+                    </div>
+                    <div class="wt-lt-col-pop-section">
+                        <div class="wt-lt-col-pop-label">Lọc nhanh</div>
+                        <div class="wt-lt-col-pop-btn-row">
+                            <button type="button" class="wt-btn wt-btn-sm ${mode === 'all' ? 'wt-btn-primary' : ''}" data-pop-mode="all">Tất cả (${hasShiftCount + emptyCount})</button>
+                            <button type="button" class="wt-btn wt-btn-sm ${mode === 'has_shift' ? 'wt-btn-primary' : ''}" data-pop-mode="has_shift">Có ca (${hasShiftCount})</button>
+                            <button type="button" class="wt-btn wt-btn-sm ${mode === 'empty' ? 'wt-btn-primary' : ''}" data-pop-mode="empty">Trống (${emptyCount})</button>
+                        </div>
+                    </div>
+                    <div class="wt-lt-col-pop-section">
+                        <div class="wt-row-between" style="margin-bottom:6px;">
+                            <span class="wt-lt-col-pop-label" style="margin:0;">Lọc theo khung giờ</span>
+                            <button type="button" class="wt-lt-col-pop-link" data-pop-toggle-all="1">${checkedSet.size >= uniqueTimeOptions.length + (emptyCount > 0 ? 1 : 0) ? 'Bỏ chọn hết' : 'Chọn tất cả'}</button>
+                        </div>
+                        <div class="wt-lt-col-pop-list">
+                            ${uniqueTimeOptions.length === 0
+                                ? `<div style="padding:10px;text-align:center;font-size:12px;color:var(--wt-text-muted);">Chưa có ca trực trong cột này.</div>`
+                                : uniqueTimeOptions.map((opt) => {
+                                    const isChecked = checkedSet.has(opt.val);
+                                    return `
+                                        <div class="wt-lt-col-pop-item ${isChecked ? 'is-checked' : ''}">
+                                            <label class="wt-lt-col-pop-item-label">
+                                                <input type="checkbox" data-pop-val="${esc(opt.val)}" ${isChecked ? 'checked' : ''}>
+                                                <span class="wt-lt-col-pop-val">${esc(opt.val)}</span>
+                                                <span class="wt-lt-col-pop-cnt">${opt.count}</span>
+                                            </label>
+                                            <button type="button" class="wt-lt-col-pop-only" data-pop-only="${esc(opt.val)}" title="Chỉ xem khung giờ này">Chỉ</button>
+                                        </div>
+                                    `;
+                                }).join('')}
+                            ${emptyCount > 0 ? `
+                                <div class="wt-lt-col-pop-item ${checkedSet.has('__EMPTY__') ? 'is-checked' : ''}">
+                                    <label class="wt-lt-col-pop-item-label">
+                                        <input type="checkbox" data-pop-val="__EMPTY__" ${checkedSet.has('__EMPTY__') ? 'checked' : ''}>
+                                        <span class="wt-lt-col-pop-val" style="font-style:italic;opacity:0.8;">(Không có ca trực)</span>
+                                        <span class="wt-lt-col-pop-cnt">${emptyCount}</span>
+                                    </label>
+                                    <button type="button" class="wt-lt-col-pop-only" data-pop-only="__EMPTY__" title="Chỉ xem người không có ca">Chỉ</button>
+                                </div>
+                            ` : ''}
+                        </div>
+                    </div>
+                    <div class="wt-lt-col-pop-foot">
+                        <button type="button" class="wt-btn wt-btn-sm" data-pop-reset="1" style="width:100%;">↺ Xóa lọc &amp; sắp xếp cột này</button>
+                    </div>
+                `;
+
+                popover.querySelector('[data-pop-close]')?.addEventListener('click', closeLichTrucColFilterPopover);
+
+                popover.querySelectorAll('[data-pop-sort]').forEach((b) => {
+                    b.addEventListener('click', () => {
+                        const dir = b.getAttribute('data-pop-sort');
+                        if (state.lichTrucColSort && state.lichTrucColSort.colIdx === colIdx && state.lichTrucColSort.dir === dir) {
+                            state.lichTrucColSort = null;
+                        } else {
+                            state.lichTrucColSort = { colIdx, dir };
+                        }
+                        rerenderPreserve(true);
+                        renderPopoverContent();
+                    });
+                });
+
+                popover.querySelectorAll('[data-pop-mode]').forEach((b) => {
+                    b.addEventListener('click', () => {
+                        const nextMode = b.getAttribute('data-pop-mode');
+                        if (nextMode === 'all') {
+                            delete state.lichTrucColFilters[colIdx];
+                        } else {
+                            state.lichTrucColFilters[colIdx] = { mode: nextMode, values: null };
+                        }
+                        rerenderPreserve(true);
+                        renderPopoverContent();
+                    });
+                });
+
+                popover.querySelector('[data-pop-toggle-all]')?.addEventListener('click', () => {
+                    const allKeys = [...uniqueTimeOptions.map((o) => o.val), ...(emptyCount > 0 ? ['__EMPTY__'] : [])];
+                    if (checkedSet.size >= allKeys.length) {
+                        state.lichTrucColFilters[colIdx] = { mode: 'values', values: new Set() };
+                    } else {
+                        delete state.lichTrucColFilters[colIdx];
+                    }
+                    rerenderPreserve(true);
+                    renderPopoverContent();
+                });
+
+                popover.querySelectorAll('[data-pop-val]').forEach((cb) => {
+                    cb.addEventListener('change', () => {
+                        const val = cb.getAttribute('data-pop-val');
+                        const allKeys = [...uniqueTimeOptions.map((o) => o.val), ...(emptyCount > 0 ? ['__EMPTY__'] : [])];
+                        const nextSet = new Set(checkedSet);
+                        if (cb.checked) nextSet.add(val);
+                        else nextSet.delete(val);
+                        if (nextSet.size >= allKeys.length) {
+                            delete state.lichTrucColFilters[colIdx];
+                        } else {
+                            state.lichTrucColFilters[colIdx] = { mode: 'values', values: nextSet };
+                        }
+                        rerenderPreserve(true);
+                        renderPopoverContent();
+                    });
+                });
+
+                popover.querySelectorAll('[data-pop-only]').forEach((b) => {
+                    b.addEventListener('click', () => {
+                        const val = b.getAttribute('data-pop-only');
+                        state.lichTrucColFilters[colIdx] = { mode: 'values', values: new Set([val]) };
+                        rerenderPreserve(true);
+                        renderPopoverContent();
+                    });
+                });
+
+                popover.querySelector('[data-pop-reset]')?.addEventListener('click', () => {
+                    delete state.lichTrucColFilters[colIdx];
+                    if (state.lichTrucColSort && state.lichTrucColSort.colIdx === colIdx) {
+                        state.lichTrucColSort = null;
+                    }
+                    rerenderPreserve(true);
+                    renderPopoverContent();
+                });
+            };
+
+            renderPopoverContent();
+            document.body.appendChild(popover);
+
+            // Position smartly near anchor button without overflowing viewport
+            const rect = anchorBtn.getBoundingClientRect();
+            const popW = Math.min(290, window.innerWidth - 20);
+            popover.style.width = `${popW}px`;
+            const popRect = popover.getBoundingClientRect();
+            let left = rect.left + (rect.width / 2) - (popW / 2);
+            left = Math.max(10, Math.min(left, window.innerWidth - popW - 10));
+            let top = rect.bottom + 6;
+            if (top + popRect.height > window.innerHeight - 10) {
+                top = Math.max(10, rect.top - popRect.height - 6);
+            }
+            popover.style.left = `${Math.round(left)}px`;
+            popover.style.top = `${Math.round(top)}px`;
+
+            state.lichTrucColFilterCloseHandler = (ev) => {
+                if (!popover.contains(ev.target) && !ev.target.closest?.('[data-lt-col-filter]')) {
+                    closeLichTrucColFilterPopover();
+                }
+            };
+            document.addEventListener('mousedown', state.lichTrucColFilterCloseHandler);
+        };
+
+        // Table interactive buttons: Hide column, Filter/Sort column, Hide row, Move row, Insert below/top
+        el.querySelectorAll('[data-lt-hide-col]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const colIdx = Number(b.getAttribute('data-lt-hide-col'));
+                if (!Number.isFinite(colIdx) || colIdx === 0) return;
+                if (!(state.lichTrucHiddenCols instanceof Set)) state.lichTrucHiddenCols = new Set();
+                state.lichTrucHiddenCols.add(colIdx);
+                rerenderPreserve(false);
+            });
+        });
+
+        el.querySelectorAll('[data-lt-col-filter]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const colIdx = Number(b.getAttribute('data-lt-col-filter'));
+                if (!Number.isFinite(colIdx)) return;
+                openColFilterPopover(colIdx, b);
+            });
+        });
+
+        el.querySelectorAll('[data-lt-hide-row]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const key = b.getAttribute('data-lt-hide-row');
+                if (!key) return;
+                if (!(state.lichTrucHiddenRows instanceof Set)) state.lichTrucHiddenRows = new Set();
+                state.lichTrucHiddenRows.add(key);
+                if (state.lichTrucMovingRowKey === key) state.lichTrucMovingRowKey = null;
+                rerenderPreserve(false);
+            });
+        });
+
+        el.querySelectorAll('[data-lt-move-row]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const key = b.getAttribute('data-lt-move-row');
+                if (!key) return;
+                state.lichTrucMovingRowKey = state.lichTrucMovingRowKey === key ? null : key;
+                rerenderPreserve(false);
+            });
+        });
+
+        el.querySelectorAll('[data-lt-insert-after]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const targetKey = b.getAttribute('data-lt-insert-after');
+                if (!targetKey) return;
+                applyRowMove(targetKey);
+            });
+        });
+
+        el.querySelectorAll('[data-lt-insert-top]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                applyRowMove('__TOP__');
+            });
+        });
+
+        document.getElementById('lt-move-to-top')?.addEventListener('click', () => applyRowMove('__TOP__'));
+        document.getElementById('lt-move-cancel')?.addEventListener('click', () => {
+            state.lichTrucMovingRowKey = null;
+            rerenderPreserve(false);
+        });
+
+        // Restoration status bar actions
+        el.querySelectorAll('[data-lt-unhide-col]').forEach((b) => {
+            b.addEventListener('click', () => {
+                const colIdx = Number(b.getAttribute('data-lt-unhide-col'));
+                state.lichTrucHiddenCols?.delete(colIdx);
+                rerenderPreserve(false);
+            });
+        });
+        document.getElementById('lt-unhide-all-rows')?.addEventListener('click', () => {
+            state.lichTrucHiddenRows = new Set();
+            rerenderPreserve(false);
+        });
+        el.querySelectorAll('[data-lt-clear-col-filter]').forEach((b) => {
+            b.addEventListener('click', () => {
+                const colIdx = Number(b.getAttribute('data-lt-clear-col-filter'));
+                delete state.lichTrucColFilters[colIdx];
+                rerenderPreserve(false);
+            });
+        });
+        document.getElementById('lt-clear-col-sort')?.addEventListener('click', () => {
+            state.lichTrucColSort = null;
+            rerenderPreserve(false);
+        });
+        document.getElementById('lt-reset-row-order')?.addEventListener('click', () => {
+            state.lichTrucCustomOrder = null;
+            rerenderPreserve(false);
+        });
+        const handleResetAllInteractions = () => {
+            resetLichTrucInteractions();
+            rerenderPreserve(false);
+        };
+        document.getElementById('lt-reset-all-interactions')?.addEventListener('click', handleResetAllInteractions);
+        document.getElementById('lt-empty-reset-btn')?.addEventListener('click', handleResetAllInteractions);
+
         document.getElementById('lt-sheet-select')?.addEventListener('change', (e) => {
             state.lichTrucSelected = e.target.value;
+            state.lichTrucChamCongSelected = null;
+            resetLichTrucInteractions();
             loadLichTrucData(false);
         });
+
+        el.querySelectorAll('[data-lt-mode]').forEach((b) => {
+            b.addEventListener('click', () => {
+                closeLichTrucColFilterPopover();
+                state.lichTrucMovingRowKey = null;
+                state.lichTrucMode = b.getAttribute('data-lt-mode') || 'schedule';
+                renderScheduleView(el);
+            });
+        });
+
+        document.getElementById('lt-identity-btn')?.addEventListener('click', openLichTrucIdentityModal);
+        document.getElementById('lt-assign-staff-btn')?.addEventListener('click', openAssignLichTrucStaffModal);
+
+        // Unified Search + Multi-select Dropdown Combobox handlers
+        const comboEl = document.getElementById('lt-staff-combo');
+        const ddEl = document.getElementById('lt-staff-dropdown');
+        const comboBoxEl = comboEl?.querySelector('.wt-lt-combo-box');
         const fInput = document.getElementById('lt-staff-filter');
+
+        const openStaffDropdown = () => {
+            state.lichTrucFilterPanelOpen = true;
+            ddEl?.classList.remove('hidden-el');
+            comboBoxEl?.classList.add('is-open');
+        };
+        const closeStaffDropdown = () => {
+            state.lichTrucFilterPanelOpen = false;
+            ddEl?.classList.add('hidden-el');
+            comboBoxEl?.classList.remove('is-open');
+        };
+
+        if (state.ltOutsideClickHandler) {
+            document.removeEventListener('mousedown', state.ltOutsideClickHandler);
+            state.ltOutsideClickHandler = null;
+        }
+        state.ltOutsideClickHandler = (e) => {
+            if (!state.lichTrucFilterPanelOpen) return;
+            const liveCombo = document.getElementById('lt-staff-combo');
+            if (liveCombo && !liveCombo.contains(e.target)) {
+                state.lichTrucFilterPanelOpen = false;
+                document.getElementById('lt-staff-dropdown')?.classList.add('hidden-el');
+                liveCombo.querySelector('.wt-lt-combo-box')?.classList.remove('is-open');
+            }
+        };
+        document.addEventListener('mousedown', state.ltOutsideClickHandler);
+
+        fInput?.addEventListener('focus', openStaffDropdown);
+        fInput?.addEventListener('click', openStaffDropdown);
+        fInput?.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                closeStaffDropdown();
+                fInput.blur();
+            }
+        });
         fInput?.addEventListener('input', () => {
             state.lichTrucStaffFilter = fInput.value;
+            state.lichTrucFilterPanelOpen = true;
             renderScheduleView(el);
             const r = document.getElementById('lt-staff-filter');
             if (r) { r.focus(); r.setSelectionRange(r.value.length, r.value.length); }
         });
-        document.getElementById('lt-refresh')?.addEventListener('click', () => loadLichTrucData(true));
+
+        document.getElementById('lt-staff-clear-q')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            state.lichTrucStaffFilter = '';
+            state.lichTrucFilterPanelOpen = true;
+            renderScheduleView(el);
+            document.getElementById('lt-staff-filter')?.focus();
+        });
+
+        document.getElementById('lt-staff-dd-toggle')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (state.lichTrucFilterPanelOpen) closeStaffDropdown();
+            else {
+                openStaffDropdown();
+                fInput?.focus();
+            }
+        });
+
+        const rerenderKeepDropdownScroll = () => {
+            const prevTop = document.getElementById('lt-staff-dd-list')?.scrollTop || 0;
+            state.lichTrucFilterPanelOpen = true;
+            renderScheduleView(el);
+            const nextList = document.getElementById('lt-staff-dd-list');
+            if (nextList) nextList.scrollTop = prevTop;
+        };
+
+        document.getElementById('lt-dd-all-staffs')?.addEventListener('change', (e) => {
+            state.lichTrucChamCongSelected = e.target.checked ? null : new Set();
+            rerenderKeepDropdownScroll();
+        });
+
+        const toggleOnlyMe = () => {
+            if (!myLichTrucKey) return;
+            const onlyMeActive = state.lichTrucChamCongSelected instanceof Set &&
+                state.lichTrucChamCongSelected.size === 1 &&
+                state.lichTrucChamCongSelected.has(myLichTrucKey);
+            state.lichTrucChamCongSelected = onlyMeActive ? null : new Set([myLichTrucKey]);
+            renderScheduleView(el);
+        };
+        document.getElementById('lt-dd-only-me')?.addEventListener('click', toggleOnlyMe);
+        document.getElementById('lt-cc-only-me')?.addEventListener('click', toggleOnlyMe);
+
+        el.querySelectorAll('[data-lt-staff-key]').forEach((cb) => {
+            cb.addEventListener('change', () => {
+                const key = cb.getAttribute('data-lt-staff-key');
+                const nextSet = state.lichTrucChamCongSelected instanceof Set
+                    ? new Set(state.lichTrucChamCongSelected)
+                    : new Set(allStaffItems.map((s) => s.key));
+                if (cb.checked) nextSet.add(key);
+                else nextSet.delete(key);
+                state.lichTrucChamCongSelected = nextSet.size === totalStaffCount ? null : nextSet;
+                rerenderKeepDropdownScroll();
+            });
+        });
+
+        document.getElementById('lt-refresh')?.addEventListener('click', () => {
+            resetLichTrucInteractions();
+            loadLichTrucData(true);
+        });
         document.getElementById('lt-copy-rows')?.addEventListener('click', () => {
+            if (isChamCongMode) {
+                if (visibleChamCongEntries.length === 0) {
+                    toast('Không có dòng chấm công nào đang hiển thị để copy.', 'warning');
+                    return;
+                }
+                // Copy ONLY body rows with =DATE(yyyy,m,d) formula in column 5 for direct Google Sheet paste
+                const text = visibleChamCongEntries
+                    .map((item) => [
+                        item.code,
+                        item.name,
+                        item.department,
+                        item.title,
+                        item.dateFormula,
+                        item.startTime,
+                        item.endTime,
+                        item.hours
+                    ].join('\t'))
+                    .join('\n') + '\n';
+                copyText(text, `Đã copy ${visibleChamCongEntries.length} dòng chấm công (định dạng =DATE cho Google Sheet)!`);
+                return;
+            }
             const cleanedBody = bodyRows.map((r) => visibleColIndices.map((idx) => cleanCell(r[idx] ?? '').replace(/\n/g, ' ')));
             const cleanedHeader = headerRow.map((h) => String(h ?? '').replace(/\n/g, ' '));
             const text = [cleanedHeader, ...cleanedBody].map((r) => r.join('\t')).join('\n');
@@ -7943,43 +10770,199 @@
     }
 
     // ========================================================================
-    // VIEW 9: SETTINGS (APPEARANCE & BROWSER PERMISSIONS)
+    // VIEW 9: SETTINGS (APPEARANCE, CUSTOM THEME STUDIO, ZOOM & PERMISSIONS)
     // ========================================================================
 
     function renderSettingsView(el) {
         const curMode = global.WebToolTheme.getMode();
         const curAccent = global.WebToolTheme.getAccent();
-        const curCompact = global.WebToolTheme.getCompact();
+        const savedThemes = global.WebToolTheme.getSavedThemes();
+        const activePresetId = global.WebToolTheme.getActivePresetId();
+        const curUiZoom = global.WebToolTheme.getUiZoom();
+        const curFontScale = global.WebToolTheme.getFontScale();
+
+        // Draft colors & zoom for live preview before saving
+        const draftColors = Object.assign({}, global.WebToolTheme.getCustomColors());
+        let draftUiZoom = curUiZoom;
+        let draftFontScale = curFontScale;
+
+        const COLOR_FIELDS = [
+            { key: 'bg', label: 'Màu nền trang' },
+            { key: 'surface', label: 'Màu nền khung / thẻ' },
+            { key: 'text', label: 'Màu chữ chính' },
+            { key: 'border', label: 'Màu viền' },
+            { key: 'primaryBg', label: 'Màu nút bấm chính' },
+            { key: 'primaryText', label: 'Màu chữ nút chính' },
+            { key: 'secondaryBg', label: 'Màu nút bấm phụ' },
+            { key: 'secondaryText', label: 'Màu chữ nút phụ' }
+        ];
+
+        const buildPreviewStyle = (colors, zPct, fPct) => {
+            const v = global.WebToolTheme.computeCssVarMapFromColors(colors);
+            return [
+                `--pv-bg:${v['--wt-bg']}`,
+                `--pv-surface:${v['--wt-bg-elevated']}`,
+                `--pv-subtle:${v['--wt-bg-subtle']}`,
+                `--pv-border:${v['--wt-border']}`,
+                `--pv-text:${v['--wt-text']}`,
+                `--pv-text-muted:${v['--wt-text-muted']}`,
+                `--pv-primary-bg:${v['--wt-btn-primary-bg']}`,
+                `--pv-primary-text:${v['--wt-btn-primary-text']}`,
+                `--pv-secondary-bg:${v['--wt-btn-secondary-bg']}`,
+                `--pv-secondary-text:${v['--wt-btn-secondary-text']}`,
+                `--pv-accent-soft:${v['--wt-accent-soft']}`,
+                `--pv-zoom:${zPct / 100}`,
+                `--pv-font:${fPct / 100}`
+            ].join(';');
+        };
 
         el.innerHTML = `
-            <div class="wt-grid-2">
-                <!-- Personalization -->
+            <div class="wt-stack-lg">
+                <!-- Personalization & Theme Studio -->
                 <section class="wt-card wt-stack-md">
-                    <h3 class="wt-card-title">🎨 Giao diện &amp; Cá nhân hóa</h3>
+                    <div class="wt-row-between" style="flex-wrap:wrap;gap:10px;">
+                        <h3 class="wt-card-title">🎨 Giao diện &amp; Cá nhân hóa</h3>
+                        <span style="font-size:12px;color:var(--wt-text-muted);">Chỉnh màu trực tiếp bên trái và xem thử ngay bên phải trước khi bấm Lưu.</span>
+                    </div>
 
-                    <div>
-                        <div style="font-size:13px;font-weight:700;margin-bottom:8px;">Chế độ hiển thị (Theme)</div>
-                        <div class="wt-row">
-                            <button type="button" class="wt-btn ${curMode === 'system' ? 'wt-btn-primary' : ''}" data-pref-theme="system">🖥 Theo hệ thống</button>
-                            <button type="button" class="wt-btn ${curMode === 'light' ? 'wt-btn-primary' : ''}" data-pref-theme="light">☀️ Chế độ Sáng</button>
-                            <button type="button" class="wt-btn ${curMode === 'dark' ? 'wt-btn-primary' : ''}" data-pref-theme="dark">🌙 Chế độ Tối</button>
+                    <div class="wt-row-between" style="flex-wrap:wrap;gap:14px;">
+                        <div>
+                            <div style="font-size:12.5px;font-weight:700;margin-bottom:7px;">Chế độ hiển thị (Theme)</div>
+                            <div class="wt-row" style="flex-wrap:wrap;gap:6px;">
+                                <button type="button" class="wt-btn wt-btn-sm ${curMode === 'system' ? 'wt-btn-primary' : ''}" data-pref-theme="system">🖥 Theo hệ thống</button>
+                                <button type="button" class="wt-btn wt-btn-sm ${curMode === 'light' ? 'wt-btn-primary' : ''}" data-pref-theme="light">☀️ Sáng</button>
+                                <button type="button" class="wt-btn wt-btn-sm ${curMode === 'dark' ? 'wt-btn-primary' : ''}" data-pref-theme="dark">🌙 Tối</button>
+                                <button type="button" class="wt-btn wt-btn-sm ${curMode === 'custom' && !activePresetId ? 'wt-btn-primary' : ''}" data-pref-theme="custom">🎨 Tự chỉnh</button>
+                            </div>
+                        </div>
+                        <div>
+                            <div style="font-size:12.5px;font-weight:700;margin-bottom:7px;">Màu chủ đạo nhanh (Sáng / Tối)</div>
+                            <div class="wt-swatch-grid">
+                                ${ACCENT_META.map((a) => `
+                                    <button type="button" class="wt-swatch ${curMode !== 'custom' && curAccent === a.id ? 'active' : ''}" style="background:${a.color};" data-pref-accent="${a.id}" title="${a.label}"></button>
+                                `).join('')}
+                            </div>
                         </div>
                     </div>
 
-                    <div>
-                        <div style="font-size:13px;font-weight:700;margin-bottom:8px;">Màu sắc chủ đạo (Accent)</div>
-                        <div class="wt-swatch-grid">
-                            ${ACCENT_META.map((a) => `
-                                <button type="button" class="wt-swatch ${curAccent === a.id ? 'active' : ''}" style="background:${a.color};" data-pref-accent="${a.id}" title="${a.label}"></button>
-                            `).join('')}
-                        </div>
+                    <!-- Saved Personal Modes -->
+                    <div style="padding-top:8px;border-top:1px dashed var(--wt-border);">
+                        <div style="font-size:12.5px;font-weight:700;margin-bottom:7px;">⭐ Chế độ riêng đã lưu của bạn (${savedThemes.length})</div>
+                        ${savedThemes.length === 0
+                            ? `<div style="font-size:12px;color:var(--wt-text-muted);">Chưa có chế độ riêng nào. Hãy chọn màu sắc &amp; thu phóng bên dưới rồi bấm <b>⭐ Lưu chế độ riêng</b>.</div>`
+                            : `<div class="wt-saved-themes-list">
+                                    ${savedThemes.map((preset) => `
+                                        <div class="wt-saved-theme-chip ${curMode === 'custom' && activePresetId === preset.id ? 'active' : ''}" data-apply-preset="${esc(preset.id)}" title="Áp dụng chế độ '${esc(preset.name)}' (Zoom ${preset.uiZoom}% • Chữ ${preset.fontScale}%)">
+                                            <span class="wt-saved-theme-dots">
+                                                <span class="wt-saved-theme-dot" style="background:${esc(preset.colors.bg)};"></span>
+                                                <span class="wt-saved-theme-dot" style="background:${esc(preset.colors.surface)};"></span>
+                                                <span class="wt-saved-theme-dot" style="background:${esc(preset.colors.primaryBg)};"></span>
+                                            </span>
+                                            <span>${esc(preset.name)}</span>
+                                            <button type="button" class="wt-saved-theme-del" data-del-preset="${esc(preset.id)}" title="Xóa chế độ này">✕</button>
+                                        </div>
+                                    `).join('')}
+                               </div>`}
                     </div>
 
-                    <div>
-                        <label class="wt-row" style="cursor:pointer;font-weight:600;">
-                            <input id="pref-compact-toggle" type="checkbox" ${curCompact ? 'checked' : ''}>
-                            <span>Chế độ gọn (Compact Mode — hiển thị nhiều nội dung hơn trên màn hình)</span>
-                        </label>
+                    <!-- 2-Column Customizer + Live Preview -->
+                    <div class="wt-theme-studio" style="padding-top:10px;border-top:1px solid var(--wt-border);">
+                        <!-- Left: Pickers + Dual Zoom -->
+                        <div class="wt-stack-md">
+                            <div class="wt-row-between" style="flex-wrap:wrap;gap:6px;">
+                                <span style="font-size:13px;font-weight:700;">🖌 Tuỳ chỉnh màu sắc chi tiết</span>
+                                <div class="wt-row" style="gap:6px;">
+                                    <button type="button" class="wt-btn wt-btn-sm" id="pref-seed-dark" style="padding:3px 9px;font-size:11.5px;">🌙 Lấy nền Tối</button>
+                                    <button type="button" class="wt-btn wt-btn-sm" id="pref-seed-light" style="padding:3px 9px;font-size:11.5px;">☀️ Lấy nền Sáng</button>
+                                </div>
+                            </div>
+
+                            <div class="wt-color-grid">
+                                ${COLOR_FIELDS.map((f) => `
+                                    <label class="wt-color-field">
+                                        <span class="wt-color-field-label">
+                                            <span>${esc(f.label)}</span>
+                                            <code id="pref-hex-${f.key}">${esc(draftColors[f.key])}</code>
+                                        </span>
+                                        <input type="color" class="wt-color-picker" data-custom-color="${f.key}" value="${esc(draftColors[f.key])}">
+                                    </label>
+                                `).join('')}
+                            </div>
+
+                            <!-- Dual Zoom: Whole UI + Font Size -->
+                            <div class="wt-zoom-grid">
+                                <div class="wt-zoom-box">
+                                    <div class="wt-zoom-head">
+                                        <span style="font-size:12.5px;font-weight:700;">🔍 Thu phóng toàn bộ</span>
+                                        <button type="button" id="pref-uizoom-reset" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11.5px;" title="Đặt lại 100%">
+                                            <span id="pref-uizoom-val">${draftUiZoom}%</span>
+                                        </button>
+                                    </div>
+                                    <div class="wt-zoom-controls">
+                                        <button type="button" id="pref-uizoom-out" class="wt-btn wt-btn-sm" style="width:32px;padding:4px 0;" title="Thu nhỏ toàn bộ (−5%)">−</button>
+                                        <input type="range" id="pref-uizoom-range" min="75" max="125" step="5" value="${draftUiZoom}">
+                                        <button type="button" id="pref-uizoom-in" class="wt-btn wt-btn-sm" style="width:32px;padding:4px 0;" title="Phóng to toàn bộ (+5%)">+</button>
+                                    </div>
+                                </div>
+
+                                <div class="wt-zoom-box">
+                                    <div class="wt-zoom-head">
+                                        <span style="font-size:12.5px;font-weight:700;">🔤 Cỡ chữ (Font Size)</span>
+                                        <button type="button" id="pref-font-reset" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11.5px;" title="Đặt lại 100%">
+                                            <span id="pref-font-val">${draftFontScale}%</span>
+                                        </button>
+                                    </div>
+                                    <div class="wt-zoom-controls">
+                                        <button type="button" id="pref-font-out" class="wt-btn wt-btn-sm" style="width:34px;padding:4px 0;" title="Thu nhỏ chữ (−5%)">A−</button>
+                                        <input type="range" id="pref-font-range" min="80" max="130" step="5" value="${draftFontScale}">
+                                        <button type="button" id="pref-font-in" class="wt-btn wt-btn-sm" style="width:34px;padding:4px 0;" title="Phóng to chữ (+5%)">A+</button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Save / Apply / Save Personal Preset -->
+                            <div class="wt-row" style="gap:8px;flex-wrap:wrap;padding-top:4px;">
+                                <button type="button" id="pref-save-custom" class="wt-btn wt-btn-primary" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu &amp; Áp dụng</button>
+                                <button type="button" id="pref-reset-all" class="wt-btn" ${isViewingAs() ? 'disabled' : ''}>↩ Đặt lại mặc định</button>
+                            </div>
+
+                            <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                                <input type="text" id="pref-preset-name" class="wt-input" style="flex:1;min-width:170px;" maxlength="40" placeholder="Đặt tên chế độ riêng (VD: Mắt dịu, Tối xanh)...">
+                                <button type="button" id="pref-save-preset" class="wt-btn wt-btn-sm" style="height:38px;" ${isViewingAs() ? 'disabled' : ''}>⭐ Lưu chế độ riêng</button>
+                            </div>
+                        </div>
+
+                        <!-- Right: Live Interactive Preview -->
+                        <div class="wt-stack-md" style="gap:8px;">
+                            <div class="wt-row-between">
+                                <span style="font-size:13px;font-weight:700;">👁 Xem trước (Review)</span>
+                                <span id="pref-pv-scale-tag" style="font-size:11px;color:var(--wt-text-muted);">Toàn bộ: ${draftUiZoom}% • Chữ: ${draftFontScale}%</span>
+                            </div>
+                            <div id="pref-theme-preview" class="wt-theme-preview-shell" style="${buildPreviewStyle(draftColors, draftUiZoom, draftFontScale)}">
+                                <div class="wt-theme-preview-inner">
+                                    <div class="wt-pv-topbar">
+                                        <span style="font-weight:800;font-size:calc(12.5px * var(--pv-font, 1));">Web-Tools 4.0</span>
+                                        <span class="wt-pv-pill">${esc(state.user?.role || 'Admin')}</span>
+                                    </div>
+                                    <div class="wt-pv-card">
+                                        <div class="wt-pv-title">Tiêu đề khung nội dung</div>
+                                        <div class="wt-pv-desc">Đây là giao diện xem thử màu nền, màu chữ, khung thẻ, cỡ chữ và nút bấm trước khi bạn lưu.</div>
+                                        <input type="text" class="wt-pv-input" value="Ví dụ ô tìm kiếm hoặc nhập dữ liệu..." readonly>
+                                        <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                                            <button type="button" class="wt-pv-btn-primary">💾 Nút bấm chính</button>
+                                            <button type="button" class="wt-pv-btn-secondary">Nút bấm phụ</button>
+                                        </div>
+                                    </div>
+                                    <div class="wt-pv-card" style="padding:9px 11px;gap:5px;">
+                                        <div style="display:flex;justify-content:space-between;font-weight:700;font-size:calc(12px * var(--pv-font, 1));">
+                                            <span>Thành viên mẫu</span>
+                                            <span class="wt-pv-pill">Đang mở</span>
+                                        </div>
+                                        <div class="wt-pv-desc">Màu chữ phụ &amp; đường viền sẽ tự động cân chỉnh theo bộ màu bạn chọn.</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </section>
 
@@ -7996,11 +10979,34 @@
             </div>
         `;
 
+        const updatePreviewLive = () => {
+            const pv = document.getElementById('pref-theme-preview');
+            if (pv) pv.setAttribute('style', buildPreviewStyle(draftColors, draftUiZoom, draftFontScale));
+            const tag = document.getElementById('pref-pv-scale-tag');
+            if (tag) tag.textContent = `Toàn bộ: ${draftUiZoom}% • Chữ: ${draftFontScale}%`;
+            const zVal = document.getElementById('pref-uizoom-val');
+            if (zVal) zVal.textContent = `${draftUiZoom}%`;
+            const zRange = document.getElementById('pref-uizoom-range');
+            if (zRange) zRange.value = String(draftUiZoom);
+            const fVal = document.getElementById('pref-font-val');
+            if (fVal) fVal.textContent = `${draftFontScale}%`;
+            const fRange = document.getElementById('pref-font-range');
+            if (fRange) fRange.value = String(draftFontScale);
+            COLOR_FIELDS.forEach((f) => {
+                const hexEl = document.getElementById(`pref-hex-${f.key}`);
+                if (hexEl) hexEl.textContent = draftColors[f.key];
+                const inp = el.querySelector(`[data-custom-color="${f.key}"]`);
+                if (inp && inp.value.toLowerCase() !== draftColors[f.key].toLowerCase()) {
+                    inp.value = draftColors[f.key];
+                }
+            });
+        };
+
         el.querySelectorAll('[data-pref-theme]').forEach((b) => {
             b.addEventListener('click', () => {
                 const mode = b.getAttribute('data-pref-theme');
                 global.WebToolTheme.setMode(mode);
-                global.WebToolAPI.updateUiPreferences({ theme: mode });
+                global.WebToolAPI.updateUiPreferences({ theme: mode, activePresetId: '' });
                 syncAppThemeButtons();
                 renderSettingsView(el);
             });
@@ -8010,14 +11016,169 @@
             b.addEventListener('click', () => {
                 const accent = b.getAttribute('data-pref-accent');
                 global.WebToolTheme.setAccent(accent);
-                global.WebToolAPI.updateUiPreferences({ accent });
+                global.WebToolAPI.updateUiPreferences({ accent, theme: global.WebToolTheme.getMode(), activePresetId: '' });
                 renderSettingsView(el);
             });
         });
 
-        document.getElementById('pref-compact-toggle')?.addEventListener('change', (e) => {
-            global.WebToolTheme.setCompact(e.target.checked);
-            global.WebToolAPI.updateUiPreferences({ compact: e.target.checked });
+        el.querySelectorAll('[data-custom-color]').forEach((inp) => {
+            inp.addEventListener('input', () => {
+                const key = inp.getAttribute('data-custom-color');
+                if (key) {
+                    draftColors[key] = inp.value.toLowerCase();
+                    updatePreviewLive();
+                }
+            });
+        });
+
+        document.getElementById('pref-seed-dark')?.addEventListener('click', () => {
+            Object.assign(draftColors, global.WebToolTheme.getDefaultColors('dark'));
+            updatePreviewLive();
+        });
+        document.getElementById('pref-seed-light')?.addEventListener('click', () => {
+            Object.assign(draftColors, global.WebToolTheme.getDefaultColors('light'));
+            updatePreviewLive();
+        });
+
+        // Live Page Zoom controls (applies immediately + previews + syncs)
+        const applyUiZoomChange = (nextPct) => {
+            draftUiZoom = global.WebToolTheme.setUiZoom(nextPct);
+            updatePreviewLive();
+            global.WebToolAPI.updateUiPreferences({ uiZoom: draftUiZoom });
+        };
+        document.getElementById('pref-uizoom-out')?.addEventListener('click', () => applyUiZoomChange(draftUiZoom - 5));
+        document.getElementById('pref-uizoom-in')?.addEventListener('click', () => applyUiZoomChange(draftUiZoom + 5));
+        document.getElementById('pref-uizoom-reset')?.addEventListener('click', () => applyUiZoomChange(100));
+        document.getElementById('pref-uizoom-range')?.addEventListener('input', (e) => applyUiZoomChange(Number(e.target.value)));
+
+        // Live Font Size Zoom controls (applies immediately + previews + syncs)
+        const applyFontScaleChange = (nextPct) => {
+            draftFontScale = global.WebToolTheme.setFontScale(nextPct);
+            updatePreviewLive();
+            global.WebToolAPI.updateUiPreferences({ fontScale: draftFontScale });
+        };
+        document.getElementById('pref-font-out')?.addEventListener('click', () => applyFontScaleChange(draftFontScale - 5));
+        document.getElementById('pref-font-in')?.addEventListener('click', () => applyFontScaleChange(draftFontScale + 5));
+        document.getElementById('pref-font-reset')?.addEventListener('click', () => applyFontScaleChange(100));
+        document.getElementById('pref-font-range')?.addEventListener('input', (e) => applyFontScaleChange(Number(e.target.value)));
+
+        // Save & Apply custom theme
+        document.getElementById('pref-save-custom')?.addEventListener('click', async () => {
+            try {
+                const saved = global.WebToolTheme.setCustomColors(draftColors, { activate: true, presetId: '' });
+                global.WebToolTheme.setUiZoom(draftUiZoom);
+                global.WebToolTheme.setFontScale(draftFontScale);
+                await global.WebToolAPI.updateUiPreferences({
+                    theme: 'custom',
+                    customColors: saved,
+                    activePresetId: '',
+                    uiZoom: draftUiZoom,
+                    fontScale: draftFontScale
+                });
+                syncAppThemeButtons();
+                toast('Đã lưu & áp dụng giao diện tuỳ chỉnh!', 'success');
+                renderSettingsView(el);
+            } catch (err) { toast(err.message || 'Không thể lưu giao diện.', 'error'); }
+        });
+
+        // Save as named Personal Mode preset
+        document.getElementById('pref-save-preset')?.addEventListener('click', async () => {
+            const nameInput = document.getElementById('pref-preset-name');
+            const name = String(nameInput?.value || '').trim();
+            if (!name) {
+                toast('Vui lòng nhập tên cho chế độ riêng của bạn.', 'warning');
+                nameInput?.focus();
+                return;
+            }
+            try {
+                const existingList = global.WebToolTheme.getSavedThemes();
+                const id = 'preset_' + Date.now().toString(36);
+                const newPreset = {
+                    id,
+                    name,
+                    colors: global.WebToolTheme.normalizeCustomColors(draftColors),
+                    uiZoom: draftUiZoom,
+                    fontScale: draftFontScale
+                };
+                const nextList = [...existingList.filter((x) => x.name.toLowerCase() !== name.toLowerCase()), newPreset];
+                const cleanedList = global.WebToolTheme.setSavedThemes(nextList);
+                global.WebToolTheme.setCustomColors(newPreset.colors, { activate: true, presetId: id });
+                global.WebToolTheme.setUiZoom(draftUiZoom);
+                global.WebToolTheme.setFontScale(draftFontScale);
+                await global.WebToolAPI.updateUiPreferences({
+                    theme: 'custom',
+                    customColors: newPreset.colors,
+                    savedThemes: cleanedList,
+                    activePresetId: id,
+                    uiZoom: draftUiZoom,
+                    fontScale: draftFontScale
+                });
+                syncAppThemeButtons();
+                toast(`Đã lưu chế độ riêng "${name}"!`, 'success');
+                renderSettingsView(el);
+            } catch (err) { toast(err.message || 'Không thể lưu chế độ riêng.', 'error'); }
+        });
+
+        // Apply or delete Saved Personal Presets
+        el.querySelectorAll('[data-apply-preset]').forEach((chip) => {
+            chip.addEventListener('click', async (e) => {
+                if (e.target.closest('[data-del-preset]')) return;
+                const pid = chip.getAttribute('data-apply-preset');
+                const preset = savedThemes.find((x) => x.id === pid);
+                if (!preset) return;
+                global.WebToolTheme.setCustomColors(preset.colors, { activate: true, presetId: preset.id });
+                global.WebToolTheme.setUiZoom(preset.uiZoom);
+                global.WebToolTheme.setFontScale(preset.fontScale);
+                await global.WebToolAPI.updateUiPreferences({
+                    theme: 'custom',
+                    customColors: preset.colors,
+                    activePresetId: preset.id,
+                    uiZoom: preset.uiZoom,
+                    fontScale: preset.fontScale
+                });
+                syncAppThemeButtons();
+                toast(`Đã chuyển sang chế độ "${preset.name}"!`, 'success');
+                renderSettingsView(el);
+            });
+        });
+
+        el.querySelectorAll('[data-del-preset]').forEach((btn) => {
+            btn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                const pid = btn.getAttribute('data-del-preset');
+                const target = savedThemes.find((x) => x.id === pid);
+                if (!target) return;
+                const ok = await openConfirmDialog({
+                    title: 'Xóa chế độ riêng',
+                    message: `Xóa chế độ giao diện "${target.name}" khỏi danh sách đã lưu?`,
+                    confirmText: 'Xóa',
+                    variant: 'danger'
+                });
+                if (!ok) return;
+                const nextList = global.WebToolTheme.setSavedThemes(savedThemes.filter((x) => x.id !== pid));
+                const nextActive = activePresetId === pid ? '' : activePresetId;
+                await global.WebToolAPI.updateUiPreferences({ savedThemes: nextList, activePresetId: nextActive });
+                toast(`Đã xóa chế độ "${target.name}".`, 'success');
+                renderSettingsView(el);
+            });
+        });
+
+        // Reset defaults
+        document.getElementById('pref-reset-all')?.addEventListener('click', async () => {
+            global.WebToolTheme.setMode('system');
+            global.WebToolTheme.setAccent('indigo');
+            global.WebToolTheme.setUiZoom(100);
+            global.WebToolTheme.setFontScale(100);
+            await global.WebToolAPI.updateUiPreferences({
+                theme: 'system',
+                accent: 'indigo',
+                activePresetId: '',
+                uiZoom: 100,
+                fontScale: 100
+            });
+            syncAppThemeButtons();
+            toast('Đã đặt lại giao diện & thu phóng về mặc định!', 'success');
+            renderSettingsView(el);
         });
 
         document.getElementById('perm-clipboard-btn')?.addEventListener('click', async () => {
@@ -8044,8 +11205,9 @@
         const u = state.user;
         const prefs = u.ui_preferences || {};
         const curOnboard = getMyOnboardIdentity();
+        const curLichTrucName = getMyLichTrucStaffName();
         const resources = state.onboardResources || [];
-        const resourceIds = new Set(resources.map((r) => String(r.id)));
+        const lichTrucNames = getLichTrucStaffNames();
         const timing = global.WebToolAPI.getSessionTiming();
         const loginDateStr = formatDateVN(timing.loginAt);
         const logoutDateStr = formatDateVN(timing.expiresAt);
@@ -8060,6 +11222,21 @@
                 ${missingSavedOpt}
                 ${(resList || []).map((r) => `
                     <option value="${esc(r.id)}" data-name="${esc(r.title)}" ${String(r.id) === selectedId ? 'selected' : ''}>${esc(r.title)}</option>
+                `).join('')}
+            `;
+        };
+
+        const buildLichTrucOptionsHtml = (namesList, selectedName) => {
+            const selKey = String(selectedName || '').trim().toLowerCase();
+            const hasExact = selKey && (namesList || []).some((n) => n.toLowerCase() === selKey);
+            const missingSavedOpt = selectedName && !hasExact
+                ? `<option value="${esc(selectedName)}" selected>${esc(selectedName)}</option>`
+                : '';
+            return `
+                <option value="">— Chưa gán —</option>
+                ${missingSavedOpt}
+                ${(namesList || []).map((n) => `
+                    <option value="${esc(n)}" ${n.toLowerCase() === selKey ? 'selected' : ''}>${esc(n)}</option>
                 `).join('')}
             `;
         };
@@ -8099,7 +11276,9 @@
                             </div>
                         </div>
                         <div>
-                            <label for="pf-onboard-staff" style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Nhân viên trên Lịch Onboard</label>
+                            <label for="pf-onboard-staff" style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">
+                                Nhân viên trên Lịch Onboard <span style="font-weight:500;color:var(--wt-text-muted);">(không bắt buộc)</span>
+                            </label>
                             <div class="wt-row" style="gap:6px;">
                                 <select id="pf-onboard-staff" class="wt-select" style="flex:1;" ${isViewingAs() ? 'disabled' : ''}>
                                     ${buildOnboardStaffOptionsHtml(resources, curOnboard.staffId, curOnboard.staffName)}
@@ -8111,7 +11290,31 @@
                                     ? 'Đang tải danh sách nhân viên từ Lịch Onboard...'
                                     : (curOnboard.staffId
                                         ? `✓ Đang liên kết với cột "${esc(curOnboard.staffName || curOnboard.staffId)}" để nhận nhắc lịch hẹn cá nhân.`
-                                        : 'Chọn đúng tên của bạn trên Lịch Onboard để tự động nhận thông báo lịch hẹn cá nhân.')}
+                                        : 'Chưa chọn — bạn có thể để trống nếu chưa có tên trên Lịch Onboard.')}
+                            </div>
+                            <div style="font-size:11.5px;color:var(--wt-text-muted);margin-top:4px;line-height:1.45;">
+                                💡 <em>Nếu chưa thấy tên của bạn trong danh sách tức là bạn là nhân viên mới, bạn cứ để trống. Khi nào có tên trên Lịch Onboard rồi thì nhớ chọn vào để chúng tôi nhắc hẹn cho bạn nhé.</em>
+                            </div>
+                        </div>
+                        <div>
+                            <label for="pf-lichtruc-staff" style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">
+                                Nhân viên trên Lịch trực <span style="font-weight:500;color:var(--wt-text-muted);">(không bắt buộc)</span>
+                            </label>
+                            <div class="wt-row" style="gap:6px;">
+                                <select id="pf-lichtruc-staff" class="wt-select" style="flex:1;" ${isViewingAs() ? 'disabled' : ''}>
+                                    ${buildLichTrucOptionsHtml(lichTrucNames, curLichTrucName)}
+                                </select>
+                                <button type="button" id="pf-lichtruc-reload" class="wt-btn wt-btn-sm" title="Tải lại danh sách nhân viên Lịch trực" ${isViewingAs() ? 'disabled' : ''}>🔄</button>
+                            </div>
+                            <div id="pf-lichtruc-hint" style="font-size:11.5px;color:var(--wt-text-muted);margin-top:4px;">
+                                ${lichTrucNames.length === 0
+                                    ? 'Đang tải danh sách nhân viên từ Lịch trực...'
+                                    : (curLichTrucName
+                                        ? `✓ Đang liên kết với dòng "${esc(curLichTrucName)}" trên Lịch trực.`
+                                        : 'Chưa chọn — bạn có thể để trống nếu chưa có tên trên Lịch trực.')}
+                            </div>
+                            <div style="font-size:11.5px;color:var(--wt-text-muted);margin-top:4px;line-height:1.45;">
+                                💡 <em>Nếu chưa thấy tên của bạn trong danh sách tức là bạn là nhân viên mới, bạn cứ để trống. Khi nào có tên trên Lịch trực rồi thì nhớ chọn vào để ghim lịch trực &amp; chấm công nhanh nhé.</em>
                             </div>
                         </div>
                         <button type="submit" class="wt-btn wt-btn-primary" ${isViewingAs() ? 'disabled title="Đang ở chế độ xem tài khoản khác"' : ''}>💾 ${isViewingAs() ? 'Chế độ chỉ xem' : 'Lưu hồ sơ'}</button>
@@ -8184,7 +11387,7 @@
                         const label = opt ? (opt.getAttribute('data-name') || opt.textContent || prevSelected) : prevSelected;
                         liveHint.textContent = `✓ Đang liên kết với cột "${label}" để nhận nhắc lịch hẹn cá nhân.`;
                     } else {
-                        liveHint.textContent = 'Chọn đúng tên của bạn trên Lịch Onboard để tự động nhận thông báo lịch hẹn cá nhân.';
+                        liveHint.textContent = 'Chưa chọn — bạn có thể để trống nếu chưa có tên trên Lịch Onboard.';
                     }
                 }
             } catch (_) {
@@ -8202,6 +11405,47 @@
             refreshProfileOnboardSelect(true);
         });
 
+        const refreshProfileLichTrucSelect = async (forceReload = false) => {
+            const sel = document.getElementById('pf-lichtruc-staff');
+            const hint = document.getElementById('pf-lichtruc-hint');
+            const rBtn = document.getElementById('pf-lichtruc-reload');
+            if (!sel) return;
+            const prevSelected = sel.value || curLichTrucName;
+            if (rBtn) rBtn.disabled = true;
+            if (hint && forceReload) hint.textContent = 'Đang tải danh sách nhân viên từ Lịch trực...';
+            try {
+                await loadLichTrucData(forceReload || state.lichTrucSheets.length === 0);
+                if (state.activeView !== 'profile') return;
+                const liveSel = document.getElementById('pf-lichtruc-staff');
+                const liveHint = document.getElementById('pf-lichtruc-hint');
+                const freshNames = getLichTrucStaffNames();
+                if (liveSel) {
+                    liveSel.innerHTML = buildLichTrucOptionsHtml(freshNames, prevSelected);
+                }
+                if (liveHint) {
+                    if (freshNames.length === 0) {
+                        liveHint.textContent = 'Chưa tải được danh sách nhân viên Lịch trực. Bấm 🔄 để thử lại.';
+                    } else if (prevSelected) {
+                        liveHint.textContent = `✓ Đang liên kết với dòng "${prevSelected}" trên Lịch trực.`;
+                    } else {
+                        liveHint.textContent = 'Chưa chọn — bạn có thể để trống nếu chưa có tên trên Lịch trực.';
+                    }
+                }
+            } catch (_) {
+                if (hint) hint.textContent = 'Không thể tải danh sách nhân viên Lịch trực. Bấm 🔄 để thử lại.';
+            } finally {
+                if (rBtn && !isViewingAs()) rBtn.disabled = false;
+            }
+        };
+
+        if (lichTrucNames.length === 0) {
+            refreshProfileLichTrucSelect(false);
+        }
+
+        document.getElementById('pf-lichtruc-reload')?.addEventListener('click', () => {
+            refreshProfileLichTrucSelect(true);
+        });
+
         document.getElementById('wt-profile-form')?.addEventListener('submit', async (e) => {
             e.preventDefault();
             try {
@@ -8215,6 +11459,9 @@
                     : '';
                 const onboardChanged = onboardStaffId !== curOnboard.staffId || onboardStaffName !== curOnboard.staffName;
 
+                const ltSel = document.getElementById('pf-lichtruc-staff');
+                const lichTrucStaffName = ltSel ? String(ltSel.value || '').trim() : curLichTrucName;
+
                 const updated = await global.WebToolAPI.updateOwnProfile({
                     nickname: document.getElementById('pf-nickname').value,
                     full_name: document.getElementById('pf-fullname').value,
@@ -8224,7 +11471,8 @@
                     smsNameVn,
                     smsNameEn,
                     onboardStaffId,
-                    onboardStaffName
+                    onboardStaffName,
+                    lichTrucStaffName
                 });
                 updated.ui_preferences = mergedPrefs;
                 state.user = updated;
@@ -8316,7 +11564,7 @@
             if (hb && hb.ip) state.myPublicIp = hb.ip;
         }).catch(() => {});
 
-        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users, sessions, ipWl, logoutRules, guestPwd] = await Promise.all([
+        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users, sessions, ipWl, logoutRules, guestPwd, onboardFetchCfg] = await Promise.all([
             global.WebToolAPI.initMainInterface(),
             global.WebToolAPI.getMoreDocuments(),
             global.WebToolAPI.getDocumentTags(),
@@ -8329,7 +11577,8 @@
             isManagerOrAdmin() ? global.WebToolAPI.listUserSessions().catch(() => []) : Promise.resolve([]),
             isManagerOrAdmin() ? global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] })) : Promise.resolve({ enabled: false, ips: [] }),
             global.WebToolAPI.getForceLogoutRules().catch(() => ({ devices: {}, users: {} })),
-            isManagerOrAdmin() ? global.WebToolAPI.getGuestPassword().catch(() => '') : Promise.resolve('')
+            isManagerOrAdmin() ? global.WebToolAPI.getGuestPassword().catch(() => '') : Promise.resolve(''),
+            global.WebToolAPI.getOnboardFetchConfig().catch(() => ({ intervalSeconds: 60, updatedBy: '', updatedAt: 0 }))
         ]);
 
         state.profileLinks = mainRes.profile || [];
@@ -8346,6 +11595,7 @@
         state.ipWhitelist = ipWl;
         state.forceLogoutRules = logoutRules || { devices: {}, users: {} };
         state.guestPassword = guestPwd || '';
+        state.onboardFetchConfig = onboardFetchCfg || { intervalSeconds: 60, updatedBy: '', updatedAt: 0 };
         state.personalSmsList = parsePersonalSms(state.user.personal_sms || '');
         state.favoriteIds = new Set(
             String(state.user.favorite_doc_ids || '')
@@ -8365,6 +11615,10 @@
 
         // Start personal Onboard notification baseline if user has linked their staff name
         checkMyOnboardNotifications(true);
+        // Preload team-wide Onboard API fetch logs (1000 rows) for Admin/Manager
+        if (isManagerOrAdmin()) loadTeamOnboardFetchLogs(false);
+        // Preload current month Lịch trực silently if user has linked their Lịch trực name
+        if (getMyLichTrucStaffName()) ensureCurrentMonthLichTrucLoaded();
     }
 
     function startRealtimeAndTimers() {
@@ -8391,6 +11645,24 @@
                     renderActiveView();
                 }
             },
+            onOnboardFetchConfig: (newCfg) => {
+                if (!newCfg) return;
+                const prevSec = state.onboardFetchConfig?.intervalSeconds;
+                state.onboardFetchConfig = newCfg;
+                startOnboardAutoFetchTimer();
+                updateOnboardFetchMonitorUI();
+                if (prevSec !== undefined && prevSec !== newCfg.intervalSeconds) {
+                    toast(
+                        newCfg.intervalSeconds === 0
+                            ? 'Quản trị viên đã tắt tự động fetch Lịch Onboard.'
+                            : `Chu kỳ tự động fetch Lịch Onboard đổi thành ${formatOnboardIntervalLabel(newCfg.intervalSeconds)}.`,
+                        'info'
+                    );
+                }
+            },
+            onOnboardFetchLogInserted: isManagerOrAdmin()
+                ? (row) => handleIncomingOnboardFetchLog(row)
+                : null,
             onRequestsChanged: () => {
                 if (isManagerOrAdmin()) reloadDocuments();
             },
@@ -8404,6 +11676,9 @@
                 if (isManagerOrAdmin()) reloadUsers();
             }
         });
+
+        // Start shared Onboard auto-fetch interval timer (configured globally in wt3_app_settings)
+        startOnboardAutoFetchTimer();
 
         // 60s heartbeat + remote force-logout check + IP whitelist check (for User role) + 30-day session expiry + refresh timestamp
         state.pollTimer = setInterval(async () => {
@@ -8444,9 +11719,18 @@
                     renderActiveView();
                 } catch (_) { }
             }
-            // Check personal Onboard appointment reminders & changes every 60s
+            // Fallback sync of global Onboard fetch interval in case Realtime missed an update
             try {
-                await checkMyOnboardNotifications(true);
+                const latestObCfg = await global.WebToolAPI.getOnboardFetchConfig();
+                if (latestObCfg && latestObCfg.intervalSeconds !== state.onboardFetchConfig?.intervalSeconds) {
+                    state.onboardFetchConfig = latestObCfg;
+                    startOnboardAutoFetchTimer();
+                    updateOnboardFetchMonitorUI();
+                }
+            } catch (_) { }
+            // Refresh notification badges (for snooze / month-end reminder)
+            try {
+                updateBadges();
             } catch (_) { }
             try {
                 const r = await global.WebToolAPI.getRefreshTimestamp();
@@ -8499,72 +11783,95 @@
                         closeConfirmDialog(false);
                     } else if (document.getElementById('wt-modal-backdrop')) {
                         closeModal();
+                    } else if (document.getElementById('wt-lt-col-popover')) {
+                        closeLichTrucColFilterPopover();
+                    } else if (state.activeView === 'schedule' && state.lichTrucMovingRowKey) {
+                        state.lichTrucMovingRowKey = null;
+                        const contentEl = document.getElementById('wt-content');
+                        if (contentEl) renderScheduleView(contentEl, { preserveScroll: true });
                     } else if (state.activeDockTab) {
                         state.activeDockTab = null;
                         renderCustomDock();
                     }
                 }
             };
-        document.addEventListener('keydown', state.keydownHandler);
+            document.addEventListener('keydown', state.keydownHandler);
 
-        state.pagehideHandler = () => {
-            global.WebToolAPI?.markDeviceOffline?.();
-        };
-        global.addEventListener('pagehide', state.pagehideHandler);
+            state.pagehideHandler = () => {
+                global.WebToolAPI?.markDeviceOffline?.();
+            };
+            global.addEventListener('pagehide', state.pagehideHandler);
 
-        try {
-            await loadInitialData();
+            try {
+                await loadInitialData();
                 startRealtimeAndTimers();
-        } catch(err) {
-            console.error('Failed loading workspace data:', err);
-            toast('Lỗi tải dữ liệu từ Supabase: ' + (err.message || ''), 'error');
-        }
-    },
+            } catch (err) {
+                console.error('Failed loading workspace data:', err);
+                toast('Lỗi tải dữ liệu từ Supabase: ' + (err.message || ''), 'error');
+            }
+        },
 
         unmount() {
-        state.mounted = false;
-        if (state.clockTimer) { clearInterval(state.clockTimer); state.clockTimer = null; }
-        if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
-        if (typeof state.unsubRealtime === 'function') { state.unsubRealtime(); state.unsubRealtime = null; }
-        if (typeof state.unsubTheme === 'function') { state.unsubTheme(); state.unsubTheme = null; }
-        if (state.keydownHandler) { document.removeEventListener('keydown', state.keydownHandler); state.keydownHandler = null; }
-        if (state.hashchangeHandler) { global.removeEventListener('hashchange', state.hashchangeHandler); state.hashchangeHandler = null; }
-        if (state.pagehideHandler) { global.removeEventListener('pagehide', state.pagehideHandler); state.pagehideHandler = null; }
-        if (state.clipFocusHandler) { global.removeEventListener('focus', state.clipFocusHandler); state.clipFocusHandler = null; }
-        closeConfirmDialog(false);
-        closeModal();
-        if (state.mountEl) state.mountEl.innerHTML = '';
-        // Clear sensitive datasets from memory
-        state.documents = [];
-        state.announcements = [];
-        state.miniAnnouncements = [];
-        state.sharedSms = [];
-        state.personalSmsList = [];
-        state.profileLinks = [];
-        state.otherLinks = [];
-        state.usersList = [];
-        state.userSessions = [];
-        state.forceLogoutRules = { devices: {}, users: {} };
-        state.guestPassword = '';
-        isHandlingForceLogout = false;
-        state.ipWhitelist = { enabled: false, ips: [] };
-        state.docRequests = [];
-        state.privateConfig = {};
-        state.onboardAuth = null;
-        state.onboardResources = [];
-        state.onboardAppointments = [];
-        state.onboardLoadedDate = '';
-        state.onboardError = '';
-        state.myOnboardAlerts = [];
-        state.onboardAlertSnapshot = null;
-        state.onboardRemindedKeys = new Set();
-        state.passcode = '...';
-        state.lichTrucSheets = [];
-        state.lichTrucRows = [];
-        state.user = null;
-        state.realUser = null;
-        state.viewAsUser = null;
-        global.WebToolAPI?.setPreviewMode?.(false);
-    }
-};
-}) (window);
+            state.mounted = false;
+            if (state.clockTimer) { clearInterval(state.clockTimer); state.clockTimer = null; }
+            if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+            if (state.onboardAutoFetchTimer) { clearInterval(state.onboardAutoFetchTimer); state.onboardAutoFetchTimer = null; }
+            state.onboardNextFetchAt = 0;
+            state.onboardFetchTableReady = false;
+            state.onboardFetchTableMissing = false;
+            state.onboardFetchUserFilter = '';
+            removeOnboardFetchMonitor();
+            if (typeof state.unsubRealtime === 'function') { state.unsubRealtime(); state.unsubRealtime = null; }
+            if (typeof state.unsubTheme === 'function') { state.unsubTheme(); state.unsubTheme = null; }
+            if (state.keydownHandler) { document.removeEventListener('keydown', state.keydownHandler); state.keydownHandler = null; }
+            if (state.hashchangeHandler) { global.removeEventListener('hashchange', state.hashchangeHandler); state.hashchangeHandler = null; }
+            if (state.pagehideHandler) { global.removeEventListener('pagehide', state.pagehideHandler); state.pagehideHandler = null; }
+            if (state.clipFocusHandler) { global.removeEventListener('focus', state.clipFocusHandler); state.clipFocusHandler = null; }
+            if (state.ltOutsideClickHandler) { document.removeEventListener('mousedown', state.ltOutsideClickHandler); state.ltOutsideClickHandler = null; }
+            closeConfirmDialog(false);
+            closeModal();
+            if (state.mountEl) state.mountEl.innerHTML = '';
+            // Clear sensitive datasets from memory
+            state.documents = [];
+            state.announcements = [];
+            state.miniAnnouncements = [];
+            state.sharedSms = [];
+            state.personalSmsList = [];
+            state.profileLinks = [];
+            state.otherLinks = [];
+            state.usersList = [];
+            state.userSessions = [];
+            state.forceLogoutRules = { devices: {}, users: {} };
+            state.guestPassword = '';
+            isHandlingForceLogout = false;
+            state.ipWhitelist = { enabled: false, ips: [] };
+            state.docRequests = [];
+            state.privateConfig = {};
+            state.onboardAuth = null;
+            state.onboardResources = [];
+            state.onboardAppointments = [];
+            state.onboardLoadedDate = '';
+            state.onboardError = '';
+            state.myOnboardAlerts = [];
+            state.myTodayOnboardEvents = [];
+            state.myTodayOnboardDate = '';
+            state.onboardAlertSnapshot = null;
+            state.onboardRemindedKeys = new Set();
+            state.passcode = '...';
+            state.lichTrucSheets = [];
+            state.lichTrucRows = [];
+            state.myMonthLichTrucRows = [];
+            state.myMonthLichTrucLoadedMonth = '';
+            state.myMonthLichTrucLoading = false;
+            state.lichTrucMode = 'schedule';
+            state.lichTrucChamCongSelected = null;
+            state.lichTrucFilterPanelOpen = false;
+            state.lichTrucFilterSearch = '';
+            resetLichTrucInteractions();
+            state.user = null;
+            state.realUser = null;
+            state.viewAsUser = null;
+            global.WebToolAPI?.setPreviewMode?.(false);
+        }
+    };
+})(window);
