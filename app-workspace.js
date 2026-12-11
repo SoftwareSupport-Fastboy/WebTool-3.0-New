@@ -1305,11 +1305,13 @@
                 </div>
             `;
         } else if (activeTab === 'links') {
+            const personalDockLinks = getPersonalQuickLinks();
             const visibleDockLinks = getEffectiveQuickLinks().filter(canViewQuickLink);
             const dockGroups = [
-                { role: 'User', label: 'User', items: visibleDockLinks.filter((l) => parseQuickLinkMeta(l).role === 'User') },
-                { role: 'Manager', label: 'Manager', items: visibleDockLinks.filter((l) => parseQuickLinkMeta(l).role === 'Manager') },
-                { role: 'Admin', label: 'Admin', items: visibleDockLinks.filter((l) => parseQuickLinkMeta(l).role === 'Admin') }
+                { role: 'Personal', label: '⭐ Cá nhân', isPersonal: true, items: personalDockLinks },
+                { role: 'User', label: 'All Users', items: visibleDockLinks.filter((l) => parseQuickLinkMeta(l).role === 'User') },
+                { role: 'Manager', label: 'Manager Only', items: visibleDockLinks.filter((l) => parseQuickLinkMeta(l).role === 'Manager') },
+                { role: 'Admin', label: 'Admin Only', items: visibleDockLinks.filter((l) => parseQuickLinkMeta(l).role === 'Admin') }
             ].filter((g) => g.items.length > 0);
 
             panelHtml = `
@@ -1325,14 +1327,16 @@
                         ${dockGroups.map((grp) => `
                             <div style="display:flex;flex-direction:column;gap:6px;">
                                 <div style="display:flex;align-items:center;gap:6px;">
-                                    <span class="wt-role-badge role-${esc(grp.role)}" style="font-size:10px;padding:1px 7px;">${esc(grp.label)}</span>
+                                    ${grp.isPersonal
+                                        ? `<span class="wt-doc-tag-pill" style="font-size:10px;padding:1px 7px;">${esc(grp.label)}</span>`
+                                        : `<span class="wt-role-badge role-${esc(grp.role)}" style="font-size:10px;padding:1px 7px;">${esc(grp.label)}</span>`}
                                     <span style="font-size:11px;color:var(--wt-text-muted);">(${grp.items.length})</span>
                                 </div>
                                 <div class="wt-row" style="gap:7px;flex-wrap:wrap;">
                                     ${grp.items.map((lnk) => {
                                         const urls = parseQuickLinkUrls(lnk.url);
                                         return `
-                                            <button type="button" class="wt-btn wt-btn-sm" data-dock-open-link="${esc(lnk.id)}" title="${esc(urls.join('\n'))}">
+                                            <button type="button" class="wt-btn wt-btn-sm" ${grp.isPersonal ? `data-dock-open-personal-link="${esc(lnk.id)}"` : `data-dock-open-link="${esc(lnk.id)}"`} title="${esc(urls.join('\n'))}">
                                                 <span>${esc(lnk.name)} ↗</span>
                                                 ${urls.length > 1 ? `<span class="wt-combo-chip-count">${urls.length}</span>` : ''}
                                             </button>
@@ -1528,6 +1532,12 @@
             dock.querySelectorAll('[data-dock-open-link]').forEach((b) => {
                 b.addEventListener('click', () => {
                     const lnk = getEffectiveQuickLinks().find((x) => String(x.id) === b.getAttribute('data-dock-open-link'));
+                    if (lnk) openQuickLinkUrls(lnk.url);
+                });
+            });
+            dock.querySelectorAll('[data-dock-open-personal-link]').forEach((b) => {
+                b.addEventListener('click', () => {
+                    const lnk = getPersonalQuickLinks().find((x) => String(x.id) === b.getAttribute('data-dock-open-personal-link'));
                     if (lnk) openQuickLinkUrls(lnk.url);
                 });
             });
@@ -5614,40 +5624,212 @@
         urls.forEach((u) => window.open(u, '_blank', 'noopener'));
     }
 
+    function formatQuickLinkRoleLabel(role) {
+        if (role === 'User') return 'All Users';
+        if (role === 'Manager') return 'Manager Only';
+        if (role === 'Admin') return 'Admin Only';
+        return String(role || 'All Users');
+    }
+
+    function getPersonalQuickLinks() {
+        const raw = state.user?.ui_preferences?.personalQuickLinks;
+        if (!Array.isArray(raw)) return [];
+        return raw
+            .filter((item) => item && typeof item === 'object' && String(item.url || '').trim())
+            .map((item, idx) => ({
+                id: String(item.id || `pql_${idx}`),
+                name: String(item.name || '').trim() || 'Liên kết cá nhân',
+                url: String(item.url || '').trim(),
+                description: String(item.description || '').trim()
+            }));
+    }
+
+    async function savePersonalQuickLinks(nextList) {
+        const cleaned = (Array.isArray(nextList) ? nextList : [])
+            .map((item, idx) => ({
+                id: String(item.id || `pql_${Date.now()}_${idx}`),
+                name: String(item.name || '').trim(),
+                url: String(item.url || '').trim(),
+                description: String(item.description || '').trim()
+            }))
+            .filter((item) => item.name && item.url);
+
+        await global.WebToolAPI.saveUiPreferences({ personalQuickLinks: cleaned });
+        if (state.user) {
+            state.user.ui_preferences = {
+                ...(state.user.ui_preferences || {}),
+                personalQuickLinks: cleaned
+            };
+        }
+        return cleaned;
+    }
+
+    function openPersonalQuickLinkModal(editIndex) {
+        const currentList = getPersonalQuickLinks();
+        const isEdit = editIndex !== null && editIndex !== undefined && Boolean(currentList[editIndex]);
+        const existing = isEdit ? currentList[editIndex] : null;
+        let nameVal = existing ? existing.name : '';
+        let descVal = existing ? existing.description : '';
+        let urls = existing ? parseQuickLinkUrls(existing.url) : [''];
+        if (!urls.length) urls = [''];
+
+        const renderForm = () => {
+            openModal(isEdit ? `Sửa liên kết cá nhân — ${existing.name}` : '⭐ Thêm liên kết cá nhân mới', `
+                <form id="wt-pql-form" class="wt-stack-md">
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tên liên kết *</label>
+                        <input id="pql-f-name" class="wt-input" type="text" maxlength="80" placeholder="VD: Sheet cá nhân, Tool hay dùng..." value="${esc(nameVal)}" required>
+                    </div>
+                    <div>
+                        <div class="wt-row-between" style="margin-bottom:6px;">
+                            <label style="font-size:12.5px;font-weight:600;">Danh sách URL (${urls.length} link — mở đồng thời khi bấm) *</label>
+                            <button type="button" id="pql-add-url-row" class="wt-btn wt-btn-sm">➕ Thêm URL</button>
+                        </div>
+                        <div class="wt-stack-md" style="gap:6px;max-height:36vh;overflow-y:auto;padding-right:2px;">
+                            ${urls.map((u, idx) => `
+                                <div class="wt-row" style="gap:6px;">
+                                    <input class="wt-input" data-pql-url-idx="${idx}" type="url" style="flex:1;" placeholder="https://..." value="${esc(u)}" required>
+                                    ${urls.length > 1 ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-pql-del-url="${idx}" title="Xóa URL này">✕</button>` : ''}
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Mô tả ngắn (tùy chọn)</label>
+                        <input id="pql-f-desc" class="wt-input" type="text" maxlength="160" placeholder="Ghi chú riêng của bạn..." value="${esc(descVal)}">
+                    </div>
+                    <div class="wt-row-between" style="gap:8px;">
+                        <div>
+                            ${isEdit ? `<button type="button" class="wt-btn wt-btn-danger" id="pql-f-delete">🗑 Xóa</button>` : ''}
+                        </div>
+                        <div class="wt-row" style="gap:8px;">
+                            <button type="button" class="wt-btn" id="pql-f-cancel">Huỷ</button>
+                            <button type="submit" class="wt-btn wt-btn-primary" id="pql-f-save">💾 ${isEdit ? 'Lưu thay đổi' : 'Thêm liên kết'}</button>
+                        </div>
+                    </div>
+                </form>
+            `, () => {
+                const capture = () => {
+                    nameVal = document.getElementById('pql-f-name')?.value ?? nameVal;
+                    descVal = document.getElementById('pql-f-desc')?.value ?? descVal;
+                    urls = urls.map((u, i) => document.querySelector(`[data-pql-url-idx="${i}"]`)?.value ?? u);
+                };
+
+                document.getElementById('pql-f-cancel')?.addEventListener('click', closeModal);
+                document.getElementById('pql-add-url-row')?.addEventListener('click', () => {
+                    capture();
+                    urls.push('');
+                    renderForm();
+                });
+                document.querySelectorAll('[data-pql-del-url]').forEach((b) => {
+                    b.addEventListener('click', () => {
+                        capture();
+                        const idx = Number(b.getAttribute('data-pql-del-url'));
+                        urls = urls.filter((_, i) => i !== idx);
+                        renderForm();
+                    });
+                });
+
+                document.getElementById('pql-f-delete')?.addEventListener('click', async () => {
+                    const ok = await openConfirmDialog({
+                        title: 'Xóa liên kết cá nhân',
+                        message: `Bạn có chắc muốn xóa liên kết cá nhân "${existing.name}"?`,
+                        confirmText: 'Xóa',
+                        variant: 'danger'
+                    });
+                    if (!ok) return;
+                    try {
+                        const nextList = getPersonalQuickLinks().filter((_, i) => i !== editIndex);
+                        await savePersonalQuickLinks(nextList);
+                        toast(`Đã xóa "${existing.name}".`, 'info');
+                        closeModal();
+                        renderCustomDock();
+                        renderActiveView();
+                    } catch (err) {
+                        toast(err.message || 'Không thể xóa liên kết cá nhân.', 'error');
+                    }
+                });
+
+                document.getElementById('wt-pql-form')?.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    capture();
+                    const cleanUrls = urls.map((u) => u.trim()).filter(Boolean);
+                    if (!nameVal.trim() || !cleanUrls.length) {
+                        toast('Vui lòng nhập tên liên kết và ít nhất 1 URL hợp lệ.', 'error');
+                        return;
+                    }
+                    const saveBtn = document.getElementById('pql-f-save');
+                    if (saveBtn) saveBtn.disabled = true;
+                    try {
+                        const nextList = [...getPersonalQuickLinks()];
+                        const entry = {
+                            id: isEdit ? existing.id : `pql_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                            name: nameVal.trim(),
+                            url: cleanUrls.join('\n'),
+                            description: descVal.trim()
+                        };
+                        if (isEdit) nextList[editIndex] = entry;
+                        else nextList.push(entry);
+                        await savePersonalQuickLinks(nextList);
+                        toast(isEdit ? `Đã cập nhật "${entry.name}"!` : `Đã thêm liên kết cá nhân "${entry.name}"!`, 'success');
+                        closeModal();
+                        renderCustomDock();
+                        renderActiveView();
+                    } catch (err) {
+                        toast(err.message || 'Không thể lưu liên kết cá nhân.', 'error');
+                        if (saveBtn) saveBtn.disabled = false;
+                    }
+                });
+            });
+        };
+
+        renderForm();
+    }
+
     function renderQuickLinksView(el) {
         const canManage = isManagerOrAdmin();
         const q = state.quickLinksSearch.trim().toLowerCase();
+        const personalAll = getPersonalQuickLinks();
+        const filteredPersonal = personalAll
+            .map((lnk, realIdx) => ({ ...lnk, realIdx }))
+            .filter((lnk) => !q || `${lnk.name} ${lnk.url} ${lnk.description} cá nhân personal`.toLowerCase().includes(q));
+
         const effectiveAll = getEffectiveQuickLinks();
         const hiddenAll = isAdmin() ? getHiddenQuickLinks() : [];
         const allPool = [...effectiveAll, ...hiddenAll];
         const visibleLinks = effectiveAll.filter(canViewQuickLink);
         const filtered = visibleLinks.filter((lnk) => {
             const meta = parseQuickLinkMeta(lnk);
-            return !q || `${lnk.name} ${lnk.url} ${meta.description} ${meta.role}`.toLowerCase().includes(q);
+            const roleLabel = formatQuickLinkRoleLabel(meta.role);
+            return !q || `${lnk.name} ${lnk.url} ${meta.description} ${meta.role} ${roleLabel}`.toLowerCase().includes(q);
         });
         const filteredHidden = hiddenAll.filter((lnk) => {
             const meta = parseQuickLinkMeta(lnk);
-            return !q || `${lnk.name} ${lnk.url} ${meta.description} ${meta.role}`.toLowerCase().includes(q);
+            const roleLabel = formatQuickLinkRoleLabel(meta.role);
+            return !q || `${lnk.name} ${lnk.url} ${meta.description} ${meta.role} ${roleLabel}`.toLowerCase().includes(q);
         });
 
         const roleSections = [
             {
                 role: 'User',
-                title: '🌐 Nhóm User',
-                subtitle: 'Mọi thành viên (User, Manager, Admin) đều có thể thấy các liên kết trong nhóm này.',
+                roleLabel: 'All Users',
+                title: '🌐 Nhóm All Users',
+                subtitle: 'Mọi thành viên (All Users, Manager, Admin) đều có thể thấy các liên kết trong nhóm này.',
                 items: filtered.filter((l) => parseQuickLinkMeta(l).role === 'User'),
                 show: true
             },
             {
                 role: 'Manager',
-                title: '🛡 Nhóm Manager',
+                roleLabel: 'Manager Only',
+                title: '🛡 Nhóm Manager Only',
                 subtitle: 'Chỉ Manager và Admin mới được thấy các liên kết trong nhóm này.',
                 items: filtered.filter((l) => parseQuickLinkMeta(l).role === 'Manager'),
                 show: isManagerOrAdmin()
             },
             {
                 role: 'Admin',
-                title: '👑 Nhóm Admin',
+                roleLabel: 'Admin Only',
+                title: '👑 Nhóm Admin Only',
                 subtitle: 'Chỉ Admin mới được thấy các liên kết trong nhóm này.',
                 items: filtered.filter((l) => parseQuickLinkMeta(l).role === 'Admin'),
                 show: isAdmin()
@@ -5658,13 +5840,47 @@
             <div class="wt-stack-lg">
                 <div class="wt-card" style="padding:14px 16px;">
                     <div class="wt-row" style="flex-wrap:wrap;">
-                        <input id="ql-search-input" class="wt-input" style="flex:1;min-width:220px;" type="text" placeholder="🔍 Tìm liên kết nhanh theo tên, URL hoặc tag (User/Manager/Admin)..." value="${esc(state.quickLinksSearch)}">
-                        ${canManage ? '<button type="button" id="ql-add-btn" class="wt-btn wt-btn-primary">➕ Thêm liên kết mới</button>' : ''}
+                        <input id="ql-search-input" class="wt-input" style="flex:1;min-width:220px;" type="text" placeholder="🔍 Tìm liên kết nhanh theo tên, URL hoặc tag (Cá nhân / All Users / Manager Only / Admin Only)..." value="${esc(state.quickLinksSearch)}">
+                        <button type="button" id="ql-add-personal-btn" class="wt-btn wt-btn-primary">➕ Thêm liên kết cá nhân</button>
+                        ${canManage ? '<button type="button" id="ql-add-btn" class="wt-btn">➕ Thêm liên kết chung</button>' : ''}
                     </div>
                 </div>
 
+                <!-- Personal Quick Links (just like Personal SMS) -->
+                <section class="wt-card">
+                    <div class="wt-card-header" style="align-items:flex-start;">
+                        <div>
+                            <h3 class="wt-card-title">⭐ Liên kết cá nhân của bạn (${filteredPersonal.length})</h3>
+                            <div style="font-size:12px;color:var(--wt-text-muted);margin-top:3px;">Chỉ riêng tài khoản của bạn thấy các liên kết này — tự động đồng bộ trên mọi thiết bị.</div>
+                        </div>
+                        <span style="font-size:12px;color:var(--wt-text-muted);flex-shrink:0;">Bấm vào thẻ để mở • Bấm ✏️ để sửa</span>
+                    </div>
+                    ${filteredPersonal.length === 0
+                        ? `<div style="color:var(--wt-text-muted);font-size:13px;">${q ? 'Không có liên kết cá nhân nào khớp từ khóa.' : 'Chưa có liên kết cá nhân nào. Bấm <b>➕ Thêm liên kết cá nhân</b> để tạo mới.'}</div>`
+                        : `<div class="wt-sms-grid">
+                            ${filteredPersonal.map((lnk) => {
+                                const urls = parseQuickLinkUrls(lnk.url);
+                                return `
+                                    <div class="wt-sms-card is-personal" data-pql-open="${lnk.realIdx}">
+                                        <div class="wt-sms-title">
+                                            <span>${esc(lnk.name)} ↗</span>
+                                            <span class="wt-sms-card-actions">
+                                                <span class="wt-doc-tag-pill" style="font-size:10px;padding:1px 6px;">Cá nhân</span>
+                                                ${urls.length > 1 ? `<span class="wt-doc-tag-pill">${urls.length} URL</span>` : ''}
+                                                <button type="button" class="wt-sms-edit-btn" data-pql-edit="${lnk.realIdx}" title="Sửa liên kết cá nhân">✏️</button>
+                                                <button type="button" class="wt-sms-edit-btn" data-pql-del="${lnk.realIdx}" title="Xóa liên kết cá nhân" style="color:var(--wt-danger);">🗑</button>
+                                            </span>
+                                        </div>
+                                        ${lnk.description ? `<div style="font-size:12px;color:var(--wt-text-secondary);margin-bottom:4px;">${esc(lnk.description)}</div>` : ''}
+                                        <div class="wt-sms-preview" style="font-family:ui-monospace,monospace;font-size:11.5px;">${esc(urls.join('\n'))}</div>
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>`}
+                </section>
+
                 ${roleSections.length === 0
-                    ? `<section class="wt-card"><div style="color:var(--wt-text-muted);font-size:13px;padding:12px 0;">Không có liên kết nào phù hợp.</div></section>`
+                    ? (filteredPersonal.length === 0 ? `<section class="wt-card"><div style="color:var(--wt-text-muted);font-size:13px;padding:12px 0;">Không có liên kết chung nào phù hợp.</div></section>` : '')
                     : roleSections.map((sec) => `
                         <section class="wt-card">
                             <div class="wt-card-header" style="align-items:flex-start;">
@@ -5676,17 +5892,18 @@
                             </div>
 
                             ${sec.items.length === 0
-                                ? `<div style="color:var(--wt-text-muted);font-size:12.5px;padding:6px 0;">Chưa có liên kết nào trong nhóm ${esc(sec.role)}.</div>`
+                                ? `<div style="color:var(--wt-text-muted);font-size:12.5px;padding:6px 0;">Chưa có liên kết nào trong nhóm ${esc(sec.roleLabel)}.</div>`
                                 : `<div class="wt-sms-grid">
                                     ${sec.items.map((lnk) => {
                                         const urls = parseQuickLinkUrls(lnk.url);
                                         const meta = parseQuickLinkMeta(lnk);
+                                        const roleLbl = formatQuickLinkRoleLabel(meta.role);
                                         return `
                                             <div class="wt-sms-card is-shared" data-ql-open="${esc(lnk.id)}">
                                                 <div class="wt-sms-title">
                                                     <span>${esc(lnk.name)} ↗</span>
                                                     <span class="wt-sms-card-actions">
-                                                        <span class="wt-role-badge role-${esc(meta.role)}" style="font-size:10px;padding:1px 6px;" title="Phạm vi hiển thị: ${esc(meta.role)}">${esc(meta.role)}</span>
+                                                        <span class="wt-role-badge role-${esc(meta.role)}" style="font-size:10px;padding:1px 6px;" title="Phạm vi hiển thị: ${esc(roleLbl)}">${esc(roleLbl)}</span>
                                                         ${urls.length > 1 ? `<span class="wt-doc-tag-pill">${urls.length} URL</span>` : ''}
                                                         ${canManage ? `
                                                             <button type="button" class="wt-sms-edit-btn" data-ql-edit="${esc(lnk.id)}" title="Sửa liên kết">✏️</button>
@@ -5715,12 +5932,13 @@
                                 ${filteredHidden.map((lnk) => {
                                     const urls = parseQuickLinkUrls(lnk.url);
                                     const meta = parseQuickLinkMeta(lnk);
+                                    const roleLbl = formatQuickLinkRoleLabel(meta.role);
                                     return `
                                         <div class="wt-sms-card is-shared" data-ql-open="${esc(lnk.id)}" style="opacity:0.82;border-style:dashed;">
                                             <div class="wt-sms-title">
                                                 <span style="text-decoration:line-through;color:var(--wt-text-secondary);">${esc(lnk.name)} ↗</span>
                                                 <span class="wt-sms-card-actions">
-                                                    <span class="wt-role-badge role-${esc(meta.role)}" style="font-size:10px;padding:1px 6px;">${esc(meta.role)}</span>
+                                                    <span class="wt-role-badge role-${esc(meta.role)}" style="font-size:10px;padding:1px 6px;">${esc(roleLbl)}</span>
                                                     <button type="button" class="wt-sms-edit-btn" data-ql-restore="${esc(lnk.id)}" title="Khôi phục liên kết" style="color:var(--wt-success);">↩️</button>
                                                     <button type="button" class="wt-sms-edit-btn" data-ql-edit="${esc(lnk.id)}" title="Sửa liên kết">✏️</button>
                                                     <button type="button" class="wt-sms-edit-btn" data-ql-hard-del="${esc(lnk.id)}" title="Xóa vĩnh viễn khỏi database" style="color:var(--wt-danger);">🗑</button>
@@ -5745,7 +5963,50 @@
             if (r) { r.focus(); r.setSelectionRange(r.value.length, r.value.length); }
         });
 
+        document.getElementById('ql-add-personal-btn')?.addEventListener('click', () => openPersonalQuickLinkModal(null));
         document.getElementById('ql-add-btn')?.addEventListener('click', () => openQuickLinkModal(null));
+
+        // Personal Quick Links interactions
+        el.querySelectorAll('[data-pql-open]').forEach((card) => {
+            card.addEventListener('click', (e) => {
+                if (e.target.closest('[data-pql-edit]') || e.target.closest('[data-pql-del]')) return;
+                const idx = Number(card.getAttribute('data-pql-open'));
+                const lnk = personalAll[idx];
+                if (lnk) openQuickLinkUrls(lnk.url);
+            });
+        });
+
+        el.querySelectorAll('[data-pql-edit]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                openPersonalQuickLinkModal(Number(btn.getAttribute('data-pql-edit')));
+            });
+        });
+
+        el.querySelectorAll('[data-pql-del]').forEach((btn) => {
+            btn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                const idx = Number(btn.getAttribute('data-pql-del'));
+                const lnk = personalAll[idx];
+                if (!lnk) return;
+                const ok = await openConfirmDialog({
+                    title: 'Xóa liên kết cá nhân',
+                    message: `Bạn có chắc muốn xóa liên kết cá nhân "${lnk.name}"?`,
+                    confirmText: 'Xóa',
+                    variant: 'danger'
+                });
+                if (!ok) return;
+                try {
+                    const nextList = getPersonalQuickLinks().filter((_, i) => i !== idx);
+                    await savePersonalQuickLinks(nextList);
+                    toast(`Đã xóa "${lnk.name}".`, 'info');
+                    renderCustomDock();
+                    renderActiveView();
+                } catch (err) {
+                    toast(err.message || 'Không thể xóa liên kết cá nhân.', 'error');
+                }
+            });
+        });
 
         el.querySelectorAll('[data-ql-open]').forEach((card) => {
             card.addEventListener('click', (e) => {
@@ -5854,9 +6115,9 @@
                         <div>
                             <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Phạm vi hiển thị (Tag) *</label>
                             <select id="ql-f-role" class="wt-select">
-                                <option value="User" ${roleVal === 'User' ? 'selected' : ''}>User — Ai cũng xem được</option>
-                                <option value="Manager" ${roleVal === 'Manager' ? 'selected' : ''}>Manager — Chỉ Manager &amp; Admin</option>
-                                ${isAdmin() ? `<option value="Admin" ${roleVal === 'Admin' ? 'selected' : ''}>Admin — Chỉ Admin được xem</option>` : ''}
+                                <option value="User" ${roleVal === 'User' ? 'selected' : ''}>All Users — Ai cũng xem được</option>
+                                <option value="Manager" ${roleVal === 'Manager' ? 'selected' : ''}>Manager Only — Chỉ Manager &amp; Admin</option>
+                                ${isAdmin() ? `<option value="Admin" ${roleVal === 'Admin' ? 'selected' : ''}>Admin Only — Chỉ Admin được xem</option>` : ''}
                             </select>
                         </div>
                     </div>
@@ -10625,7 +10886,7 @@
                             <div>
                                 <h3 class="wt-card-title">🛡 Kiểm soát truy cập theo IP Whitelist</h3>
                                 <div style="font-size:12.5px;color:var(--wt-text-muted);margin-top:4px;">
-                                    Khi bật, <strong>chỉ tài khoản vai trò User</strong> mới bị kiểm tra IP. Tài khoản <strong>Admin</strong> và <strong>Manager</strong> luôn được truy cập từ mọi IP. Hỗ trợ IP chính xác (<code>118.69.123.45</code>) hoặc wildcard (<code>118.69.123.*</code>).
+                                    Khi bật, <strong>chỉ tài khoản vai trò User</strong> mới bị kiểm tra IP. Tài khoản <strong>Admin</strong> và <strong>Manager</strong> luôn được truy cập từ mọi IP. Hỗ trợ IP chính xác (<code>118.69.123.45</code>) hoặc wildcard (<code>118.69.123.*</code>). <span style="opacity:0.85;">• 🔄 Bấm <strong>Làm mới</strong> để đồng bộ nếu Admin/Manager khác vừa cập nhật.</span>
                                 </div>
                             </div>
                             <label class="wt-ob-toggle" style="padding:8px 14px;font-size:13px;">
@@ -10666,7 +10927,10 @@
                                                 <td>${esc(entry.label || '—')}</td>
                                                 <td style="font-size:12px;color:var(--wt-text-muted);">${esc(entry.addedBy || '—')}${entry.addedAt ? `<br>${esc(formatDateTimeVN(entry.addedAt))}` : ''}</td>
                                                 <td>
-                                                    <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-ipwl-del="${idx}">🗑 Xóa</button>
+                                                    <div class="wt-row" style="gap:6px;">
+                                                        <button type="button" class="wt-btn wt-btn-sm" data-ipwl-edit="${idx}" title="Sửa địa chỉ IP và ghi chú">✏️ Sửa</button>
+                                                        <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-ipwl-del="${idx}">🗑 Xóa</button>
+                                                    </div>
                                                 </td>
                                             </tr>
                                         `).join('')}
@@ -10678,11 +10942,16 @@
                     <div class="wt-card" style="padding:12px 16px;">
                         <div class="wt-row-between" style="flex-wrap:wrap;gap:10px;">
                             <input id="um-search-input" class="wt-input" style="max-width:320px;" type="text" placeholder="🔍 Tìm theo tên, nickname, email..." value="${esc(state.userSearch)}">
-                            <div style="font-size:12px;color:var(--wt-text-muted);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                            <div style="font-size:12px;color:var(--wt-text-muted);display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                                 <span>🟢 Đang trực tuyến: <b>${totalOnlineUsers}</b> người (<b>${totalOnlineDevices}</b> thiết bị)</span>
                                 <span>•</span>
                                 <span>💡 Bấm vào thành viên để mở bảng thao tác &amp; thiết bị</span>
                             </div>
+                        </div>
+                        <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--wt-border);font-size:11.5px;color:var(--wt-text-muted);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                            <span>⚡ <b>Thành viên &amp; lệnh đăng xuất:</b> Realtime tức thì</span>
+                            <span>•</span>
+                            <span>⏱ <b>Trạng thái Online / Thiết bị:</b> tự cập nhật mỗi 60 giây (hoặc bấm <b>Làm mới</b>)</span>
                         </div>
                     </div>
 
@@ -10840,6 +11109,65 @@
                 toast(`Đã thêm ${ip} vào IP Whitelist!`, 'success');
                 renderUsersView(el);
             } catch (err) { toast(err.message, 'error'); }
+        });
+
+        el.querySelectorAll('[data-ipwl-edit]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const idx = Number(btn.getAttribute('data-ipwl-edit'));
+                const target = (ipWl.ips || [])[idx];
+                if (!target) return;
+
+                openModal(`✏️ Sửa IP Whitelist`, `
+                    <form id="ipwl-edit-form" class="wt-stack-md">
+                        <div>
+                            <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Địa chỉ IP / Quy tắc *</label>
+                            <input id="ipwl-edit-ip" class="wt-input" style="font-family:monospace;" type="text" placeholder="VD: 118.69.123.45 hoặc 118.69.123.*" value="${esc(target.ip)}" required>
+                        </div>
+                        <div>
+                            <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Ghi chú / Tên nội dung</label>
+                            <input id="ipwl-edit-label" class="wt-input" type="text" maxlength="80" placeholder="VD: Văn phòng HCM, Mạng công ty..." value="${esc(target.label || '')}">
+                        </div>
+                        <div class="wt-row" style="justify-content:flex-end;gap:8px;">
+                            <button type="button" class="wt-btn" id="ipwl-edit-cancel">Huỷ</button>
+                            <button type="submit" class="wt-btn wt-btn-primary" id="ipwl-edit-save">💾 Lưu thay đổi</button>
+                        </div>
+                    </form>
+                `, () => {
+                    document.getElementById('ipwl-edit-cancel')?.addEventListener('click', closeModal);
+                    document.getElementById('ipwl-edit-form')?.addEventListener('submit', async (ev) => {
+                        ev.preventDefault();
+                        const newIp = (document.getElementById('ipwl-edit-ip')?.value || '').trim();
+                        const newLabel = (document.getElementById('ipwl-edit-label')?.value || '').trim();
+                        if (!newIp) {
+                            toast('Vui lòng nhập địa chỉ IP hợp lệ.', 'warning');
+                            return;
+                        }
+                        const isDup = (ipWl.ips || []).some((x, i) => i !== idx && String(x.ip || '').trim().toLowerCase() === newIp.toLowerCase());
+                        if (isDup) {
+                            toast('Địa chỉ IP này đã tồn tại trong danh sách Whitelist.', 'warning');
+                            return;
+                        }
+                        const saveBtn = document.getElementById('ipwl-edit-save');
+                        if (saveBtn) saveBtn.disabled = true;
+                        try {
+                            const nextIps = (ipWl.ips || []).map((x, i) => i === idx
+                                ? { ...x, ip: newIp, label: newLabel }
+                                : x
+                            );
+                            state.ipWhitelist = await global.WebToolAPI.saveIpWhitelistConfig({
+                                enabled: Boolean(ipWl.enabled),
+                                ips: nextIps
+                            });
+                            toast(`Đã cập nhật IP ${newIp}!`, 'success');
+                            closeModal();
+                            renderUsersView(el);
+                        } catch (err) {
+                            toast(err.message || 'Không thể cập nhật IP Whitelist.', 'error');
+                            if (saveBtn) saveBtn.disabled = false;
+                        }
+                    });
+                });
+            });
         });
 
         el.querySelectorAll('[data-ipwl-del]').forEach((btn) => {
