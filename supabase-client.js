@@ -827,6 +827,21 @@
             return merged;
         },
 
+        async getMyUiPreferences() {
+            if (previewModeActive || !supabaseClient || !currentUserCache) return null;
+            const { data, error } = await supabaseClient
+                .from(TABLES.users)
+                .select('ui_preferences')
+                .eq('id', currentUserCache.id)
+                .maybeSingle();
+            if (error || !data) return null;
+            let prefs = data.ui_preferences;
+            if (typeof prefs === 'string') {
+                try { prefs = JSON.parse(prefs); } catch (_) { prefs = null; }
+            }
+            return prefs && typeof prefs === 'object' ? prefs : null;
+        },
+
         async getPersonalSMS() {
             const client = requireClient();
             const user = currentUserCache;
@@ -1895,7 +1910,8 @@
             onRequestsChanged,
             onDocumentsChanged,
             onAnnouncementsChanged,
-            onUsersChanged
+            onUsersChanged,
+            onMyUserRowChanged
         } = {}) {
             if (!supabaseClient) return () => { };
             const channelName = `webtool4-realtime-${++realtimeSeq}`;
@@ -1998,6 +2014,26 @@
                     'postgres_changes',
                     { event: '*', schema: 'public', table: TABLES.users },
                     () => onUsersChanged()
+                );
+            }
+
+            if (onMyUserRowChanged && currentUserCache && !previewModeActive) {
+                channel = channel.on(
+                    'postgres_changes',
+                    {
+                        event: 'UPDATE',
+                        schema: 'public',
+                        table: TABLES.users,
+                        filter: `id=eq.${currentUserCache.id}`
+                    },
+                    (payload) => {
+                        if (!payload || !payload.new) return;
+                        try {
+                            onMyUserRowChanged(normalizeUser(payload.new));
+                        } catch (err) {
+                            console.warn('onMyUserRowChanged error:', err);
+                        }
+                    }
                 );
             }
 

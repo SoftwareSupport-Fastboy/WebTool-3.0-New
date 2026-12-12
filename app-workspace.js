@@ -234,7 +234,13 @@
         smsVersionSelection: {},
         // Multi Personal Notes
         personalNotes: [],
-        activeNoteId: null
+        activeNoteId: null,
+        notesSaveTimer: null,
+        notesDirty: false,
+        notesSavingCount: 0,
+        notesStatus: 'saved',
+        notesSyncedIds: new Set(),
+        notesDeletedIds: new Set()
     };
 
     function loadSidebarPrefs() {
@@ -451,6 +457,9 @@
                 images: Array.isArray(n.images) ? n.images.filter((img) => typeof img === 'string' && img.startsWith('data:image/')) : [],
                 updatedAt: n.updatedAt || Date.now()
             }));
+            if (!isViewingAs()) {
+                state.notesSyncedIds = new Set(state.personalNotes.map((n) => n.id));
+            }
         } else {
             let loaded = null;
             if (!isViewingAs()) {
@@ -485,6 +494,22 @@
         }
     }
 
+    function setNotesStatus(status) {
+        state.notesStatus = status;
+        const statusEl = document.getElementById('dash-note-status');
+        if (!statusEl) return;
+        const map = {
+            saved: { text: '✓', title: 'Đã lưu & đồng bộ tự động', color: 'var(--wt-success)' },
+            saving: { text: '⟳', title: 'Đang lưu...', color: 'var(--wt-text-muted)' },
+            dirty: { text: '✎', title: 'Đang chỉnh sửa...', color: 'var(--wt-text-muted)' },
+            error: { text: '⚠', title: 'Lưu lỗi — sẽ tự thử lại', color: 'var(--wt-danger)' }
+        };
+        const m = map[status] || map.saved;
+        statusEl.textContent = m.text;
+        statusEl.title = m.title;
+        statusEl.style.color = m.color;
+    }
+
     async function savePersonalNotesPrefs() {
         if (isViewingAs()) {
             toast('Đang ở chế độ xem tài khoản khác — không thể lưu thay đổi.', 'warning');
@@ -497,14 +522,159 @@
         if (active && state.user) {
             state.user.to_do_list = active.content;
         }
-        const tasks = [];
-        if (global.WebToolAPI?.updateUiPreferences) {
-            tasks.push(global.WebToolAPI.updateUiPreferences({ personalNotes: state.personalNotes }));
+        state.notesSavingCount += 1;
+        setNotesStatus('saving');
+        try {
+            const tasks = [];
+            if (global.WebToolAPI?.updateUiPreferences) {
+                tasks.push(global.WebToolAPI.updateUiPreferences({ personalNotes: state.personalNotes }));
+            }
+            if (active && global.WebToolAPI?.saveToDoList) {
+                tasks.push(global.WebToolAPI.saveToDoList(active.content));
+            }
+            await Promise.all(tasks);
+            state.personalNotes.forEach((n) => state.notesSyncedIds.add(n.id));
+            setNotesStatus(state.notesDirty ? 'dirty' : 'saved');
+        } catch (err) {
+            setNotesStatus('error');
+            throw err;
+        } finally {
+            state.notesSavingCount = Math.max(0, state.notesSavingCount - 1);
         }
-        if (active && global.WebToolAPI?.saveToDoList) {
-            tasks.push(global.WebToolAPI.saveToDoList(active.content));
+    }
+
+    // Read the latest title/body from the editor into the active note. Returns true if anything changed.
+    function captureNoteDraftFromDom() {
+        const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
+        if (!activeNote) return false;
+        let changed = false;
+        const titleEl = document.getElementById('dash-note-title');
+        const bodyEl = document.getElementById('dash-personal-note');
+        if (titleEl) {
+            const t = titleEl.value.trim() || activeNote.title;
+            if (t !== activeNote.title) { activeNote.title = t; changed = true; }
         }
-        await Promise.all(tasks);
+        if (bodyEl && bodyEl.value !== activeNote.content) {
+            activeNote.content = bodyEl.value;
+            changed = true;
+        }
+        if (changed) activeNote.updatedAt = Date.now();
+        return changed;
+    }
+
+    function scheduleNotesAutosave(delay = 900) {
+        if (isViewingAs()) return;
+        state.notesDirty = true;
+        setNotesStatus('dirty');
+        if (state.notesSaveTimer) clearTimeout(state.notesSaveTimer);
+        state.notesSaveTimer = setTimeout(flushNotesAutosave, delay);
+    }
+
+    async function flushNotesAutosave() {
+        if (state.notesSaveTimer) { clearTimeout(state.notesSaveTimer); state.notesSaveTimer = null; }
+        if (!state.notesDirty || isViewingAs() || !state.personalNotes.length) return;
+        if (state.notesSavingCount > 0) {
+            state.notesSaveTimer = setTimeout(flushNotesAutosave, 600);
+            return;
+        }
+        captureNoteDraftFromDom();
+        state.notesDirty = false;
+        try {
+            await savePersonalNotesPrefs();
+        } catch (_) {
+            state.notesDirty = true;
+        }
+        if (state.notesDirty && !state.notesSaveTimer) {
+            state.notesSaveTimer = setTimeout(flushNotesAutosave, 1500);
+        }
+    }
+
+    function normalizeRemoteNotes(list) {
+        return (Array.isArray(list) ? list : [])
+            .filter((n) => n && n.id)
+            .map((n, i) => ({
+                id: String(n.id),
+                title: String(n.title || `Ghi chú ${i + 1}`),
+                content: String(n.content || ''),
+                images: Array.isArray(n.images) ? n.images.filter((img) => typeof img === 'string' && img.startsWith('data:image/')) : [],
+                updatedAt: Number(n.updatedAt) || 0
+            }));
+    }
+
+    // Merge notes coming from another window / device (per-note, newest updatedAt wins).
+    function applyRemotePersonalNotes(remoteRaw) {
+        if (isViewingAs() || !state.mounted) return;
+        const remote = normalizeRemoteNotes(remoteRaw);
+        if (!remote.length || !state.personalNotes.length) return;
+
+        captureNoteDraftFromDom();
+
+        const localMap = new Map(state.personalNotes.map((n) => [n.id, n]));
+        const remoteIds = new Set(remote.map((n) => n.id));
+        const merged = [];
+        let changed = false;
+
+        remote.forEach((rn) => {
+            const ln = localMap.get(rn.id);
+            if (!ln) {
+                if (state.notesDeletedIds.has(rn.id)) return;
+                merged.push(rn);
+                changed = true;
+            } else if ((rn.updatedAt || 0) > (ln.updatedAt || 0)) {
+                merged.push(rn);
+                changed = true;
+            } else {
+                merged.push(ln);
+            }
+        });
+
+        state.personalNotes.forEach((ln) => {
+            if (remoteIds.has(ln.id)) return;
+            const unsyncedLocal = !state.notesSyncedIds.has(ln.id);
+            if (unsyncedLocal || state.notesDirty || state.notesSavingCount > 0) {
+                merged.push(ln);
+            } else {
+                changed = true; // deleted from another window
+            }
+        });
+
+        remote.forEach((rn) => state.notesSyncedIds.add(rn.id));
+        if (!changed || !merged.length) return;
+
+        state.personalNotes = merged;
+        if (!merged.some((n) => n.id === state.activeNoteId)) {
+            state.activeNoteId = merged[0].id;
+        }
+        try { localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(state.personalNotes)); } catch (_) { }
+        refreshNotesViewPreservingFocus();
+    }
+
+    function refreshNotesViewPreservingFocus() {
+        if (state.activeView !== 'dashboard') return;
+        const ae = document.activeElement;
+        const focusId = ae && (ae.id === 'dash-personal-note' || ae.id === 'dash-note-title') ? ae.id : '';
+        const selStart = focusId ? ae.selectionStart : 0;
+        const selEnd = focusId ? ae.selectionEnd : 0;
+        const scrollTop = focusId ? ae.scrollTop : 0;
+        renderActiveView();
+        if (focusId) {
+            const next = document.getElementById(focusId);
+            if (next) {
+                next.focus();
+                try { next.setSelectionRange(selStart, selEnd); } catch (_) { }
+                next.scrollTop = scrollTop;
+            }
+        }
+    }
+
+    async function pullLatestPersonalNotes() {
+        if (isViewingAs() || !state.mounted || state.notesSavingCount > 0) return;
+        try {
+            const prefs = await global.WebToolAPI.getMyUiPreferences();
+            if (prefs && Array.isArray(prefs.personalNotes)) {
+                applyRemotePersonalNotes(prefs.personalNotes);
+            }
+        } catch (_) { }
     }
 
     function getAllCheckIdLinks() {
@@ -4089,14 +4259,18 @@
                             <section class="wt-card" style="display:flex;flex-direction:column;">
                                 <div class="wt-card-header">
                                     <h3 class="wt-card-title">📝 Ghi chú nhanh cá nhân</h3>
-                                    <div class="wt-row" style="gap:6px;">
-                                        <button type="button" id="dash-copy-note" class="wt-btn wt-btn-sm" title="Copy nội dung ghi chú đang mở">📋 Copy</button>
-                                        <button type="button" id="dash-save-note" class="wt-btn wt-btn-primary wt-btn-sm">💾 Lưu</button>
+                                    <div style="flex:1;min-width:160px;display:flex;align-items:center;gap:8px;margin:0 12px;">
+                                        <input id="dash-note-search" class="wt-input" style="flex:1;padding:6px 12px;font-size:12.5px;" type="search" placeholder="🔍 Tìm trong tất cả ghi chú (tiêu đề & nội dung)..." value="${esc(state.noteSearch || '')}" autocomplete="off">
+                                        <span id="dash-note-search-info" style="font-size:11px;color:var(--wt-text-muted);white-space:nowrap;"></span>
+                                    </div>
+                                    <div class="wt-row" style="gap:6px;align-items:center;">
+                                        <span id="dash-note-status" style="font-size:15px;font-weight:800;color:var(--wt-success);cursor:default;padding:0 4px;" title="Đã lưu & đồng bộ tự động">✓</span>
+                                        <button type="button" id="dash-add-note" class="wt-btn wt-btn-sm wt-btn-primary" title="Tạo ghi chú mới">➕</button>
+                                        <button type="button" id="dash-copy-note" class="wt-btn wt-btn-sm" title="Copy nội dung ghi chú đang mở">📋</button>
                                     </div>
                                 </div>
                                 <div class="wt-note-layout">
                                     <div class="wt-note-sidebar">
-                                        <button type="button" id="dash-add-note" class="wt-note-tab-add" title="Tạo ghi chú mới">➕ Ghi chú mới</button>
                                         <div class="wt-note-tabs">
                                             ${state.personalNotes.map((n) => `
                                                 <button type="button" class="wt-note-tab ${n.id === activeNote.id ? 'active' : ''}" data-note-tab="${esc(n.id)}" title="${esc(n.title)}">
@@ -4109,7 +4283,7 @@
                                         <div class="wt-row" style="gap:6px;">
                                             <input id="dash-note-title" class="wt-input" style="flex:1;padding:6px 10px;font-size:12.5px;font-weight:700;" type="text" maxlength="50" value="${esc(activeNote.title)}" placeholder="Tiêu đề ghi chú...">
                                             <label class="wt-btn wt-btn-sm" style="cursor:pointer;" title="Chèn ảnh (hoặc bấm Ctrl+V trực tiếp vào ô ghi chú)">
-                                                🖼
+                                                🖼️
                                                 <input id="dash-note-img-file" type="file" accept="image/*" style="display:none;">
                                             </label>
                                             ${state.personalNotes.length > 1 ? `<button type="button" id="dash-del-note" class="wt-btn wt-btn-sm wt-btn-danger" title="Xóa ghi chú này">🗑</button>` : ''}
@@ -4365,19 +4539,72 @@
             });
         });
 
-        const syncActiveNoteDraft = () => {
-            const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
-            if (!activeNote) return;
-            const titleEl = document.getElementById('dash-note-title');
-            const bodyEl = document.getElementById('dash-personal-note');
-            if (titleEl) activeNote.title = titleEl.value.trim() || activeNote.title;
-            if (bodyEl) activeNote.content = bodyEl.value;
-            activeNote.updatedAt = Date.now();
+        const syncActiveNoteDraft = () => captureNoteDraftFromDom();
+
+        // Search across all notes (title + content, accent-insensitive)
+        const normSearch = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase();
+        const applyNoteSearch = () => {
+            const q = normSearch(state.noteSearch || '').trim();
+            const infoEl = document.getElementById('dash-note-search-info');
+            let shown = 0;
+            el.querySelectorAll('[data-note-tab]').forEach((tab) => {
+                const n = state.personalNotes.find((x) => x.id === tab.getAttribute('data-note-tab'));
+                const hit = !q || (n && (normSearch(n.title).includes(q) || normSearch(n.content).includes(q)));
+                tab.style.display = hit ? '' : 'none';
+                if (hit) shown += 1;
+            });
+            if (infoEl) {
+                infoEl.textContent = q ? (shown ? `Tìm thấy ${shown}/${state.personalNotes.length} ghi chú` : 'Không tìm thấy ghi chú nào') : '';
+            }
         };
+        document.getElementById('dash-note-search')?.addEventListener('input', (e) => {
+            state.noteSearch = e.target.value;
+            applyNoteSearch();
+            // Auto-open the first matching note when the current one doesn't match
+            if (!normSearch(state.noteSearch).trim()) return;
+            const visibleTabs = Array.from(el.querySelectorAll('[data-note-tab]')).filter((t) => t.style.display !== 'none');
+            if (!visibleTabs.length) return;
+            if (visibleTabs.some((t) => t.getAttribute('data-note-tab') === state.activeNoteId)) return;
+            if (captureNoteDraftFromDom()) scheduleNotesAutosave(300);
+            state.activeNoteId = visibleTabs[0].getAttribute('data-note-tab');
+            renderDashboard(el);
+            const searchEl = document.getElementById('dash-note-search');
+            if (searchEl) {
+                searchEl.focus();
+                const len = searchEl.value.length;
+                try { searchEl.setSelectionRange(len, len); } catch (_) { }
+            }
+        });
+        document.getElementById('dash-note-search')?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                const first = Array.from(el.querySelectorAll('[data-note-tab]')).find((t) => t.style.display !== 'none');
+                if (first) first.click();
+            }
+        });
+        applyNoteSearch();
+
+        setNotesStatus(state.notesStatus || 'saved');
+
+        // Auto-save: every edit in title / body is saved (debounced) and synced to other windows
+        const noteBodyEl = document.getElementById('dash-personal-note');
+        const noteTitleEl = document.getElementById('dash-note-title');
+        noteBodyEl?.addEventListener('input', () => {
+            if (captureNoteDraftFromDom()) scheduleNotesAutosave();
+        });
+        noteTitleEl?.addEventListener('input', () => {
+            if (captureNoteDraftFromDom()) {
+                const active = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                const tabLabel = active && el.querySelector(`[data-note-tab="${active.id}"] span`);
+                if (tabLabel) tabLabel.textContent = active.title;
+                scheduleNotesAutosave();
+            }
+        });
+        noteBodyEl?.addEventListener('blur', () => flushNotesAutosave());
+        noteTitleEl?.addEventListener('blur', () => flushNotesAutosave());
 
         el.querySelectorAll('[data-note-tab]').forEach((tabBtn) => {
             tabBtn.addEventListener('click', () => {
-                syncActiveNoteDraft();
+                if (syncActiveNoteDraft()) scheduleNotesAutosave(300);
                 state.activeNoteId = tabBtn.getAttribute('data-note-tab');
                 renderDashboard(el);
             });
@@ -4385,6 +4612,7 @@
 
         document.getElementById('dash-add-note')?.addEventListener('click', () => {
             syncActiveNoteDraft();
+            state.notesDirty = false;
             const nextNum = state.personalNotes.length + 1;
             const newNote = {
                 id: 'note_' + Date.now(),
@@ -4411,8 +4639,11 @@
                 variant: 'danger'
             });
             if (!ok) return;
+            state.notesDeletedIds.add(activeNote.id);
+            state.notesSyncedIds.delete(activeNote.id);
             state.personalNotes = state.personalNotes.filter((n) => n.id !== activeNote.id);
             state.activeNoteId = state.personalNotes[0].id;
+            state.notesDirty = false;
             try {
                 await savePersonalNotesPrefs();
                 toast(`Đã xóa "${activeNote.title}".`, 'info');
@@ -4428,15 +4659,6 @@
             }
             const title = document.getElementById('dash-note-title')?.value.trim() || 'Ghi chú';
             copyText(val, `Đã copy: ${title}`);
-        });
-
-        document.getElementById('dash-save-note')?.addEventListener('click', async () => {
-            syncActiveNoteDraft();
-            try {
-                await savePersonalNotesPrefs();
-                toast('Đã lưu ghi chú cá nhân!', 'success');
-                renderDashboard(el);
-            } catch (err) { toast(err.message, 'error'); }
         });
 
         const attachImageToActiveNote = async (file) => {
@@ -12197,8 +12419,24 @@
             },
             onUsersChanged: () => {
                 if (isManagerOrAdmin()) reloadUsers();
+            },
+            onMyUserRowChanged: (freshUser) => {
+                // Another window / device saved personal notes -> merge them in live
+                const remoteNotes = freshUser?.ui_preferences?.personalNotes;
+                if (Array.isArray(remoteNotes)) applyRemotePersonalNotes(remoteNotes);
             }
         });
+
+        // When this window becomes visible/focused again, pull the latest notes (covers missed realtime events / large payloads)
+        if (state.notesVisibilityHandler) document.removeEventListener('visibilitychange', state.notesVisibilityHandler);
+        state.notesVisibilityHandler = () => {
+            if (document.visibilityState === 'hidden') {
+                flushNotesAutosave();
+            } else if (document.visibilityState === 'visible') {
+                pullLatestPersonalNotes();
+            }
+        };
+        document.addEventListener('visibilitychange', state.notesVisibilityHandler);
 
         // Start shared Onboard auto-fetch interval timer (configured globally in wt3_app_settings)
         startOnboardAutoFetchTimer();
@@ -12321,6 +12559,7 @@
             document.addEventListener('keydown', state.keydownHandler);
 
             state.pagehideHandler = () => {
+                flushNotesAutosave();
                 global.WebToolAPI?.markDeviceOffline?.();
             };
             global.addEventListener('pagehide', state.pagehideHandler);
@@ -12353,6 +12592,14 @@
             if (state.keydownHandler) { document.removeEventListener('keydown', state.keydownHandler); state.keydownHandler = null; }
             if (state.hashchangeHandler) { global.removeEventListener('hashchange', state.hashchangeHandler); state.hashchangeHandler = null; }
             if (state.pagehideHandler) { global.removeEventListener('pagehide', state.pagehideHandler); state.pagehideHandler = null; }
+            if (state.notesVisibilityHandler) { document.removeEventListener('visibilitychange', state.notesVisibilityHandler); state.notesVisibilityHandler = null; }
+            if (state.notesSaveTimer) { clearTimeout(state.notesSaveTimer); state.notesSaveTimer = null; }
+            state.notesDirty = false;
+            state.notesSavingCount = 0;
+            state.notesSyncedIds = new Set();
+            state.notesDeletedIds = new Set();
+            state.personalNotes = [];
+            state.activeNoteId = null;
             if (state.clipFocusHandler) { global.removeEventListener('focus', state.clipFocusHandler); state.clipFocusHandler = null; }
             if (state.ltOutsideClickHandler) { document.removeEventListener('mousedown', state.ltOutsideClickHandler); state.ltOutsideClickHandler = null; }
             closeConfirmDialog(false);

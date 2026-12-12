@@ -186,7 +186,7 @@
             }
             const script = document.createElement('script');
             script.id = 'wt-workspace-js';
-            script.src = 'app-workspace.js?v=50';
+            script.src = 'app-workspace.js?v=55';
             script.onload = () => {
                 workspaceAssetsLoaded = true;
                 resolve();
