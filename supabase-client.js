@@ -509,7 +509,7 @@
             return data || { status: 'ok', password: pwd, message: 'Đã cập nhật mật khẩu cho tài khoản Guest.' };
         },
 
-        async setMemberOnboardStaff(userId, staffId, staffName) {
+        async setMemberOnboardStaff(userId, staffId, staffName, workStartCT, workEndCT) {
             if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể gán nhân viên.');
             const client = requireClient();
             const cleanUserId = String(userId || '').trim();
@@ -534,10 +534,14 @@
             }
             if (!curPrefs || typeof curPrefs !== 'object') curPrefs = {};
 
-            const mergedPrefs = Object.assign({}, curPrefs, {
+            const patch = {
                 onboardStaffId: cleanStaffId,
                 onboardStaffName: cleanStaffName
-            });
+            };
+            if (workStartCT !== undefined) patch.workStartCT = String(workStartCT || '').trim();
+            if (workEndCT !== undefined) patch.workEndCT = String(workEndCT || '').trim();
+
+            const mergedPrefs = Object.assign({}, curPrefs, patch);
 
             const { data: updated, error: updateErr } = await client
                 .from(TABLES.users)
@@ -552,7 +556,7 @@
             return { status: 'ok', id: updated.id, ui_preferences: updated.ui_preferences };
         },
 
-        async setMemberLichTrucStaff(userId, staffName) {
+        async setMemberLichTrucStaff(userId, staffName, staffCode) {
             if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể gán nhân viên.');
             const client = requireClient();
             const cleanUserId = String(userId || '').trim();
@@ -561,7 +565,7 @@
 
             const { data: existing, error: fetchErr } = await client
                 .from(TABLES.users)
-                .select('id, ui_preferences')
+                .select('id, ui_preferences, staff_code')
                 .eq('id', cleanUserId)
                 .single();
 
@@ -579,17 +583,22 @@
                 lichTrucStaffName: cleanStaffName
             });
 
+            const updateBody = { ui_preferences: mergedPrefs };
+            if (staffCode !== undefined) {
+                updateBody.staff_code = String(staffCode || '').trim();
+            }
+
             const { data: updated, error: updateErr } = await client
                 .from(TABLES.users)
-                .update({ ui_preferences: mergedPrefs })
+                .update(updateBody)
                 .eq('id', cleanUserId)
-                .select('id, ui_preferences')
+                .select('id, ui_preferences, staff_code')
                 .single();
 
             if (updateErr || !updated) {
                 throw mapSupabaseError(updateErr, 'Chỉ Admin hoặc Manager mới có quyền gán nhân viên Lịch trực.');
             }
-            return { status: 'ok', id: updated.id, ui_preferences: updated.ui_preferences };
+            return { status: 'ok', id: updated.id, ui_preferences: updated.ui_preferences, staff_code: updated.staff_code };
         },
 
         async signOut() {
@@ -1381,6 +1390,56 @@
                 }, { onConflict: 'key' });
 
             if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền chỉnh khoảng cách fetch Onboard.');
+            return payload;
+        },
+
+        async getReminderGasConfig() {
+            const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbwwbw4TmBrNSU6IvQI66JXe2w_n1f6JYJim1lDUq2lsaC-CiAD2ZTBAUz_W2r_GJFyPeg/exec';
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.appSettings)
+                .select('value, updated_by_email')
+                .eq('key', 'reminder_gas_config')
+                .maybeSingle();
+
+            if (error || !data || !data.value) {
+                return { gasUrl: DEFAULT_GAS_URL, gasSecret: '', updatedBy: 'Mặc định hệ thống', updatedAt: 0 };
+            }
+            try {
+                const parsed = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
+                return {
+                    gasUrl: String(parsed?.gasUrl || '').trim() || DEFAULT_GAS_URL,
+                    gasSecret: String(parsed?.gasSecret || '').trim(),
+                    updatedBy: String(parsed?.updatedBy || data.updated_by_email || '').trim(),
+                    updatedAt: Number(parsed?.updatedAt || 0) || 0
+                };
+            } catch (_) {
+                return { gasUrl: DEFAULT_GAS_URL, gasSecret: '', updatedBy: 'Mặc định hệ thống', updatedAt: 0 };
+            }
+        },
+
+        async setReminderGasConfig({ gasUrl = '', gasSecret = '' } = {}) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể lưu cấu hình.');
+            const client = requireClient();
+            const cleanUrl = String(gasUrl || '').trim();
+            if (cleanUrl && !/^https:\/\/script\.google\.com\/macros\/s\/.+/.test(cleanUrl)) {
+                throw new Error('URL Google Apps Script phải bắt đầu bằng https://script.google.com/macros/s/...');
+            }
+            const user = currentUserCache;
+            const payload = {
+                gasUrl: cleanUrl,
+                gasSecret: String(gasSecret || '').trim(),
+                updatedBy: user ? (user.nickname || user.email || '') : '',
+                updatedAt: Date.now()
+            };
+            const { error } = await client
+                .from(TABLES.appSettings)
+                .upsert({
+                    key: 'reminder_gas_config',
+                    value: JSON.stringify(payload),
+                    updated_by_email: user ? user.email : null
+                }, { onConflict: 'key' });
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin hoặc Manager mới có quyền lưu Google Apps Script URL chung.');
             return payload;
         },
 

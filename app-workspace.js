@@ -194,6 +194,15 @@
         lichTrucCustomOrder: null, // null | string[] (lowercase staff keys)
         lichTrucMovingRowKey: null, // null | string (lowercase staff key currently being moved)
         lichTrucColFilterCloseHandler: null,
+        lichTrucPendingDiff: null, // null | { sheetRaw, sheetLabel, freshRows, countdown }
+        lichTrucDiffTimer: null,
+        lichTrucSheetsSyncedThisSession: false,
+        workShiftRemindedKeys: new Set(),
+        // Personal Reminders (/reminders)
+        personalReminders: [],
+        remindersFilter: 'upcoming', // 'upcoming' | 'today' | 'overdue' | 'completed' | 'all'
+        remindersSearch: '',
+        customRemindedKeys: new Set(),
         // Tip splitter state
         tipRows: [
             { name: 'Tech 1', amount: '' },
@@ -234,7 +243,10 @@
         smsVersionSelection: {},
         // Multi Personal Notes
         personalNotes: [],
+        personalNotesTrash: [],
         activeNoteId: null,
+        notesViewTab: 'active', // 'active' | 'trash'
+        notesViewSearch: '',
         notesSaveTimer: null,
         notesDirty: false,
         notesSavingCount: 0,
@@ -447,6 +459,30 @@
         }
     }
 
+    const NOTES_TRASH_STORAGE_KEY = 'wt4_personal_notes_trash_v1';
+    const NOTES_TRASH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+    function prunePersonalNotesTrash(rawList) {
+        const now = Date.now();
+        return (Array.isArray(rawList) ? rawList : [])
+            .filter((n) => n && n.id)
+            .map((n, i) => ({
+                id: String(n.id),
+                title: String(n.title || `Ghi chú ${i + 1}`),
+                content: String(n.content || ''),
+                images: Array.isArray(n.images) ? n.images.filter((img) => typeof img === 'string' && img.startsWith('data:image/')) : [],
+                updatedAt: Number(n.updatedAt) || now,
+                deletedAt: Number(n.deletedAt) || now
+            }))
+            .filter((n) => (now - n.deletedAt) < NOTES_TRASH_TTL_MS)
+            .sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0));
+    }
+
+    function getTrashDaysRemaining(deletedAt) {
+        const remMs = NOTES_TRASH_TTL_MS - (Date.now() - (Number(deletedAt) || Date.now()));
+        return Math.max(1, Math.ceil(remMs / (24 * 60 * 60 * 1000)));
+    }
+
     function loadPersonalNotesPrefs() {
         const backendNotes = state.user?.ui_preferences?.personalNotes;
         if (Array.isArray(backendNotes) && backendNotes.length) {
@@ -489,6 +525,22 @@
                 }];
             }
         }
+
+        // Load & auto-prune 30-day trash
+        const backendTrash = state.user?.ui_preferences?.personalNotesTrash;
+        if (Array.isArray(backendTrash)) {
+            state.personalNotesTrash = prunePersonalNotesTrash(backendTrash);
+        } else if (!isViewingAs()) {
+            try {
+                const rawT = localStorage.getItem(NOTES_TRASH_STORAGE_KEY);
+                state.personalNotesTrash = rawT ? prunePersonalNotesTrash(JSON.parse(rawT)) : [];
+            } catch (_) {
+                state.personalNotesTrash = [];
+            }
+        } else {
+            state.personalNotesTrash = [];
+        }
+
         if (!state.personalNotes.some((n) => n.id === state.activeNoteId)) {
             state.activeNoteId = state.personalNotes[0].id;
         }
@@ -496,8 +548,6 @@
 
     function setNotesStatus(status) {
         state.notesStatus = status;
-        const statusEl = document.getElementById('dash-note-status');
-        if (!statusEl) return;
         const map = {
             saved: { text: '✓', title: 'Đã lưu & đồng bộ tự động', color: 'var(--wt-success)' },
             saving: { text: '⟳', title: 'Đang lưu...', color: 'var(--wt-text-muted)' },
@@ -505,9 +555,13 @@
             error: { text: '⚠', title: 'Lưu lỗi — sẽ tự thử lại', color: 'var(--wt-danger)' }
         };
         const m = map[status] || map.saved;
-        statusEl.textContent = m.text;
-        statusEl.title = m.title;
-        statusEl.style.color = m.color;
+        ['dash-note-status', 'notes-page-status'].forEach((id) => {
+            const statusEl = document.getElementById(id);
+            if (!statusEl) return;
+            statusEl.textContent = m.text;
+            statusEl.title = m.title;
+            statusEl.style.color = m.color;
+        });
     }
 
     async function savePersonalNotesPrefs() {
@@ -515,8 +569,10 @@
             toast('Đang ở chế độ xem tài khoản khác — không thể lưu thay đổi.', 'warning');
             return;
         }
+        state.personalNotesTrash = prunePersonalNotesTrash(state.personalNotesTrash);
         try {
             localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(state.personalNotes));
+            localStorage.setItem(NOTES_TRASH_STORAGE_KEY, JSON.stringify(state.personalNotesTrash));
         } catch (_) { }
         const active = state.personalNotes.find((n) => n.id === state.activeNoteId) || state.personalNotes[0];
         if (active && state.user) {
@@ -527,12 +583,22 @@
         try {
             const tasks = [];
             if (global.WebToolAPI?.updateUiPreferences) {
-                tasks.push(global.WebToolAPI.updateUiPreferences({ personalNotes: state.personalNotes }));
+                tasks.push(global.WebToolAPI.updateUiPreferences({
+                    personalNotes: state.personalNotes,
+                    personalNotesTrash: state.personalNotesTrash
+                }));
             }
             if (active && global.WebToolAPI?.saveToDoList) {
                 tasks.push(global.WebToolAPI.saveToDoList(active.content));
             }
             await Promise.all(tasks);
+            if (state.user) {
+                state.user.ui_preferences = {
+                    ...(state.user.ui_preferences || {}),
+                    personalNotes: state.personalNotes,
+                    personalNotesTrash: state.personalNotesTrash
+                };
+            }
             state.personalNotes.forEach((n) => state.notesSyncedIds.add(n.id));
             setNotesStatus(state.notesDirty ? 'dirty' : 'saved');
         } catch (err) {
@@ -543,13 +609,59 @@
         }
     }
 
+    async function movePersonalNoteToTrash(noteId) {
+        const target = state.personalNotes.find((n) => n.id === noteId);
+        if (!target) return null;
+        state.notesDeletedIds.add(target.id);
+        state.notesSyncedIds.delete(target.id);
+        state.personalNotes = state.personalNotes.filter((n) => n.id !== target.id);
+        if (state.personalNotes.length === 0) {
+            state.personalNotes = [{
+                id: 'note_' + Date.now(),
+                title: 'Ghi chú 1',
+                content: '',
+                images: [],
+                updatedAt: Date.now()
+            }];
+        }
+        state.personalNotesTrash = prunePersonalNotesTrash([
+            { ...target, deletedAt: Date.now() },
+            ...state.personalNotesTrash.filter((t) => t.id !== target.id)
+        ]);
+        if (!state.personalNotes.some((n) => n.id === state.activeNoteId)) {
+            state.activeNoteId = state.personalNotes[0].id;
+        }
+        state.notesDirty = false;
+        await savePersonalNotesPrefs();
+        return target;
+    }
+
+    async function restorePersonalNoteFromTrash(noteId) {
+        const target = state.personalNotesTrash.find((n) => n.id === noteId);
+        if (!target) return null;
+        const restored = {
+            id: target.id,
+            title: target.title,
+            content: target.content,
+            images: Array.isArray(target.images) ? target.images : [],
+            updatedAt: Date.now()
+        };
+        state.notesDeletedIds.delete(restored.id);
+        state.personalNotesTrash = state.personalNotesTrash.filter((n) => n.id !== noteId);
+        state.personalNotes = [restored, ...state.personalNotes.filter((n) => n.id !== restored.id)];
+        state.activeNoteId = restored.id;
+        state.notesDirty = false;
+        await savePersonalNotesPrefs();
+        return restored;
+    }
+
     // Read the latest title/body from the editor into the active note. Returns true if anything changed.
     function captureNoteDraftFromDom() {
         const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
         if (!activeNote) return false;
         let changed = false;
-        const titleEl = document.getElementById('dash-note-title');
-        const bodyEl = document.getElementById('dash-personal-note');
+        const titleEl = document.getElementById('dash-note-title') || document.getElementById('notes-page-title');
+        const bodyEl = document.getElementById('dash-personal-note') || document.getElementById('notes-page-body');
         if (titleEl) {
             const t = titleEl.value.trim() || activeNote.title;
             if (t !== activeNote.title) { activeNote.title = t; changed = true; }
@@ -650,9 +762,9 @@
     }
 
     function refreshNotesViewPreservingFocus() {
-        if (state.activeView !== 'dashboard') return;
+        if (state.activeView !== 'dashboard' && state.activeView !== 'notes') return;
         const ae = document.activeElement;
-        const focusId = ae && (ae.id === 'dash-personal-note' || ae.id === 'dash-note-title') ? ae.id : '';
+        const focusId = ae && ['dash-personal-note', 'dash-note-title', 'notes-page-body', 'notes-page-title'].includes(ae.id) ? ae.id : '';
         const selStart = focusId ? ae.selectionStart : 0;
         const selEnd = focusId ? ae.selectionEnd : 0;
         const scrollTop = focusId ? ae.scrollTop : 0;
@@ -671,6 +783,9 @@
         if (isViewingAs() || !state.mounted || state.notesSavingCount > 0) return;
         try {
             const prefs = await global.WebToolAPI.getMyUiPreferences();
+            if (prefs && Array.isArray(prefs.personalNotesTrash)) {
+                state.personalNotesTrash = prunePersonalNotesTrash(prefs.personalNotesTrash);
+            }
             if (prefs && Array.isArray(prefs.personalNotes)) {
                 applyRemotePersonalNotes(prefs.personalNotes);
             }
@@ -865,6 +980,7 @@
         loadCheckIdPrefs();
         loadCustomDockPrefs();
         loadPersonalNotesPrefs();
+        loadPersonalRemindersPrefs();
 
         if (state.activeView === 'users' && !isManagerOrAdmin()) {
             state.activeView = 'dashboard';
@@ -1055,9 +1171,12 @@
             documents: { title: 'Kho tài liệu', icon: '📚' },
             sms: { title: 'Tin nhắn mẫu (SMS)', icon: '💬' },
             links: { title: 'Liên kết nhanh', icon: '🌐' },
+            notes: { title: 'Ghi chú cá nhân', icon: '📝' },
             onboard: { title: 'Lịch Onboard', icon: '📅' },
             schedule: { title: 'Lịch trực cuối tuần', icon: '🗓' },
+            reminders: { title: 'Quản lý nhắc hẹn', icon: '⏰' },
             tools: { title: 'Công cụ hỗ trợ', icon: '🛠' },
+            game: { title: 'Game', icon: '🎮' },
             users: { title: 'Quản lý thành viên', icon: '👥' },
             settings: { title: 'Cài đặt', icon: '⚙️' },
             profile: { title: 'Hồ sơ', icon: '👤' }
@@ -1077,6 +1196,7 @@
         loadCheckIdPrefs();
         loadCustomDockPrefs();
         loadPersonalNotesPrefs();
+        loadPersonalRemindersPrefs();
 
         state.mountEl.innerHTML = `
             <div class="wt-app">
@@ -1103,11 +1223,16 @@
                         ${navBtn('documents', '📚', 'Kho tài liệu', 'badge-nav-docs')}
                         ${navBtn('sms', '💬', 'Tin nhắn mẫu (SMS)')}
                         ${navBtn('links', '🌐', 'Liên kết nhanh')}
+                        ${navBtn('notes', '📝', 'Ghi chú (Note)')}
 
                         <div class="wt-nav-section-label">Vận hành &amp; Lịch</div>
                         ${navBtn('onboard', '📅', 'Lịch Onboard')}
                         ${navBtn('schedule', '🗓', 'Lịch trực')}
+                        ${navBtn('reminders', '⏰', 'Nhắc hẹn', 'badge-nav-reminders')}
                         ${navBtn('tools', '🛠', 'Handy Tools')}
+
+                        <div class="wt-nav-section-label">Giải trí</div>
+                        ${navBtn('game', '🎮', 'Game')}
 
                         ${isManagerOrAdmin() ? `
                             <div class="wt-nav-section-label">Quản trị</div>
@@ -2564,6 +2689,71 @@
                     </div>
                 ` : ''))}
 
+                ${(() => {
+                    const ws = parseHHMMToMinutes24(state.user?.ui_preferences?.workStartCT);
+                    const we = parseHHMMToMinutes24(state.user?.ui_preferences?.workEndCT);
+                    if (ws === null && we === null) return '';
+                    return `
+                        <div class="wt-notif-section-card">
+                            <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;">
+                                <strong style="font-size:13px;">🕒 Giờ làm việc hôm nay (Central Time — CT)</strong>
+                                <button type="button" id="notif-edit-workhours" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Đổi giờ →</button>
+                            </div>
+                            <div style="font-size:12.5px;color:var(--wt-text-secondary);display:flex;gap:14px;flex-wrap:wrap;">
+                                ${ws !== null ? `<span>🟢 Check-in: <b>${esc(formatMinutes12h(ws))} CT</b></span>` : ''}
+                                ${we !== null ? `<span>🔵 Check-out: <b>${esc(formatMinutes12h(we))} CT</b></span>` : ''}
+                            </div>
+                            <div style="font-size:11px;color:var(--wt-text-muted);">🔔 Tự động nhắc trước 15 phút, đúng giờ và sau 5 phút.</div>
+                        </div>
+                    `;
+                })()}
+
+                ${(() => {
+                    const nowMsRem = Date.now();
+                    const activeRems = (state.personalReminders || [])
+                        .filter((r) => !r.completed)
+                        .map((r) => ({ r, ms: getReminderTargetMs(r) }))
+                        .sort((a, b) => a.ms - b.ms);
+                    const previewRems = activeRems.slice(0, 4);
+                    return `
+                        <div class="wt-notif-section-card">
+                            <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;">
+                                <strong style="font-size:13px;">⏰ Nhắc hẹn cá nhân (${activeRems.length})</strong>
+                                <div class="wt-row" style="gap:6px;">
+                                    <button type="button" id="notif-add-reminder" class="wt-btn wt-btn-primary wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">+ Tạo mới</button>
+                                    <button type="button" id="notif-go-reminders" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Quản lý nhắc hẹn →</button>
+                                </div>
+                            </div>
+                            ${previewRems.length === 0
+                                ? `<div style="font-size:12px;color:var(--wt-text-muted);padding:4px 0;">Chưa có nhắc hẹn cá nhân nào đang chờ. Bấm <b>+ Tạo mới</b> để đặt lịch nhắc.</div>`
+                                : `<div class="wt-notif-ob-list">
+                                    ${previewRems.map(({ r, ms }) => {
+                                        const diffMin = Math.round((ms - nowMsRem) / 60000);
+                                        let cdBadge = '';
+                                        if (diffMin < 0) {
+                                            cdBadge = `<span class="wt-notif-cd is-urgent">⚠️ Quá hạn ${esc(formatMinutesCountdownVN(Math.abs(diffMin)))}</span>`;
+                                        } else if (diffMin === 0) {
+                                            cdBadge = `<span class="wt-notif-cd is-live">🔔 Đang tới giờ</span>`;
+                                        } else if (diffMin <= 60) {
+                                            cdBadge = `<span class="wt-notif-cd is-soon">⏳ Còn ${esc(formatMinutesCountdownVN(diffMin))}</span>`;
+                                        } else {
+                                            cdBadge = `<span class="wt-notif-cd is-upcoming">⏳ Còn ${esc(formatMinutesCountdownVN(diffMin))}</span>`;
+                                        }
+                                        return `
+                                            <button type="button" class="wt-notif-ob-item" data-notif-rem-id="${esc(r.id)}" title="Bấm để xem hoặc chỉnh sửa nhắc hẹn">
+                                                <div class="wt-notif-ob-top">
+                                                    <span class="wt-notif-ob-time">🕒 ${esc(r.time)} (${esc(r.timezone)}) • ${esc(formatReminderDateVN(r.date))}</span>
+                                                    ${cdBadge}
+                                                </div>
+                                                <div class="wt-notif-ob-title">${r.priority === 'high' ? '🔴 ' : ''}${esc(r.title)}</div>
+                                            </button>
+                                        `;
+                                    }).join('')}
+                                </div>`}
+                        </div>
+                    `;
+                })()}
+
                 ${!missingOnboardId ? `
                     <div class="wt-notif-section-card">
                         <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;">
@@ -2718,6 +2908,24 @@
             document.getElementById('notif-go-profile-done')?.addEventListener('click', () => {
                 closeModal();
                 navigate('profile');
+            });
+            document.getElementById('notif-edit-workhours')?.addEventListener('click', () => {
+                closeModal();
+                navigate('profile');
+            });
+            document.getElementById('notif-go-reminders')?.addEventListener('click', () => {
+                closeModal();
+                navigate('reminders');
+            });
+            document.getElementById('notif-add-reminder')?.addEventListener('click', () => {
+                openReminderModal(null, () => openNotificationsModal());
+            });
+            document.querySelectorAll('[data-notif-rem-id]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const id = btn.getAttribute('data-notif-rem-id');
+                    const item = (state.personalReminders || []).find((r) => r.id === id);
+                    if (item) openReminderModal(item, () => openNotificationsModal());
+                });
             });
             document.getElementById('notif-go-onboard')?.addEventListener('click', () => {
                 closeModal();
@@ -2874,6 +3082,13 @@
         if (navUsers) {
             navUsers.textContent = String(pendingUsers);
             navUsers.className = 'wt-nav-badge wt-nav-badge-warn' + (pendingUsers === 0 ? ' hidden-el' : '');
+        }
+
+        const activeRemCount = (state.personalReminders || []).filter((r) => !r.completed).length;
+        const navRem = document.getElementById('badge-nav-reminders');
+        if (navRem) {
+            navRem.textContent = activeRemCount > 99 ? '99+' : String(activeRemCount);
+            navRem.classList.toggle('hidden-el', activeRemCount === 0);
         }
     }
 
@@ -4033,9 +4248,12 @@
         documents: 'documents',
         sms: 'sms',
         links: 'links',
+        notes: 'note',
         onboard: 'onboard',
         schedule: 'schedule',
+        reminders: 'reminders',
         tools: 'tools',
+        game: 'game',
         users: 'users',
         settings: 'settings',
         profile: 'profile'
@@ -4049,9 +4267,13 @@
         documents: 'documents',
         sms: 'sms',
         links: 'links',
+        note: 'notes',
+        notes: 'notes',
         onboard: 'onboard',
         schedule: 'schedule',
+        reminders: 'reminders',
         tools: 'tools',
+        game: 'game',
         users: 'users',
         settings: 'settings',
         profile: 'profile'
@@ -4117,9 +4339,12 @@
             case 'documents': renderDocumentsView(container); break;
             case 'sms': renderSmsView(container); break;
             case 'links': renderQuickLinksView(container); break;
+            case 'notes': renderNotesView(container); break;
             case 'onboard': renderOnboardView(container); break;
             case 'schedule': renderScheduleView(container); break;
+            case 'reminders': renderRemindersView(container); break;
             case 'tools': renderToolsView(container); break;
+            case 'game': renderGameView(container); break;
             case 'users': renderUsersView(container); break;
             case 'settings': renderSettingsView(container); break;
             case 'profile': renderProfileView(container); break;
@@ -4265,6 +4490,7 @@
                                     </div>
                                     <div class="wt-row" style="gap:6px;align-items:center;">
                                         <span id="dash-note-status" style="font-size:15px;font-weight:800;color:var(--wt-success);cursor:default;padding:0 4px;" title="Đã lưu & đồng bộ tự động">✓</span>
+                                        <button type="button" id="dash-open-notes-tab" class="wt-btn wt-btn-sm" title="Mở trang quản lý Ghi chú cá nhân &amp; Thùng rác 30 ngày">Quản lý${state.personalNotesTrash.length ? ` (🗑${state.personalNotesTrash.length})` : ''} →</button>
                                         <button type="button" id="dash-add-note" class="wt-btn wt-btn-sm wt-btn-primary" title="Tạo ghi chú mới">➕</button>
                                         <button type="button" id="dash-copy-note" class="wt-btn wt-btn-sm" title="Copy nội dung ghi chú đang mở">📋</button>
                                     </div>
@@ -4628,25 +4854,25 @@
             document.getElementById('dash-note-title')?.focus();
         });
 
+        document.getElementById('dash-open-notes-tab')?.addEventListener('click', () => {
+            if (syncActiveNoteDraft()) flushNotesAutosave();
+            navigate('notes');
+        });
+
         document.getElementById('dash-del-note')?.addEventListener('click', async () => {
             if (state.personalNotes.length <= 1) return;
             const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
             if (!activeNote) return;
             const ok = await openConfirmDialog({
-                title: 'Xóa ghi chú',
-                message: `Bạn có chắc muốn xóa ghi chú "${activeNote.title}"?`,
-                confirmText: 'Xóa ghi chú',
+                title: 'Chuyển ghi chú vào Thùng rác',
+                message: `Chuyển ghi chú "${activeNote.title}" vào Thùng rác? Bạn có thể khôi phục trong vòng 30 ngày tại tab Ghi chú (/note).`,
+                confirmText: 'Chuyển vào thùng rác',
                 variant: 'danger'
             });
             if (!ok) return;
-            state.notesDeletedIds.add(activeNote.id);
-            state.notesSyncedIds.delete(activeNote.id);
-            state.personalNotes = state.personalNotes.filter((n) => n.id !== activeNote.id);
-            state.activeNoteId = state.personalNotes[0].id;
-            state.notesDirty = false;
             try {
-                await savePersonalNotesPrefs();
-                toast(`Đã xóa "${activeNote.title}".`, 'info');
+                await movePersonalNoteToTrash(activeNote.id);
+                toast(`Đã chuyển "${activeNote.title}" vào Thùng rác (lưu 30 ngày).`, 'info');
                 renderDashboard(el);
             } catch (err) { toast(err.message, 'error'); }
         });
@@ -5187,7 +5413,7 @@
                 <div class="wt-doc-list">
                     ${filtered.length === 0
                 ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);">Không có tài liệu nào khớp bộ lọc.</div>`
-                : filtered.slice(0, 120).map((d) => {
+                : filtered.map((d) => {
                     const isFav = state.favoriteIds.has(String(d.id));
                     return `
                                 <div class="wt-doc-card">
@@ -5203,7 +5429,6 @@
                                 </div>
                             `;
                 }).join('')}
-                    ${filtered.length > 120 ? `<div class="wt-card" style="text-align:center;color:var(--wt-text-muted);font-size:13px;">Đang hiển thị 120 kết quả đầu tiên — hãy gõ thêm từ khóa hoặc chọn Tag để thu hẹp.</div>` : ''}
                 </div>
             </div>
         `;
@@ -6433,6 +6658,360 @@
     }
 
     // ========================================================================
+    // VIEW 4B: PERSONAL NOTES MANAGER (/note) + 30-DAY TRASH
+    // ========================================================================
+
+    function renderNotesView(el) {
+        if (!state.personalNotes.length) loadPersonalNotesPrefs();
+        state.personalNotesTrash = prunePersonalNotesTrash(state.personalNotesTrash);
+
+        const normSearch = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase();
+        const q = normSearch(state.notesViewSearch || '').trim();
+        const isTrashTab = state.notesViewTab === 'trash';
+
+        const filteredNotes = state.personalNotes.filter((n) =>
+            !q || normSearch(n.title).includes(q) || normSearch(n.content).includes(q)
+        );
+        const filteredTrash = state.personalNotesTrash.filter((n) =>
+            !q || normSearch(n.title).includes(q) || normSearch(n.content).includes(q)
+        );
+
+        let activeNote = filteredNotes.find((n) => n.id === state.activeNoteId)
+            || state.personalNotes.find((n) => n.id === state.activeNoteId)
+            || filteredNotes[0]
+            || state.personalNotes[0];
+        if (activeNote && activeNote.id !== state.activeNoteId) {
+            state.activeNoteId = activeNote.id;
+        }
+
+        el.innerHTML = `
+            <div class="wt-stack-md">
+                <div class="wt-card" style="padding:12px 16px;">
+                    <div class="wt-row-between" style="flex-wrap:wrap;gap:10px;">
+                        <div class="wt-subtabs" role="tablist">
+                            <button type="button" class="wt-subtab-btn ${!isTrashTab ? 'active' : ''}" data-notes-subtab="active">📝 Ghi chú của tôi (${state.personalNotes.length})</button>
+                            <button type="button" class="wt-subtab-btn ${isTrashTab ? 'active' : ''}" data-notes-subtab="trash">🗑 Thùng rác 30 ngày (${state.personalNotesTrash.length})</button>
+                        </div>
+                        <div class="wt-row" style="flex:1;justify-content:flex-end;gap:8px;min-width:240px;">
+                            <input id="notes-page-search" class="wt-input" style="max-width:300px;flex:1;" type="text" placeholder="🔍 Tìm ghi chú theo tiêu đề hoặc nội dung..." value="${esc(state.notesViewSearch || '')}">
+                            ${!isTrashTab
+                                ? `<button type="button" id="notes-page-add" class="wt-btn wt-btn-primary wt-btn-sm">➕ Tạo ghi chú mới</button>`
+                                : (state.personalNotesTrash.length
+                                    ? `<button type="button" id="notes-page-empty-trash" class="wt-btn wt-btn-danger wt-btn-sm">🧹 Dọn sạch thùng rác</button>`
+                                    : '')}
+                        </div>
+                    </div>
+                </div>
+
+                ${isTrashTab ? `
+                    <div class="wt-card wt-stack-md">
+                        <div class="wt-row-between" style="flex-wrap:wrap;gap:8px;">
+                            <div>
+                                <h3 class="wt-card-title">🗑 Thùng rác Ghi chú cá nhân (${filteredTrash.length})</h3>
+                                <div style="font-size:12px;color:var(--wt-text-muted);margin-top:3px;">Các ghi chú bị xóa được giữ lại trong <b>30 ngày</b> trước khi tự động xóa vĩnh viễn khỏi hệ thống.</div>
+                            </div>
+                        </div>
+                        ${filteredTrash.length === 0
+                            ? `<div style="text-align:center;padding:36px 12px;color:var(--wt-text-muted);font-size:13px;">${q ? 'Không tìm thấy ghi chú nào trong thùng rác khớp từ khóa.' : 'Thùng rác đang trống.'}</div>`
+                            : `<div class="wt-notes-trash-grid">
+                                ${filteredTrash.map((n) => {
+                                    const daysLeft = getTrashDaysRemaining(n.deletedAt);
+                                    const imgCount = Array.isArray(n.images) ? n.images.length : 0;
+                                    const snippet = String(n.content || '').trim() || '(Không có nội dung)';
+                                    return `
+                                        <div class="wt-notes-trash-card">
+                                            <div class="wt-row-between" style="gap:8px;align-items:flex-start;">
+                                                <div style="font-weight:800;font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(n.title)}">${esc(n.title)}</div>
+                                                <span class="wt-notes-ttl-badge ${daysLeft <= 5 ? 'is-urgent' : ''}" title="Tự động xóa vĩnh viễn sau ${daysLeft} ngày">⏳ Còn ${daysLeft} ngày</span>
+                                            </div>
+                                            <div class="wt-notes-trash-preview">${esc(snippet)}</div>
+                                            <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:8px;border-top:1px dashed var(--wt-border);">
+                                                <span style="font-size:11px;color:var(--wt-text-muted);">
+                                                    Xóa lúc ${esc(formatDateTimeVN(n.deletedAt))}${imgCount ? ` • 🖼 ${imgCount} ảnh` : ''}
+                                                </span>
+                                                <div class="wt-row" style="gap:6px;">
+                                                    <button type="button" class="wt-btn wt-btn-sm wt-btn-primary" data-note-restore="${esc(n.id)}">↩️ Khôi phục</button>
+                                                    <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-note-hard-del="${esc(n.id)}" title="Xóa vĩnh viễn ngay">🗑 Xóa hẳn</button>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    `;
+                                }).join('')}
+                            </div>`}
+                    </div>
+                ` : `
+                    <div class="wt-card wt-notes-page-card">
+                        <div class="wt-notes-page-layout">
+                            <aside class="wt-notes-page-sidebar">
+                                <div class="wt-notes-page-list">
+                                    ${filteredNotes.length === 0
+                                        ? `<div style="padding:18px 8px;text-align:center;font-size:12.5px;color:var(--wt-text-muted);">Không tìm thấy ghi chú nào.</div>`
+                                        : filteredNotes.map((n) => {
+                                            const isAct = activeNote && n.id === activeNote.id;
+                                            const snippet = String(n.content || '').replace(/\s+/g, ' ').trim();
+                                            const imgCount = Array.isArray(n.images) ? n.images.length : 0;
+                                            return `
+                                                <button type="button" class="wt-notes-page-item ${isAct ? 'active' : ''}" data-notes-page-pick="${esc(n.id)}">
+                                                    <div class="wt-notes-page-item-title">${esc(n.title)}</div>
+                                                    <div class="wt-notes-page-item-snippet">${esc(snippet || '(Trống)')}</div>
+                                                    <div class="wt-notes-page-item-meta">
+                                                        <span>${esc(n.updatedAt ? formatRelativeTimeVN(n.updatedAt) : '')}</span>
+                                                        ${imgCount ? `<span>🖼 ${imgCount}</span>` : ''}
+                                                    </div>
+                                                </button>
+                                            `;
+                                        }).join('')}
+                                </div>
+                            </aside>
+
+                            <section class="wt-notes-page-editor">
+                                ${activeNote ? `
+                                    <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                                        <input id="notes-page-title" class="wt-input" style="flex:1;min-width:200px;font-weight:800;font-size:14.5px;" type="text" maxlength="80" value="${esc(activeNote.title)}" placeholder="Tiêu đề ghi chú...">
+                                        <span id="notes-page-status" style="font-size:16px;font-weight:800;color:var(--wt-success);padding:0 4px;" title="Đã lưu &amp; đồng bộ tự động">✓</span>
+                                        <button type="button" id="notes-page-copy" class="wt-btn wt-btn-sm" title="Copy nội dung ghi chú">📋 Copy</button>
+                                        <label class="wt-btn wt-btn-sm" style="cursor:pointer;" title="Chèn ảnh (hoặc bấm Ctrl+V trực tiếp vào ô nội dung)">
+                                            🖼️ Ảnh
+                                            <input id="notes-page-img-file" type="file" accept="image/*" style="display:none;">
+                                        </label>
+                                        <button type="button" id="notes-page-del" class="wt-btn wt-btn-sm wt-btn-danger" title="Chuyển ghi chú này vào Thùng rác (lưu 30 ngày)">🗑 Xóa</button>
+                                    </div>
+                                    <textarea id="notes-page-body" class="wt-textarea wt-notes-page-textarea" placeholder="Nhập nội dung ghi chú hoặc bấm Ctrl+V để dán trực tiếp hình ảnh (tự lưu &amp; đồng bộ lên Supabase)...">${esc(activeNote.content)}</textarea>
+                                    ${Array.isArray(activeNote.images) && activeNote.images.length ? `
+                                        <div class="wt-note-images">
+                                            ${activeNote.images.map((imgSrc, imgIdx) => `
+                                                <div class="wt-note-img-thumb" data-notes-img-view="${imgIdx}" title="Bấm để xem ảnh lớn">
+                                                    <img src="${imgSrc}" alt="Ảnh #${imgIdx + 1}">
+                                                    <button type="button" class="wt-note-img-del" data-notes-img-del="${imgIdx}" title="Xóa ảnh này">✕</button>
+                                                </div>
+                                            `).join('')}
+                                        </div>
+                                    ` : ''}
+                                ` : ''}
+                            </section>
+                        </div>
+                    </div>
+                `}
+            </div>
+        `;
+
+        // Bind sub-tabs & search
+        el.querySelectorAll('[data-notes-subtab]').forEach((b) => {
+            b.addEventListener('click', () => {
+                if (!isTrashTab && captureNoteDraftFromDom()) flushNotesAutosave();
+                state.notesViewTab = b.getAttribute('data-notes-subtab') || 'active';
+                renderNotesView(el);
+            });
+        });
+
+        const searchInp = document.getElementById('notes-page-search');
+        searchInp?.addEventListener('input', () => {
+            state.notesViewSearch = searchInp.value;
+            renderNotesView(el);
+            const nextInp = document.getElementById('notes-page-search');
+            if (nextInp) {
+                nextInp.focus();
+                try { nextInp.setSelectionRange(nextInp.value.length, nextInp.value.length); } catch (_) { }
+            }
+        });
+
+        if (isTrashTab) {
+            document.getElementById('notes-page-empty-trash')?.addEventListener('click', async () => {
+                const ok = await openConfirmDialog({
+                    title: 'Dọn sạch thùng rác',
+                    message: `Xóa vĩnh viễn toàn bộ ${state.personalNotesTrash.length} ghi chú trong thùng rác? Thao tác này không thể hoàn tác.`,
+                    confirmText: 'Xóa vĩnh viễn tất cả',
+                    variant: 'danger'
+                });
+                if (!ok) return;
+                state.personalNotesTrash = [];
+                try {
+                    await savePersonalNotesPrefs();
+                    toast('Đã dọn sạch thùng rác ghi chú.', 'info');
+                    renderNotesView(el);
+                } catch (err) { toast(err.message, 'error'); }
+            });
+
+            el.querySelectorAll('[data-note-restore]').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    const id = btn.getAttribute('data-note-restore');
+                    try {
+                        const restored = await restorePersonalNoteFromTrash(id);
+                        if (restored) {
+                            state.notesViewTab = 'active';
+                            toast(`Đã khôi phục "${restored.title}"!`, 'success');
+                            renderNotesView(el);
+                        }
+                    } catch (err) { toast(err.message, 'error'); }
+                });
+            });
+
+            el.querySelectorAll('[data-note-hard-del]').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    const id = btn.getAttribute('data-note-hard-del');
+                    const target = state.personalNotesTrash.find((n) => n.id === id);
+                    if (!target) return;
+                    const ok = await openConfirmDialog({
+                        title: 'Xóa vĩnh viễn ghi chú',
+                        message: `Xóa vĩnh viễn ghi chú "${target.title}"? Bạn sẽ không thể khôi phục lại.`,
+                        confirmText: 'Xóa vĩnh viễn',
+                        variant: 'danger'
+                    });
+                    if (!ok) return;
+                    state.personalNotesTrash = state.personalNotesTrash.filter((n) => n.id !== id);
+                    try {
+                        await savePersonalNotesPrefs();
+                        toast(`Đã xóa vĩnh viễn "${target.title}".`, 'info');
+                        renderNotesView(el);
+                    } catch (err) { toast(err.message, 'error'); }
+                });
+            });
+            return;
+        }
+
+        // Active Notes bindings
+        setNotesStatus(state.notesStatus || 'saved');
+
+        document.getElementById('notes-page-add')?.addEventListener('click', () => {
+            captureNoteDraftFromDom();
+            state.notesDirty = false;
+            const nextNum = state.personalNotes.length + 1;
+            const newNote = {
+                id: 'note_' + Date.now(),
+                title: `Ghi chú ${nextNum}`,
+                content: '',
+                images: [],
+                updatedAt: Date.now()
+            };
+            state.personalNotes.unshift(newNote);
+            state.activeNoteId = newNote.id;
+            savePersonalNotesPrefs();
+            renderNotesView(el);
+            document.getElementById('notes-page-title')?.focus();
+        });
+
+        el.querySelectorAll('[data-notes-page-pick]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                if (captureNoteDraftFromDom()) scheduleNotesAutosave(300);
+                state.activeNoteId = btn.getAttribute('data-notes-page-pick');
+                renderNotesView(el);
+            });
+        });
+
+        const titleEl = document.getElementById('notes-page-title');
+        const bodyEl = document.getElementById('notes-page-body');
+        titleEl?.addEventListener('input', () => {
+            if (captureNoteDraftFromDom()) {
+                const cur = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                const lbl = cur && el.querySelector(`[data-notes-page-pick="${cur.id}"] .wt-notes-page-item-title`);
+                if (lbl) lbl.textContent = cur.title;
+                scheduleNotesAutosave();
+            }
+        });
+        bodyEl?.addEventListener('input', () => {
+            if (captureNoteDraftFromDom()) {
+                const cur = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                const sn = cur && el.querySelector(`[data-notes-page-pick="${cur.id}"] .wt-notes-page-item-snippet`);
+                if (sn) sn.textContent = String(cur.content || '').replace(/\s+/g, ' ').trim() || '(Trống)';
+                scheduleNotesAutosave();
+            }
+        });
+        titleEl?.addEventListener('blur', () => flushNotesAutosave());
+        bodyEl?.addEventListener('blur', () => flushNotesAutosave());
+
+        document.getElementById('notes-page-copy')?.addEventListener('click', () => {
+            const val = bodyEl?.value || '';
+            if (!val.trim()) {
+                toast('Ghi chú đang trống, chưa có nội dung để copy.', 'info');
+                return;
+            }
+            copyText(val, `Đã copy: ${titleEl?.value.trim() || 'Ghi chú'}`);
+        });
+
+        document.getElementById('notes-page-del')?.addEventListener('click', async () => {
+            const cur = state.personalNotes.find((n) => n.id === state.activeNoteId);
+            if (!cur) return;
+            const ok = await openConfirmDialog({
+                title: 'Chuyển ghi chú vào Thùng rác',
+                message: `Chuyển ghi chú "${cur.title}" vào Thùng rác? Bạn có thể khôi phục lại trong vòng 30 ngày.`,
+                confirmText: 'Chuyển vào thùng rác',
+                variant: 'danger'
+            });
+            if (!ok) return;
+            try {
+                await movePersonalNoteToTrash(cur.id);
+                toast(`Đã chuyển "${cur.title}" vào Thùng rác (lưu 30 ngày).`, 'info');
+                renderNotesView(el);
+            } catch (err) { toast(err.message, 'error'); }
+        });
+
+        const attachImageToNotePage = async (file) => {
+            if (!file) return;
+            captureNoteDraftFromDom();
+            const cur = state.personalNotes.find((n) => n.id === state.activeNoteId);
+            if (!cur) return;
+            if (!Array.isArray(cur.images)) cur.images = [];
+            if (cur.images.length >= 6) {
+                toast('Mỗi ghi chú tối đa 6 hình ảnh để giữ nhẹ bộ nhớ.', 'error');
+                return;
+            }
+            try {
+                const b64 = await fileToCompressedNoteImage(file);
+                cur.images.push(b64);
+                cur.updatedAt = Date.now();
+                await savePersonalNotesPrefs();
+                toast('Đã dán & lưu ảnh vào ghi chú!', 'success');
+                renderNotesView(el);
+            } catch (err) { toast(err.message || 'Không thể xử lý hình ảnh.', 'error'); }
+        };
+
+        bodyEl?.addEventListener('paste', (e) => {
+            const items = e.clipboardData && e.clipboardData.items;
+            if (!items) return;
+            for (const item of items) {
+                if (item.type && item.type.startsWith('image/')) {
+                    e.preventDefault();
+                    const file = item.getAsFile();
+                    if (file) attachImageToNotePage(file);
+                    return;
+                }
+            }
+        });
+
+        document.getElementById('notes-page-img-file')?.addEventListener('change', (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (file) attachImageToNotePage(file);
+            e.target.value = '';
+        });
+
+        el.querySelectorAll('[data-notes-img-view]').forEach((thumb) => {
+            thumb.addEventListener('click', (e) => {
+                if (e.target.closest('[data-notes-img-del]')) return;
+                const cur = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                const idx = Number(thumb.getAttribute('data-notes-img-view'));
+                const src = cur?.images?.[idx];
+                if (src) {
+                    openModal(`🖼 Ảnh đính kèm — ${cur.title}`, `<div style="text-align:center;"><img src="${src}" style="max-width:100%;max-height:72vh;border-radius:10px;" alt="Ảnh ghi chú"></div>`);
+                }
+            });
+        });
+
+        el.querySelectorAll('[data-notes-img-del]').forEach((btn) => {
+            btn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                captureNoteDraftFromDom();
+                const cur = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                const idx = Number(btn.getAttribute('data-notes-img-del'));
+                if (!cur || !Array.isArray(cur.images)) return;
+                cur.images.splice(idx, 1);
+                cur.updatedAt = Date.now();
+                await savePersonalNotesPrefs();
+                renderNotesView(el);
+            });
+        });
+    }
+
+    // ========================================================================
     // VIEW 5: ONBOARD CALENDAR (READ-ONLY NATIVE STAFF COLUMNS VIA GOBOOKING API)
     // ========================================================================
 
@@ -7053,9 +7632,12 @@
             b.classList.toggle('wt-btn-primary', Number(b.getAttribute('data-ob-mon-preset')) === displaySelectedSec);
         });
         const saveBtnEl = box.querySelector('#wt-ob-mon-save-interval');
-        if (saveBtnEl && !saveBtnEl.disabled) {
+        if (saveBtnEl && saveBtnEl.dataset.saving !== '1') {
             const isDirty = state.onboardIntervalDraft !== null && state.onboardIntervalDraft !== sec;
-            saveBtnEl.textContent = isDirty ? '💾 Lưu tất cả *' : '💾 Lưu tất cả';
+            saveBtnEl.disabled = !isDirty;
+            saveBtnEl.classList.toggle('wt-btn-primary', isDirty);
+            saveBtnEl.classList.toggle('is-idle', !isDirty);
+            saveBtnEl.textContent = '💾 Lưu tất cả';
         }
 
         box.querySelectorAll('[data-ob-mon-tab]').forEach((b) => {
@@ -7253,7 +7835,7 @@
                     <div class="wt-ob-mon-input-row">
                         <input type="number" id="wt-ob-mon-interval-input" class="wt-input" min="0" max="3600" step="5" placeholder="Giây (15-3600, 0=Tắt)" value="${esc(state.onboardFetchConfig?.intervalSeconds ?? 60)}">
                         <span style="font-size:11.5px;color:var(--wt-text-muted);flex-shrink:0;">giây</span>
-                        <button type="button" id="wt-ob-mon-save-interval" class="wt-btn wt-btn-primary wt-btn-sm" style="flex-shrink:0;">💾 Lưu tất cả</button>
+                        <button type="button" id="wt-ob-mon-save-interval" class="wt-btn wt-btn-sm wt-ob-mon-save-btn is-idle" style="flex-shrink:0;" disabled>💾 Lưu tất cả</button>
                     </div>
                     <div class="wt-ob-mon-meta" data-ob-mon="meta"></div>
                 </div>
@@ -7377,8 +7959,12 @@
                 x.classList.toggle('wt-btn-primary', Number(x.getAttribute('data-ob-mon-preset')) === v);
             });
             const saveBtnEl = box.querySelector('#wt-ob-mon-save-interval');
-            if (saveBtnEl && !saveBtnEl.disabled) {
-                saveBtnEl.textContent = (state.onboardIntervalDraft !== null && state.onboardIntervalDraft !== curSec) ? '💾 Lưu tất cả *' : '💾 Lưu tất cả';
+            if (saveBtnEl && saveBtnEl.dataset.saving !== '1') {
+                const isDirty = state.onboardIntervalDraft !== null && state.onboardIntervalDraft !== curSec;
+                saveBtnEl.disabled = !isDirty;
+                saveBtnEl.classList.toggle('wt-btn-primary', isDirty);
+                saveBtnEl.classList.toggle('is-idle', !isDirty);
+                saveBtnEl.textContent = '💾 Lưu tất cả';
             }
             updateOnboardMonCountdownText();
             scheduleOnboardSummaryRefresh(450);
@@ -7393,12 +7979,13 @@
                 toast('Nhập 0 (tắt) hoặc từ 15 đến 3600 giây.', 'warning');
                 return;
             }
-            if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Đang lưu...'; }
+            if (saveBtn) { saveBtn.dataset.saving = '1'; saveBtn.disabled = true; saveBtn.textContent = 'Đang lưu...'; }
             try {
                 const saved = await global.WebToolAPI.setOnboardFetchConfig(rawVal);
                 state.onboardFetchConfig = saved;
                 state.onboardIntervalDraft = null;
                 startOnboardAutoFetchTimer();
+                if (saveBtn) saveBtn.dataset.saving = '0';
                 updateOnboardFetchMonitorUI();
                 toast(
                     saved.intervalSeconds === 0
@@ -7408,8 +7995,7 @@
                 );
             } catch (err) {
                 toast(err.message || 'Không thể lưu cấu hình fetch Onboard.', 'error');
-            } finally {
-                if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '💾 Lưu tất cả'; }
+                if (saveBtn) { saveBtn.dataset.saving = '0'; updateOnboardFetchMonitorUI(); }
             }
         });
 
@@ -7772,11 +8358,106 @@
         return { staffId, staffName, notify60m, notify5m, notifyNow };
     }
 
-    function pushOnboardAlert(title, body) {
+    const NOTIF_SOUND_LS_KEY = 'wt4_notif_sound_v1';
+    let _wtAudioCtx = null;
+
+    function getNotifSoundPrefs() {
+        const up = state.user?.ui_preferences || {};
+        let ls = null;
+        try {
+            const raw = localStorage.getItem(NOTIF_SOUND_LS_KEY);
+            if (raw) ls = JSON.parse(raw);
+        } catch (_) { }
+        const enabled = typeof up.notifSoundEnabled === 'boolean'
+            ? up.notifSoundEnabled
+            : (typeof ls?.enabled === 'boolean' ? ls.enabled : true);
+        const style = ['chime', 'bell', 'urgent'].includes(up.notifSoundStyle)
+            ? up.notifSoundStyle
+            : (['chime', 'bell', 'urgent'].includes(ls?.style) ? ls.style : 'chime');
+        return { enabled, style };
+    }
+
+    async function saveNotifSoundPrefs(patch) {
+        const cur = getNotifSoundPrefs();
+        const next = {
+            enabled: typeof patch?.enabled === 'boolean' ? patch.enabled : cur.enabled,
+            style: ['chime', 'bell', 'urgent'].includes(patch?.style) ? patch.style : cur.style
+        };
+        try { localStorage.setItem(NOTIF_SOUND_LS_KEY, JSON.stringify(next)); } catch (_) { }
+        if (state.user) {
+            state.user.ui_preferences = {
+                ...(state.user.ui_preferences || {}),
+                notifSoundEnabled: next.enabled,
+                notifSoundStyle: next.style
+            };
+        }
+        if (state.realUser && !isViewingAs() && global.WebToolAPI?.updateUiPreferences) {
+            try {
+                const merged = await global.WebToolAPI.updateUiPreferences({
+                    notifSoundEnabled: next.enabled,
+                    notifSoundStyle: next.style
+                });
+                if (state.user) state.user.ui_preferences = merged;
+                if (state.realUser) state.realUser.ui_preferences = merged;
+            } catch (err) {
+                console.warn('Could not sync notification sound prefs:', err);
+            }
+        }
+        return next;
+    }
+
+    function playNotificationSound(styleOverride, forcePlay = false) {
+        const prefs = getNotifSoundPrefs();
+        if (!forcePlay && !prefs.enabled) return;
+        const style = styleOverride || prefs.style || 'chime';
+        try {
+            const AudioCtx = global.AudioContext || global.webkitAudioContext;
+            if (!AudioCtx) return;
+            if (!_wtAudioCtx) _wtAudioCtx = new AudioCtx();
+            if (_wtAudioCtx.state === 'suspended') {
+                _wtAudioCtx.resume().catch(() => { });
+            }
+            const ctx = _wtAudioCtx;
+            const now = ctx.currentTime + 0.02;
+
+            const scheduleTone = (freq, startOffset, duration, type = 'sine', peakGain = 0.18) => {
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, now + startOffset);
+                gain.gain.setValueAtTime(0.0001, now + startOffset);
+                gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.015);
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start(now + startOffset);
+                osc.stop(now + startOffset + duration + 0.03);
+            };
+
+            if (style === 'bell') {
+                // Bright triple-chime bell (C6 -> E6 -> G6)
+                scheduleTone(1046.5, 0.00, 0.35, 'triangle', 0.22);
+                scheduleTone(1318.5, 0.12, 0.38, 'triangle', 0.22);
+                scheduleTone(1568.0, 0.24, 0.55, 'sine', 0.24);
+            } else if (style === 'urgent') {
+                // Crisp double-alert beep (A5 -> A5 -> C6)
+                scheduleTone(880, 0.00, 0.14, 'square', 0.11);
+                scheduleTone(880, 0.18, 0.14, 'square', 0.11);
+                scheduleTone(1174.7, 0.36, 0.28, 'triangle', 0.20);
+            } else {
+                // Default gentle two-tone chime (E5 -> A5)
+                scheduleTone(659.25, 0.00, 0.32, 'sine', 0.20);
+                scheduleTone(880.00, 0.14, 0.48, 'sine', 0.22);
+            }
+        } catch (_) { }
+    }
+
+    function pushOnboardAlert(title, body, targetView = 'onboard') {
         const item = { id: Date.now() + Math.random(), title, body, at: new Date().toISOString() };
         state.myOnboardAlerts = [item, ...(state.myOnboardAlerts || [])].slice(0, 20);
         updateBadges();
         toast(`${title}: ${body}`, 'info');
+        playNotificationSound();
         try {
             if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
                 const n = new Notification(title, {
@@ -7785,7 +8466,7 @@
                 });
                 n.onclick = () => {
                     window.focus();
-                    navigate('onboard');
+                    navigate(targetView || 'onboard');
                     n.close();
                 };
             }
@@ -7827,6 +8508,10 @@
         }).sort((a, b) => a._startMin - b._startMin);
         state.myTodayOnboardDate = today;
 
+        const prevSnap = state.onboardAlertSnapshot && state.onboardAlertSnapshot.date === today
+            ? state.onboardAlertSnapshot.map
+            : null;
+
         const nextMap = new Map();
         myRows.forEach((r) => {
             const key = `${r.id}_${r.child_appointment_id || r.id}`;
@@ -7835,6 +8520,19 @@
             const cust = r?.customer?.full_name || r.title || 'Khách hàng';
             const svc = r?.services?.name || '';
             nextMap.set(key, { key, startMin, status, cust, svc, start: r.start });
+
+            // Detect new or changed Onboard appointments compared to previous snapshot -> push to Bell!
+            if (prevSnap) {
+                const prev = prevSnap.get(key);
+                const detailText = `${formatMinutes12h(startMin)} CT — ${cust}${svc ? ` (${svc})` : ''}`;
+                if (!prev && (status === 'confirmed' || status === 'scheduled')) {
+                    pushOnboardAlert('📅 Có lịch Onboard mới!', detailText);
+                } else if (prev && prev.startMin !== startMin && (status === 'confirmed' || status === 'scheduled')) {
+                    pushOnboardAlert('🔄 Lịch Onboard đổi giờ', `${cust}: ${formatMinutes12h(prev.startMin)} → ${formatMinutes12h(startMin)} CT`);
+                } else if (prev && prev.status !== 'canceled' && status === 'canceled') {
+                    pushOnboardAlert('⚠️ Lịch Onboard đã hủy', detailText);
+                }
+            }
 
             // 1. Multi-stage reminders: 1 hour before, 5 minutes before, and right now
             if (status === 'confirmed' || status === 'scheduled') {
@@ -7872,6 +8570,83 @@
         });
 
         state.onboardAlertSnapshot = { date: today, map: nextMap };
+    }
+
+    function parseHHMMToMinutes24(hhmm) {
+        const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+        if (!m) return null;
+        const h = parseInt(m[1], 10);
+        const min = parseInt(m[2], 10);
+        if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+        return h * 60 + min;
+    }
+
+    function checkWorkShiftReminders() {
+        const prefs = state.user?.ui_preferences || {};
+        const startMin = parseHHMMToMinutes24(prefs.workStartCT);
+        const endMin = parseHHMMToMinutes24(prefs.workEndCT);
+        if (startMin === null && endMin === null) return;
+
+        const today = getHoustonTodayStr();
+        const nowMin = getHoustonNowMinutes();
+        if (!(state.workShiftRemindedKeys instanceof Set)) {
+            state.workShiftRemindedKeys = new Set();
+        }
+
+        const fireStage = (stageKey, title, body) => {
+            const fullKey = `${today}:${stageKey}`;
+            if (state.workShiftRemindedKeys.has(fullKey)) return;
+            state.workShiftRemindedKeys.add(fullKey);
+            pushOnboardAlert(title, body);
+        };
+
+        if (startMin !== null) {
+            const diff = startMin - nowMin; // positive = before start, negative = after start
+            const label12 = formatMinutes12h(startMin);
+            if (diff >= 1 && diff <= 15) {
+                fireStage(
+                    `checkin:${startMin}:-15m`,
+                    `⏰ Nhắc Check-in (còn ${diff} phút)`,
+                    `Ca làm việc của bạn bắt đầu lúc ${label12} (Central Time).`
+                );
+            } else if (diff <= 0 && diff >= -1) {
+                fireStage(
+                    `checkin:${startMin}:0m`,
+                    '🟢 ĐẾN GIỜ Check-in!',
+                    `Đã đến giờ vào ca ${label12} (CT) — đừng quên Check-in nhé!`
+                );
+            } else if (diff <= -5 && diff >= -6) {
+                fireStage(
+                    `checkin:${startMin}:+5m`,
+                    '⚠️ Quá giờ Check-in 5 phút!',
+                    `Ca làm việc đã bắt đầu lúc ${label12} (CT) — hãy kiểm tra xem bạn đã Check-in chưa nhé!`
+                );
+            }
+        }
+
+        if (endMin !== null) {
+            const diff = endMin - nowMin;
+            const label12 = formatMinutes12h(endMin);
+            if (diff >= 1 && diff <= 15) {
+                fireStage(
+                    `checkout:${endMin}:-15m`,
+                    `⏰ Nhắc Check-out (còn ${diff} phút)`,
+                    `Ca làm việc của bạn kết thúc lúc ${label12} (Central Time).`
+                );
+            } else if (diff <= 0 && diff >= -1) {
+                fireStage(
+                    `checkout:${endMin}:0m`,
+                    '🔵 ĐẾN GIỜ Check-out!',
+                    `Đã đến giờ tan ca ${label12} (CT) — nhớ Check-out trước khi nghỉ nhé!`
+                );
+            } else if (diff <= -5 && diff >= -6) {
+                fireStage(
+                    `checkout:${endMin}:+5m`,
+                    '⚠️ Quá giờ Check-out 5 phút!',
+                    `Ca làm việc kết thúc lúc ${label12} (CT) — kiểm tra lại xem bạn đã Check-out chưa nhé!`
+                );
+            }
+        }
     }
 
     async function checkMyOnboardNotifications(silent = true, opts = {}) {
@@ -7995,6 +8770,16 @@
             if (pendingChanges.has(uid)) return String(pendingChanges.get(uid).staffId || '').trim();
             return String(m.ui_preferences?.onboardStaffId || '').trim();
         };
+        const getEffectiveWorkStart = (m) => {
+            const uid = String(m.id);
+            if (pendingChanges.has(uid)) return String(pendingChanges.get(uid).workStartCT || '').trim();
+            return String(m.ui_preferences?.workStartCT || '').trim();
+        };
+        const getEffectiveWorkEnd = (m) => {
+            const uid = String(m.id);
+            if (pendingChanges.has(uid)) return String(pendingChanges.get(uid).workEndCT || '').trim();
+            return String(m.ui_preferences?.workEndCT || '').trim();
+        };
 
         const getCounts = () => {
             let assigned = 0;
@@ -8018,14 +8803,18 @@
                 return true;
             });
             if (!list.length) {
-                return `<tr><td colspan="3" class="wt-ob-assign-empty">Không tìm thấy thành viên phù hợp.</td></tr>`;
+                return `<tr><td colspan="4" class="wt-ob-assign-empty">Không tìm thấy thành viên phù hợp.</td></tr>`;
             }
             const callerIsAdmin = isAdmin();
             return list.map((m) => {
                 const uid = String(m.id);
                 const origId = String(m.ui_preferences?.onboardStaffId || '').trim();
                 const origName = String(m.ui_preferences?.onboardStaffName || '').trim();
+                const origStart = String(m.ui_preferences?.workStartCT || '').trim();
+                const origEnd = String(m.ui_preferences?.workEndCT || '').trim();
                 const effId = getEffectiveStaffId(m);
+                const effStart = getEffectiveWorkStart(m);
+                const effEnd = getEffectiveWorkEnd(m);
                 const isDirty = pendingChanges.has(uid);
                 const isAssigned = Boolean(effId);
                 const canEditRow = callerIsAdmin || m.email === state.user?.email || !['Admin', 'Manager'].includes(m.role);
@@ -8053,6 +8842,13 @@
                                     <option value="${esc(r.id)}" data-sname="${esc(r.title)}" ${String(r.id) === effId ? 'selected' : ''}>${esc(r.title)}</option>
                                 `).join('')}
                             </select>
+                        </td>
+                        <td>
+                            <div class="wt-row" style="gap:4px;align-items:center;flex-wrap:nowrap;">
+                                <input type="time" class="wt-input" style="padding:4px 6px;font-size:12px;width:96px;" data-ob-start-uid="${esc(uid)}" data-orig-start="${esc(origStart)}" value="${esc(effStart)}" title="Giờ vào ca (Central Time)" ${!canEditRow || isViewingAs() ? 'disabled' : ''}>
+                                <span style="font-size:11px;color:var(--wt-text-muted);">–</span>
+                                <input type="time" class="wt-input" style="padding:4px 6px;font-size:12px;width:96px;" data-ob-end-uid="${esc(uid)}" data-orig-end="${esc(origEnd)}" value="${esc(effEnd)}" title="Giờ tan ca (Central Time)" ${!canEditRow || isViewingAs() ? 'disabled' : ''}>
+                            </div>
                         </td>
                     </tr>
                 `;
@@ -8084,8 +8880,9 @@
                             <thead>
                                 <tr>
                                     <th>Thành viên</th>
-                                    <th style="width:110px;">Vai trò</th>
-                                    <th style="width:270px;">Nhân viên trên Lịch Onboard</th>
+                                    <th style="width:92px;">Vai trò</th>
+                                    <th style="width:210px;">Nhân viên trên Lịch Onboard</th>
+                                    <th style="width:225px;">Giờ làm (CT — Check-in / Out)</th>
                                 </tr>
                             </thead>
                             <tbody id="ob-assign-tbody">
@@ -8144,40 +8941,52 @@
                 };
 
                 const bindSelectListeners = () => {
+                    const syncRowChange = (uid, row) => {
+                        const sel = row?.querySelector(`[data-assign-uid="${uid}"]`);
+                        const sInp = row?.querySelector(`[data-ob-start-uid="${uid}"]`);
+                        const eInp = row?.querySelector(`[data-ob-end-uid="${uid}"]`);
+                        if (!sel) return;
+                        const origSid = sel.getAttribute('data-orig-sid') || '';
+                        const origStart = sInp?.getAttribute('data-orig-start') || '';
+                        const origEnd = eInp?.getAttribute('data-orig-end') || '';
+                        const valSid = sel.value || '';
+                        const opt = sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+                        const sname = valSid && opt ? (opt.getAttribute('data-sname') || opt.textContent || '').trim() : '';
+                        const valStart = String(sInp?.value || '').trim();
+                        const valEnd = String(eInp?.value || '').trim();
+                        if (valSid === origSid && valStart === origStart && valEnd === origEnd) {
+                            pendingChanges.delete(uid);
+                        } else {
+                            pendingChanges.set(uid, { staffId: valSid, staffName: sname, workStartCT: valStart, workEndCT: valEnd });
+                        }
+                        const isDirty = pendingChanges.has(uid);
+                        const isAssigned = Boolean(valSid);
+                        sel.classList.toggle('is-assigned', isAssigned);
+                        sel.classList.toggle('is-dirty', isDirty);
+                        if (row) {
+                            row.classList.toggle('is-assigned', isAssigned);
+                            row.classList.toggle('is-dirty', isDirty);
+                            const nameWrap = row.querySelector('.wt-ob-assign-name');
+                            const existingDot = nameWrap?.querySelector('.wt-ob-dirty-dot');
+                            if (isDirty && nameWrap && !existingDot) {
+                                const dot = document.createElement('span');
+                                dot.className = 'wt-ob-dirty-dot';
+                                dot.textContent = '● Đã đổi';
+                                nameWrap.appendChild(dot);
+                            } else if (!isDirty && existingDot) {
+                                existingDot.remove();
+                            }
+                        }
+                        updateSummaryUI();
+                    };
+
                     document.querySelectorAll('#ob-assign-tbody [data-assign-uid]').forEach((sel) => {
                         const uid = sel.getAttribute('data-assign-uid');
-                        sel.addEventListener('change', () => {
-                            const orig = sel.getAttribute('data-orig-sid') || '';
-                            const val = sel.value || '';
-                            const opt = sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
-                            const sname = val && opt ? (opt.getAttribute('data-sname') || opt.textContent || '').trim() : '';
-                            if (val === orig) {
-                                pendingChanges.delete(uid);
-                            } else {
-                                pendingChanges.set(uid, { staffId: val, staffName: sname });
-                            }
-
-                            const row = sel.closest('tr');
-                            const isDirty = pendingChanges.has(uid);
-                            const isAssigned = Boolean(val);
-                            sel.classList.toggle('is-assigned', isAssigned);
-                            sel.classList.toggle('is-dirty', isDirty);
-                            if (row) {
-                                row.classList.toggle('is-assigned', isAssigned);
-                                row.classList.toggle('is-dirty', isDirty);
-                                const nameWrap = row.querySelector('.wt-ob-assign-name');
-                                const existingDot = nameWrap?.querySelector('.wt-ob-dirty-dot');
-                                if (isDirty && nameWrap && !existingDot) {
-                                    const dot = document.createElement('span');
-                                    dot.className = 'wt-ob-dirty-dot';
-                                    dot.textContent = '● Đã đổi';
-                                    nameWrap.appendChild(dot);
-                                } else if (!isDirty && existingDot) {
-                                    existingDot.remove();
-                                }
-                            }
-                            updateSummaryUI();
-                        });
+                        sel.addEventListener('change', () => syncRowChange(uid, sel.closest('tr')));
+                    });
+                    document.querySelectorAll('#ob-assign-tbody [data-ob-start-uid], #ob-assign-tbody [data-ob-end-uid]').forEach((inp) => {
+                        const uid = inp.getAttribute('data-ob-start-uid') || inp.getAttribute('data-ob-end-uid');
+                        inp.addEventListener('change', () => syncRowChange(uid, inp.closest('tr')));
                     });
                 };
 
@@ -8216,8 +9025,8 @@
                     try {
                         const entries = Array.from(pendingChanges.entries());
                         const results = await Promise.allSettled(
-                            entries.map(([uid, { staffId, staffName }]) =>
-                                global.WebToolAPI.setMemberOnboardStaff(uid, staffId, staffName)
+                            entries.map(([uid, { staffId, staffName, workStartCT, workEndCT }]) =>
+                                global.WebToolAPI.setMemberOnboardStaff(uid, staffId, staffName, workStartCT, workEndCT)
                             )
                         );
 
@@ -8462,9 +9271,9 @@
             columns = columns.filter((c) => c.events.length > 0);
         }
 
-        // Compute time axis bounds (default 07:00 -> 23:00, auto-expanding if appointments outside)
+        // Compute time axis bounds (default 07:00 -> 24:00 / 0:00 midnight, auto-expanding if appointments earlier)
         let startHour = 7;
-        let endHour = 23;
+        let endHour = 24;
         visibleByStatus.forEach((ev) => {
             startHour = Math.min(startHour, Math.floor(ev._startMin / 60));
             endHour = Math.max(endHour, Math.ceil(ev._endMin / 60));
@@ -8527,8 +9336,9 @@
                     : `${formatMinutesHHMM(bhStart)} – ${formatMinutesHHMM(bhEnd)}`)
                 : (isFitAll ? 'Off' : 'Không có ca');
 
-            // Off-hours shading bands
+            // Off-hours shading bands + clear framed working-hours window
             let offHoursHtml = '';
+            let workHoursHtml = '';
             if (col.id !== '__unassigned__') {
                 if (bhStart == null || bhEnd == null) {
                     offHoursHtml = `<div class="wt-ob-offhours" style="top:0;height:${gridTotalPx}px;"></div>`;
@@ -8540,6 +9350,13 @@
                     if (bhEnd < gridEndMin) {
                         const t2 = Math.max(0, (bhEnd - gridStartMin) * PX_PER_MIN);
                         offHoursHtml += `<div class="wt-ob-offhours" style="top:${t2}px;height:${Math.max(0, gridTotalPx - t2)}px;"></div>`;
+                    }
+                    const whStart = Math.max(gridStartMin, bhStart);
+                    const whEnd = Math.min(gridEndMin, bhEnd);
+                    if (whEnd > whStart) {
+                        const whTop = (whStart - gridStartMin) * PX_PER_MIN;
+                        const whHeight = (whEnd - whStart) * PX_PER_MIN;
+                        workHoursHtml = `<div class="wt-ob-workhours-frame" style="top:${whTop}px;height:${whHeight}px;" title="Giờ làm việc: ${esc(bhLabel)}"></div>`;
                     }
                 }
             }
@@ -8607,6 +9424,7 @@
                     </div>
                     <div class="wt-ob-col-body" style="height:${gridTotalPx}px;">
                         ${offHoursHtml}
+                        ${workHoursHtml}
                         ${blocksHtml}
                         ${gridLinesStr}
                         ${showNowLine ? `<div class="wt-ob-now-line" style="top:${nowTopPx}px;"></div>` : ''}
@@ -8724,17 +9542,10 @@
         document.getElementById('ob-assign-staff-btn')?.addEventListener('click', () => {
             openAssignOnboardStaffModal();
         });
-        document.getElementById('ob-monitor-toggle-btn')?.addEventListener('click', () => {
+        document.getElementById('ob-monitor-toggle-btn')?.addEventListener('click', (e) => {
             state.onboardMonitorOpen = !state.onboardMonitorOpen;
-            if (state.onboardMonitorOpen) state.onboardMonitorCollapsed = false;
-            document.getElementById('ob-monitor-toggle-btn')?.classList.toggle('wt-btn-primary', state.onboardMonitorOpen);
+            e.currentTarget.classList.toggle('wt-btn-primary', state.onboardMonitorOpen);
             syncOnboardFetchMonitor();
-        });
-        document.getElementById('onboard-passcode-btn')?.addEventListener('click', async () => {
-            await fetchGoBookingPasscode();
-            if (state.passcode && state.passcode !== 'Không lấy được' && state.passcode !== 'Chưa cấu hình') {
-                copyText(String(state.passcode), `Đã copy Passcode: ${state.passcode}`);
-            }
         });
         document.getElementById('onboard-reload-btn')?.addEventListener('click', () => {
             loadOnboardCalendarData(state.onboardDate, true);
@@ -8742,45 +9553,18 @@
         document.getElementById('ob-retry-btn')?.addEventListener('click', () => {
             loadOnboardCalendarData(state.onboardDate, true);
         });
-        document.getElementById('onboard-open-newtab')?.addEventListener('click', async () => {
-            const existingUrl = buildOnboardExternalUrl();
-            if (existingUrl) {
-                window.open(existingUrl, '_blank', 'noopener,noreferrer');
-                return;
-            }
-            const win = window.open('about:blank', '_blank');
-            try {
-                await ensureOnboardAuth(true);
-                const freshUrl = buildOnboardExternalUrl();
-                if (freshUrl && win) {
-                    win.location.href = freshUrl;
-                } else if (win) {
-                    win.close();
-                }
-            } catch (err) {
-                if (win) win.close();
-                toast('Không thể mở GoBooking: ' + (err.message || ''), 'error');
-            }
+        document.getElementById('onboard-open-newtab')?.addEventListener('click', () => {
+            const url = externalUrl || getOnboardApiConfig()?.baseUrl;
+            if (url) window.open(url, '_blank', 'noopener,noreferrer');
         });
-
         el.querySelectorAll('[data-ob-ev]').forEach((btn) => {
             btn.addEventListener('click', () => {
-                const ev = eventLookup.get(btn.getAttribute('data-ob-ev'));
+                const ev = eventLookup.get(String(btn.getAttribute('data-ob-ev')));
                 if (ev) openOnboardEventModal(ev);
             });
         });
 
-        // Auto-scroll vertically to current time (or 08:00) on first render
-        const boardWrap = document.getElementById('wt-ob-board-wrap');
-        if (boardWrap && !state.onboardSearch) {
-            const focusMin = showNowLine ? Math.max(gridStartMin, nowMin - 90) : Math.max(gridStartMin, 8 * 60);
-            boardWrap.scrollTop = Math.max(0, (focusMin - gridStartMin) * PX_PER_MIN);
-        }
-
-        if (state.passcode === '...' && !hasApiConfig) fetchGoBookingPasscode();
-
-        // Proactively show floating draggable API fetch monitor for Admin & Manager
-        syncOnboardFetchMonitor();
+        if (isManagerOrAdmin()) syncOnboardFetchMonitor();
     }
 
     // ========================================================================
@@ -9026,8 +9810,13 @@
 
         const getEffectiveName = (m) => {
             const uid = String(m.id);
-            if (pendingChanges.has(uid)) return String(pendingChanges.get(uid) || '').trim();
+            if (pendingChanges.has(uid)) return String(pendingChanges.get(uid).staffName || '').trim();
             return String(m.ui_preferences?.lichTrucStaffName || '').trim();
+        };
+        const getEffectiveCode = (m) => {
+            const uid = String(m.id);
+            if (pendingChanges.has(uid)) return String(pendingChanges.get(uid).staffCode || '').trim();
+            return String(m.staff_code || '').trim();
         };
 
         const getCounts = () => {
@@ -9046,19 +9835,22 @@
             const q = searchQuery.trim().toLowerCase();
             const list = activeMembers.filter((m) => {
                 const eff = getEffectiveName(m);
+                const effCode = getEffectiveCode(m);
                 if (activeFilter === 'assigned' && !eff) return false;
                 if (activeFilter === 'unassigned' && eff) return false;
-                if (q && !`${m.nickname} ${m.full_name} ${m.email} ${eff}`.toLowerCase().includes(q)) return false;
+                if (q && !`${m.nickname} ${m.full_name} ${m.email} ${eff} ${effCode}`.toLowerCase().includes(q)) return false;
                 return true;
             });
             if (!list.length) {
-                return `<tr><td colspan="3" class="wt-ob-assign-empty">Không tìm thấy thành viên phù hợp.</td></tr>`;
+                return `<tr><td colspan="4" class="wt-ob-assign-empty">Không tìm thấy thành viên phù hợp.</td></tr>`;
             }
             const callerIsAdmin = isAdmin();
             return list.map((m) => {
                 const uid = String(m.id);
                 const origName = String(m.ui_preferences?.lichTrucStaffName || '').trim();
+                const origCode = String(m.staff_code || '').trim();
                 const effName = getEffectiveName(m);
+                const effCode = getEffectiveCode(m);
                 const isDirty = pendingChanges.has(uid);
                 const isAssigned = Boolean(effName);
                 const canEditRow = callerIsAdmin || m.email === state.user?.email || !['Admin', 'Manager'].includes(m.role);
@@ -9078,6 +9870,9 @@
                             </div>
                         </td>
                         <td><span class="wt-role-badge role-${esc(m.role)}">${esc(m.role)}</span></td>
+                        <td>
+                            <input type="text" class="wt-input" style="width:82px;padding:6px 8px;font-family:monospace;font-size:12.5px;" maxlength="20" placeholder="VD: 15" data-lt-code-uid="${esc(uid)}" data-orig-code="${esc(origCode)}" value="${esc(effCode)}" ${!canEditRow || isViewingAs() ? 'disabled' : ''}>
+                        </td>
                         <td>
                             <select class="wt-select wt-ob-assign-select ${isAssigned ? 'is-assigned' : ''} ${isDirty ? 'is-dirty' : ''}" data-lt-assign-uid="${esc(uid)}" data-orig-name="${esc(origName)}" ${!canEditRow || isViewingAs() ? 'disabled title="Chỉ Admin mới có quyền gán cho Admin / Manager khác"' : ''}>
                                 <option value="">— Chưa gán —</option>
@@ -9117,8 +9912,9 @@
                             <thead>
                                 <tr>
                                     <th>Thành viên</th>
-                                    <th style="width:110px;">Vai trò</th>
-                                    <th style="width:280px;">Nhân viên trên Lịch trực</th>
+                                    <th style="width:96px;">Vai trò</th>
+                                    <th style="width:100px;">Số / Mã NV</th>
+                                    <th style="width:260px;">Nhân viên trên Lịch trực</th>
                                 </tr>
                             </thead>
                             <tbody id="lt-assign-tbody">
@@ -9177,38 +9973,47 @@
                 };
 
                 const bindSelectListeners = () => {
+                    const syncRowChange = (uid, row) => {
+                        const sel = row?.querySelector(`[data-lt-assign-uid="${uid}"]`);
+                        const codeInp = row?.querySelector(`[data-lt-code-uid="${uid}"]`);
+                        if (!sel) return;
+                        const origName = sel.getAttribute('data-orig-name') || '';
+                        const origCode = codeInp?.getAttribute('data-orig-code') || '';
+                        const valName = String(sel.value || '').trim();
+                        const valCode = String(codeInp?.value || '').trim();
+                        if (valName === origName && valCode === origCode) {
+                            pendingChanges.delete(uid);
+                        } else {
+                            pendingChanges.set(uid, { staffName: valName, staffCode: valCode });
+                        }
+                        const isDirty = pendingChanges.has(uid);
+                        const isAssigned = Boolean(valName);
+                        sel.classList.toggle('is-assigned', isAssigned);
+                        sel.classList.toggle('is-dirty', isDirty);
+                        if (row) {
+                            row.classList.toggle('is-assigned', isAssigned);
+                            row.classList.toggle('is-dirty', isDirty);
+                            const nameWrap = row.querySelector('.wt-ob-assign-name');
+                            const existingDot = nameWrap?.querySelector('.wt-ob-dirty-dot');
+                            if (isDirty && nameWrap && !existingDot) {
+                                const dot = document.createElement('span');
+                                dot.className = 'wt-ob-dirty-dot';
+                                dot.textContent = '● Đã đổi';
+                                nameWrap.appendChild(dot);
+                            } else if (!isDirty && existingDot) {
+                                existingDot.remove();
+                            }
+                        }
+                        updateSummaryUI();
+                    };
+
                     document.querySelectorAll('#lt-assign-tbody [data-lt-assign-uid]').forEach((sel) => {
                         const uid = sel.getAttribute('data-lt-assign-uid');
-                        sel.addEventListener('change', () => {
-                            const orig = sel.getAttribute('data-orig-name') || '';
-                            const val = String(sel.value || '').trim();
-                            if (val === orig) {
-                                pendingChanges.delete(uid);
-                            } else {
-                                pendingChanges.set(uid, val);
-                            }
-
-                            const row = sel.closest('tr');
-                            const isDirty = pendingChanges.has(uid);
-                            const isAssigned = Boolean(val);
-                            sel.classList.toggle('is-assigned', isAssigned);
-                            sel.classList.toggle('is-dirty', isDirty);
-                            if (row) {
-                                row.classList.toggle('is-assigned', isAssigned);
-                                row.classList.toggle('is-dirty', isDirty);
-                                const nameWrap = row.querySelector('.wt-ob-assign-name');
-                                const existingDot = nameWrap?.querySelector('.wt-ob-dirty-dot');
-                                if (isDirty && nameWrap && !existingDot) {
-                                    const dot = document.createElement('span');
-                                    dot.className = 'wt-ob-dirty-dot';
-                                    dot.textContent = '● Đã đổi';
-                                    nameWrap.appendChild(dot);
-                                } else if (!isDirty && existingDot) {
-                                    existingDot.remove();
-                                }
-                            }
-                            updateSummaryUI();
-                        });
+                        sel.addEventListener('change', () => syncRowChange(uid, sel.closest('tr')));
+                    });
+                    document.querySelectorAll('#lt-assign-tbody [data-lt-code-uid]').forEach((inp) => {
+                        const uid = inp.getAttribute('data-lt-code-uid');
+                        inp.addEventListener('input', () => syncRowChange(uid, inp.closest('tr')));
                     });
                 };
 
@@ -9247,17 +10052,17 @@
                     try {
                         const entries = Array.from(pendingChanges.entries());
                         const results = await Promise.allSettled(
-                            entries.map(([uid, staffName]) =>
-                                global.WebToolAPI.setMemberLichTrucStaff(uid, staffName)
+                            entries.map(([uid, data]) =>
+                                global.WebToolAPI.setMemberLichTrucStaff(uid, data.staffName, data.staffCode)
                             )
                         );
 
                         const succeeded = [];
                         const failed = [];
                         results.forEach((res, idx) => {
-                            const [uid, staffName] = entries[idx];
+                            const [uid, data] = entries[idx];
                             if (res.status === 'fulfilled') {
-                                succeeded.push([uid, staffName]);
+                                succeeded.push([uid, data]);
                             } else {
                                 failed.push({ uid, err: res.reason });
                             }
@@ -9267,10 +10072,12 @@
                         const selfHit = succeeded.find(([uid]) => uid === myUid);
                         if (selfHit) {
                             state.user.ui_preferences = Object.assign({}, state.user.ui_preferences || {}, {
-                                lichTrucStaffName: selfHit[1]
+                                lichTrucStaffName: selfHit[1].staffName
                             });
+                            state.user.staff_code = selfHit[1].staffCode;
                             if (!isViewingAs() && state.realUser) {
                                 state.realUser.ui_preferences = state.user.ui_preferences;
+                                state.realUser.staff_code = selfHit[1].staffCode;
                             }
                         }
 
@@ -9282,15 +10089,16 @@
 
                         if (failed.length === 0) {
                             closeModal();
-                            toast(`Đã lưu gán nhân viên Lịch trực cho ${succeeded.length} thành viên!`, 'success');
+                            toast(`Đã lưu gán nhân viên & mã NV Lịch trực cho ${succeeded.length} thành viên!`, 'success');
                         } else {
-                            succeeded.forEach(([uid, staffName]) => {
+                            succeeded.forEach(([uid, data]) => {
                                 pendingChanges.delete(uid);
                                 const member = activeMembers.find((m) => String(m.id) === uid);
                                 if (member) {
                                     member.ui_preferences = Object.assign({}, member.ui_preferences || {}, {
-                                        lichTrucStaffName: staffName
+                                        lichTrucStaffName: data.staffName
                                     });
+                                    member.staff_code = data.staffCode;
                                 }
                             });
                             const firstMsg = failed[0]?.err?.message || 'Không thể lưu một số thành viên.';
@@ -9335,6 +10143,66 @@
         return sheets[0].raw;
     }
 
+    const LICH_TRUC_CACHE_KEY = 'wt4_lich_truc_cache_v1';
+
+    function readLichTrucCache() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(LICH_TRUC_CACHE_KEY) || 'null');
+            if (parsed && typeof parsed === 'object') {
+                return {
+                    sheets: Array.isArray(parsed.sheets) ? parsed.sheets : [],
+                    sheetsByRaw: (parsed.sheetsByRaw && typeof parsed.sheetsByRaw === 'object') ? parsed.sheetsByRaw : {}
+                };
+            }
+        } catch (_) { }
+        return { sheets: [], sheetsByRaw: {} };
+    }
+
+    function writeLichTrucCache(cacheObj) {
+        try {
+            const safeByRaw = {};
+            const entries = Object.entries(cacheObj.sheetsByRaw || {})
+                .sort((a, b) => (Number(b[1]?.fetchedAt) || 0) - (Number(a[1]?.fetchedAt) || 0))
+                .slice(0, 12); // keep up to 12 most recent months in localStorage
+            entries.forEach(([k, v]) => { safeByRaw[k] = v; });
+            localStorage.setItem(LICH_TRUC_CACHE_KEY, JSON.stringify({
+                sheets: Array.isArray(cacheObj.sheets) ? cacheObj.sheets : [],
+                sheetsByRaw: safeByRaw
+            }));
+        } catch (_) { }
+    }
+
+    function cancelPendingLichTrucDiff() {
+        if (state.lichTrucDiffTimer) {
+            clearInterval(state.lichTrucDiffTimer);
+            state.lichTrucDiffTimer = null;
+        }
+        state.lichTrucPendingDiff = null;
+    }
+
+    function applyPendingLichTrucDiffNow() {
+        const diff = state.lichTrucPendingDiff;
+        if (!diff) return;
+        cancelPendingLichTrucDiff();
+        const cache = readLichTrucCache();
+        cache.sheets = state.lichTrucSheets;
+        cache.sheetsByRaw[diff.sheetRaw] = { rows: diff.freshRows, fetchedAt: Date.now() };
+        writeLichTrucCache(cache);
+        if (state.lichTrucSelected === diff.sheetRaw) {
+            state.lichTrucRows = diff.freshRows;
+        }
+        if (state.myMonthLichTrucRawSheet === diff.sheetRaw) {
+            state.myMonthLichTrucRows = diff.freshRows;
+        }
+        toast(`Đã cập nhật Lịch trực "${diff.sheetLabel}" mới nhất!`, 'success');
+        if (state.activeView === 'schedule') renderActiveView();
+    }
+
+    function normalizeRowsSignature(rows) {
+        if (!Array.isArray(rows)) return '[]';
+        return JSON.stringify(rows.map((r) => Array.isArray(r) ? r.map((c) => String(c ?? '').trim()) : []));
+    }
+
     async function loadLichTrucData(forceReloadSheets = false) {
         const apiBase = getPrivateUrl('lich_truc_api_base');
         if (!apiBase) {
@@ -9343,16 +10211,41 @@
             return;
         }
         const reqId = ++activeLichTrucReqId;
-        state.lichTrucLoading = true;
-        if (state.activeView === 'schedule') renderActiveView();
+        cancelPendingLichTrucDiff();
+
+        const cache = readLichTrucCache();
+        const prevCachedSheetRaws = new Set((cache.sheets || []).map((s) => s.raw));
+
+        // 1. Hydrate instantly from localStorage cache when available
+        if (state.lichTrucSheets.length === 0 && cache.sheets.length > 0) {
+            state.lichTrucSheets = cache.sheets;
+            if (!state.lichTrucSelected) {
+                state.lichTrucSelected = pickDefaultLichTrucSheet(state.lichTrucSheets);
+            }
+        }
+        const initialSelected = state.lichTrucSelected;
+        const cachedEntry = initialSelected ? cache.sheetsByRaw[initialSelected] : null;
+        const hasCachedRows = Boolean(cachedEntry && Array.isArray(cachedEntry.rows) && cachedEntry.rows.length > 0);
+        const cachedSigBefore = hasCachedRows ? normalizeRowsSignature(cachedEntry.rows) : '';
+
+        if (hasCachedRows) {
+            state.lichTrucRows = cachedEntry.rows;
+            state.lichTrucLoading = false;
+            if (state.activeView === 'schedule') renderActiveView();
+        } else {
+            state.lichTrucLoading = true;
+            if (state.activeView === 'schedule') renderActiveView();
+        }
+
         try {
-            if (forceReloadSheets || state.lichTrucSheets.length === 0) {
+            const needSheetsFetch = forceReloadSheets || !state.lichTrucSheetsSyncedThisSession || state.lichTrucSheets.length === 0;
+            if (needSheetsFetch) {
                 const res = await fetch(apiBase);
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const json = await res.json();
                 if (reqId !== activeLichTrucReqId) return;
                 const list = Array.isArray(json) ? json : (json?.value || json?.data || []);
-                state.lichTrucSheets = Array.isArray(list)
+                const freshSheets = Array.isArray(list)
                     ? list
                         .map((s) => ({
                             label: String(s.sheetName || '').trim(),
@@ -9361,6 +10254,23 @@
                         }))
                         .filter((s) => s.label)
                     : [];
+
+                // Notify Bell if a brand new month sheet appeared compared to browser cache
+                if (prevCachedSheetRaws.size > 0 && freshSheets.length > 0) {
+                    const newlyAdded = freshSheets.filter((s) => !prevCachedSheetRaws.has(s.raw) && !s.isHidden);
+                    if (newlyAdded.length > 0) {
+                        pushOnboardAlert(
+                            '🗓 Có Lịch trực tháng mới!',
+                            `Vừa cập nhật sheet mới: ${newlyAdded.map((s) => s.label).join(', ')}`
+                        );
+                    }
+                }
+
+                state.lichTrucSheets = freshSheets;
+                state.lichTrucSheetsSyncedThisSession = true;
+                cache.sheets = freshSheets;
+                writeLichTrucCache(cache);
+
                 if (
                     (!state.lichTrucSelected || !state.lichTrucSheets.some((x) => x.raw === state.lichTrucSelected)) &&
                     state.lichTrucSheets.length > 0
@@ -9368,16 +10278,60 @@
                     state.lichTrucSelected = pickDefaultLichTrucSheet(state.lichTrucSheets);
                 }
             }
+
             if (state.lichTrucSelected) {
-                localStorage.setItem('webtool3_lich_truc_selected_sheet', state.lichTrucSelected);
-                const res2 = await fetch(`${apiBase}?sheet=${encodeURIComponent(state.lichTrucSelected)}`);
+                const targetRaw = state.lichTrucSelected;
+                const targetLabel = state.lichTrucSheets.find((s) => s.raw === targetRaw)?.label || targetRaw;
+                localStorage.setItem('webtool3_lich_truc_selected_sheet', targetRaw);
+
+                const targetCached = cache.sheetsByRaw[targetRaw];
+                const targetHadCache = Boolean(targetCached && Array.isArray(targetCached.rows) && targetCached.rows.length > 0);
+                const targetCachedSig = targetHadCache ? normalizeRowsSignature(targetCached.rows) : (targetRaw === initialSelected ? cachedSigBefore : '');
+
+                const res2 = await fetch(`${apiBase}?sheet=${encodeURIComponent(targetRaw)}`);
                 if (!res2.ok) throw new Error(`HTTP ${res2.status}`);
                 const json2 = await res2.json();
                 if (reqId !== activeLichTrucReqId) return;
-                const rows = Array.isArray(json2)
+                const freshRows = Array.isArray(json2)
                     ? json2
                     : (Array.isArray(json2?.data) ? json2.data : (Array.isArray(json2?.values) ? json2.values : []));
-                state.lichTrucRows = rows;
+                const freshSig = normalizeRowsSignature(freshRows);
+
+                if (targetHadCache && targetCachedSig && freshSig !== targetCachedSig) {
+                    // Difference detected between browser local cache and fresh fetch -> notify & apply after 3 seconds!
+                    pushOnboardAlert(
+                        `🗓 Lịch trực "${targetLabel}" có thay đổi mới`,
+                        'Phát hiện dữ liệu mới khác với bản đã lưu — bảng sẽ tự động cập nhật.'
+                    );
+                    toast(`Phát hiện Lịch trực "${targetLabel}" có thay đổi mới — sẽ cập nhật sau 3 giây...`, 'warning');
+                    state.lichTrucPendingDiff = {
+                        sheetRaw: targetRaw,
+                        sheetLabel: targetLabel,
+                        freshRows,
+                        countdown: 3
+                    };
+                    state.lichTrucLoading = false;
+                    if (state.activeView === 'schedule') renderActiveView();
+
+                    state.lichTrucDiffTimer = setInterval(() => {
+                        if (!state.lichTrucPendingDiff) {
+                            cancelPendingLichTrucDiff();
+                            return;
+                        }
+                        state.lichTrucPendingDiff.countdown -= 1;
+                        if (state.lichTrucPendingDiff.countdown <= 0) {
+                            applyPendingLichTrucDiffNow();
+                        } else {
+                            const cdEl = document.getElementById('lt-diff-countdown');
+                            if (cdEl) cdEl.textContent = String(state.lichTrucPendingDiff.countdown);
+                        }
+                    }, 1000);
+                } else {
+                    state.lichTrucRows = freshRows;
+                    cache.sheets = state.lichTrucSheets;
+                    cache.sheetsByRaw[targetRaw] = { rows: freshRows, fetchedAt: Date.now() };
+                    writeLichTrucCache(cache);
+                }
             }
         } catch (err) {
             if (reqId !== activeLichTrucReqId) return;
@@ -9715,6 +10669,15 @@
                             <button type="button" id="lt-refresh" class="wt-btn wt-btn-sm wt-lt-icon-btn" title="Làm mới dữ liệu Lịch trực" aria-label="Làm mới">🔄</button>
                         </div>
                     </div>
+
+                    ${state.lichTrucPendingDiff ? `
+                        <div class="wt-lt-diff-banner">
+                            <div>
+                                <span>🔄 <b>Phát hiện Lịch trực "${esc(state.lichTrucPendingDiff.sheetLabel)}" có thay đổi mới</b> so với bản đã lưu — tự động cập nhật sau <b id="lt-diff-countdown">${state.lichTrucPendingDiff.countdown}</b> giây...</span>
+                            </div>
+                            <button type="button" id="lt-diff-apply-now" class="wt-btn wt-btn-primary wt-btn-sm">Cập nhật ngay</button>
+                        </div>
+                    ` : ''}
 
                     ${!isChamCongMode && movingRowKey ? `
                         <div class="wt-lt-moving-banner">
@@ -10245,6 +11208,36 @@
         };
         document.getElementById('lt-reset-all-interactions')?.addEventListener('click', handleResetAllInteractions);
         document.getElementById('lt-empty-reset-btn')?.addEventListener('click', handleResetAllInteractions);
+
+        document.getElementById('lt-diff-apply-now')?.addEventListener('click', applyPendingLichTrucDiffNow);
+
+        // Mouse drag-to-scroll (grab) on Lịch trực table wrapper
+        const ltWrap = el.querySelector('.wt-lt-wrap');
+        if (ltWrap) {
+            let isGrabbing = false;
+            let startX = 0;
+            let startScrollLeft = 0;
+            ltWrap.addEventListener('mousedown', (e) => {
+                if (e.button !== 0) return;
+                if (e.target.closest('button, a, input, select, label, textarea')) return;
+                isGrabbing = true;
+                startX = e.pageX;
+                startScrollLeft = ltWrap.scrollLeft;
+                ltWrap.classList.add('is-grabbing');
+            });
+            const stopGrab = () => {
+                if (!isGrabbing) return;
+                isGrabbing = false;
+                ltWrap.classList.remove('is-grabbing');
+            };
+            ltWrap.addEventListener('mousemove', (e) => {
+                if (!isGrabbing) return;
+                e.preventDefault();
+                ltWrap.scrollLeft = startScrollLeft - (e.pageX - startX);
+            });
+            ltWrap.addEventListener('mouseup', stopGrab);
+            ltWrap.addEventListener('mouseleave', stopGrab);
+        }
 
         document.getElementById('lt-sheet-select')?.addEventListener('change', (e) => {
             state.lichTrucSelected = e.target.value;
@@ -11044,6 +12037,1175 @@
                 });
             }
         );
+    }
+
+    // ========================================================================
+    // VIEW 7A: REMINDERS MANAGER (/reminders — PERSONAL & SYSTEM REMINDERS HUB)
+    // ========================================================================
+
+    const REMINDERS_STORAGE_KEY = 'wt4_personal_reminders_v1';
+
+    function normalizeReminderItem(r, idx = 0) {
+        if (!r || typeof r !== 'object') return null;
+        const title = String(r.title || '').trim();
+        if (!title) return null;
+        return {
+            id: String(r.id || `rem_${Date.now()}_${idx}`),
+            title,
+            note: String(r.note || '').trim(),
+            date: String(r.date || '').trim(),
+            time: String(r.time || '09:00').trim(),
+            timezone: r.timezone === 'CT' ? 'CT' : 'VN',
+            repeat: ['none', 'daily', 'weekly', 'monthly'].includes(r.repeat) ? r.repeat : 'none',
+            remindBeforeMin: Math.max(0, Math.min(1440, Number(r.remindBeforeMin) || 0)),
+            priority: r.priority === 'high' ? 'high' : 'normal',
+            notifyEmail: Boolean(r.notifyEmail),
+            notifyChat: Boolean(r.notifyChat),
+            completed: Boolean(r.completed),
+            completedAt: r.completedAt ? Number(r.completedAt) : null,
+            createdAt: Number(r.createdAt) || Date.now(),
+            updatedAt: Number(r.updatedAt) || Date.now()
+        };
+    }
+
+    function loadPersonalRemindersPrefs() {
+        const backend = state.user?.ui_preferences?.personalReminders;
+        if (Array.isArray(backend)) {
+            state.personalReminders = backend.map(normalizeReminderItem).filter(Boolean);
+            return;
+        }
+        if (!isViewingAs()) {
+            try {
+                const raw = JSON.parse(localStorage.getItem(REMINDERS_STORAGE_KEY) || 'null');
+                if (Array.isArray(raw)) {
+                    state.personalReminders = raw.map(normalizeReminderItem).filter(Boolean);
+                    return;
+                }
+            } catch (_) { }
+        }
+        state.personalReminders = [];
+    }
+
+    async function savePersonalRemindersPrefs() {
+        if (isViewingAs()) {
+            toast('Đang ở chế độ xem tài khoản khác — không thể lưu nhắc hẹn.', 'warning');
+            return;
+        }
+        try {
+            localStorage.setItem(REMINDERS_STORAGE_KEY, JSON.stringify(state.personalReminders));
+        } catch (_) { }
+        if (global.WebToolAPI?.updateUiPreferences) {
+            const merged = await global.WebToolAPI.updateUiPreferences({
+                personalReminders: state.personalReminders
+            });
+            if (state.user) state.user.ui_preferences = merged;
+            if (state.realUser) state.realUser.ui_preferences = merged;
+        }
+        updateBadges();
+    }
+
+    function getTodayDateStrInTz(tzCode) {
+        const tz = tzCode === 'CT' ? 'America/Chicago' : 'Asia/Ho_Chi_Minh';
+        const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: tz,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit'
+        }).formatToParts(new Date());
+        const map = {};
+        parts.forEach((p) => { map[p.type] = p.value; });
+        return `${map.year}-${map.month}-${map.day}`;
+    }
+
+    function getReminderTargetMs(rem) {
+        if (!rem || !rem.date || !rem.time) return NaN;
+        const dm = String(rem.date).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        const tm = String(rem.time).match(/^(\d{1,2}):(\d{2})$/);
+        if (!dm || !tm) return NaN;
+        const y = Number(dm[1]), mo = Number(dm[2]), d = Number(dm[3]);
+        const h = Number(tm[1]), mi = Number(tm[2]);
+        const tz = rem.timezone === 'CT' ? 'America/Chicago' : 'Asia/Ho_Chi_Minh';
+        // Compute UTC epoch corresponding to wall-clock (y, mo, d, h, mi) in target IANA timezone
+        const utcGuess = Date.UTC(y, mo - 1, d, h, mi, 0);
+        const dGuess = new Date(utcGuess);
+        const tzParts = new Intl.DateTimeFormat('en-US', {
+            timeZone: tz,
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', second: '2-digit',
+            hour12: false
+        }).formatToParts(dGuess);
+        const p = {};
+        tzParts.forEach((x) => { p[x.type] = x.value; });
+        const tzAsUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour) % 24, Number(p.minute), Number(p.second));
+        const offsetMs = tzAsUtc - utcGuess;
+        return utcGuess - offsetMs;
+    }
+
+    function computeNextRepeatDateStr(dateStr, repeat) {
+        const m = String(dateStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (!m) return dateStr;
+        const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+        if (repeat === 'daily') dt.setUTCDate(dt.getUTCDate() + 1);
+        else if (repeat === 'weekly') dt.setUTCDate(dt.getUTCDate() + 7);
+        else if (repeat === 'monthly') dt.setUTCMonth(dt.getUTCMonth() + 1);
+        return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+    }
+
+    function formatReminderRepeatLabel(rep) {
+        switch (rep) {
+            case 'daily': return '🔁 Hàng ngày';
+            case 'weekly': return '🔁 Hàng tuần';
+            case 'monthly': return '🔁 Hàng tháng';
+            default: return '';
+        }
+    }
+
+    function formatReminderDateVN(dateStr) {
+        const m = String(dateStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        return m ? `${m[3]}/${m[2]}/${m[1]}` : String(dateStr || '');
+    }
+
+    function checkCustomReminders() {
+        const list = state.personalReminders || [];
+        if (!list.length) return;
+        const now = Date.now();
+        if (!(state.customRemindedKeys instanceof Set)) {
+            state.customRemindedKeys = new Set();
+        }
+        list.forEach((rem) => {
+            if (rem.completed) return;
+            const targetMs = getReminderTargetMs(rem);
+            if (!Number.isFinite(targetMs)) return;
+            const diffMin = Math.round((targetMs - now) / 60000);
+            const tzLabel = rem.timezone === 'CT' ? 'CT' : 'VN';
+            const timeDesc = `${rem.time} (${tzLabel}) • ${formatReminderDateVN(rem.date)}`;
+            const body = `${timeDesc}${rem.note ? ` — ${rem.note}` : ''}`;
+
+            // Stage 1: Pre-reminder (remindBeforeMin)
+            if (rem.remindBeforeMin > 0 && diffMin >= 1 && diffMin <= rem.remindBeforeMin) {
+                const preKey = `${rem.id}:${rem.date}:${rem.time}:pre:${rem.remindBeforeMin}`;
+                if (!state.customRemindedKeys.has(preKey)) {
+                    state.customRemindedKeys.add(preKey);
+                    const preTitle = `⏰ Sắp tới nhắc hẹn (còn ${diffMin} phút): ${rem.title}`;
+                    pushOnboardAlert(preTitle, body, 'reminders');
+                    if (rem.notifyEmail || rem.notifyChat) {
+                        sendExternalReminderNotification({
+                            title: preTitle,
+                            body: rem.note || '',
+                            timeLabel: timeDesc,
+                            priority: rem.priority,
+                            channels: { email: Boolean(rem.notifyEmail), chat: Boolean(rem.notifyChat) }
+                        }).catch(() => { });
+                    }
+                }
+            }
+            // Stage 2: Exact due time (-2 <= diffMin <= 0)
+            if (diffMin <= 0 && diffMin >= -2) {
+                const dueKey = `${rem.id}:${rem.date}:${rem.time}:due`;
+                if (!state.customRemindedKeys.has(dueKey)) {
+                    state.customRemindedKeys.add(dueKey);
+                    const dueTitle = `🔔 ĐẾN GIỜ NHẮC HẸN: ${rem.title}`;
+                    pushOnboardAlert(dueTitle, body, 'reminders');
+                    if (rem.notifyEmail || rem.notifyChat) {
+                        sendExternalReminderNotification({
+                            title: dueTitle,
+                            body: rem.note || '',
+                            timeLabel: timeDesc,
+                            priority: rem.priority,
+                            channels: { email: Boolean(rem.notifyEmail), chat: Boolean(rem.notifyChat) }
+                        }).catch(() => { });
+                    }
+                }
+            }
+        });
+    }
+
+    const REMINDER_DELIVERY_LS_KEY = 'wt4_reminder_delivery_v1';
+
+    function getReminderDeliveryPrefs() {
+        const up = state.user?.ui_preferences?.reminderDelivery || {};
+        let ls = {};
+        try {
+            const raw = localStorage.getItem(REMINDER_DELIVERY_LS_KEY);
+            if (raw) ls = JSON.parse(raw) || {};
+        } catch (_) { }
+        const fallbackEmail = String(state.user?.email || '').trim();
+        return {
+            emailEnabled: typeof up.emailEnabled === 'boolean' ? up.emailEnabled : Boolean(ls.emailEnabled),
+            emailTo: String(up.emailTo ?? ls.emailTo ?? fallbackEmail).trim(),
+            chatEnabled: typeof up.chatEnabled === 'boolean' ? up.chatEnabled : Boolean(ls.chatEnabled),
+            chatWebhookUrl: String(up.chatWebhookUrl ?? ls.chatWebhookUrl ?? '').trim(),
+            customGasUrl: String(up.customGasUrl ?? ls.customGasUrl ?? '').trim(),
+            customGasSecret: String(up.customGasSecret ?? ls.customGasSecret ?? '').trim()
+        };
+    }
+
+    async function saveReminderDeliveryPrefs(patch) {
+        const cur = getReminderDeliveryPrefs();
+        const next = {
+            emailEnabled: typeof patch?.emailEnabled === 'boolean' ? patch.emailEnabled : cur.emailEnabled,
+            emailTo: patch?.emailTo !== undefined ? String(patch.emailTo || '').trim() : cur.emailTo,
+            chatEnabled: typeof patch?.chatEnabled === 'boolean' ? patch.chatEnabled : cur.chatEnabled,
+            chatWebhookUrl: patch?.chatWebhookUrl !== undefined ? String(patch.chatWebhookUrl || '').trim() : cur.chatWebhookUrl,
+            customGasUrl: patch?.customGasUrl !== undefined ? String(patch.customGasUrl || '').trim() : cur.customGasUrl,
+            customGasSecret: patch?.customGasSecret !== undefined ? String(patch.customGasSecret || '').trim() : cur.customGasSecret
+        };
+        try { localStorage.setItem(REMINDER_DELIVERY_LS_KEY, JSON.stringify(next)); } catch (_) { }
+        if (state.user) {
+            state.user.ui_preferences = { ...(state.user.ui_preferences || {}), reminderDelivery: next };
+        }
+        if (state.realUser && !isViewingAs() && global.WebToolAPI?.updateUiPreferences) {
+            const merged = await global.WebToolAPI.updateUiPreferences({ reminderDelivery: next });
+            if (state.user) state.user.ui_preferences = merged;
+            if (state.realUser) state.realUser.ui_preferences = merged;
+        }
+        return next;
+    }
+
+    const DEFAULT_REMINDER_GAS_URL = 'https://script.google.com/macros/s/AKfycbwwbw4TmBrNSU6IvQI66JXe2w_n1f6JYJim1lDUq2lsaC-CiAD2ZTBAUz_W2r_GJFyPeg/exec';
+
+    function getEffectiveGasConfig() {
+        const shared = state.reminderGasConfig || {};
+        return {
+            gasUrl: DEFAULT_REMINDER_GAS_URL,
+            gasSecret: String(shared.gasSecret || '').trim(),
+            source: 'code'
+        };
+    }
+
+    function getEffectiveChatWebhookUrl() {
+        const dp = getReminderDeliveryPrefs();
+        return String(dp.chatWebhookUrl || '').trim();
+    }
+
+    async function sendExternalReminderNotification({ title, body = '', timeLabel = '', priority = 'normal', channels = {}, emailTo, chatWebhookUrl } = {}) {
+        const gas = getEffectiveGasConfig();
+        const dp = getReminderDeliveryPrefs();
+        const wantEmail = Boolean(channels.email);
+        const wantChat = Boolean(channels.chat);
+        if (!wantEmail && !wantChat) {
+            return { ok: false, error: 'Chưa chọn kênh gửi Email hoặc Google Chat.' };
+        }
+        if (!gas.gasUrl) {
+            return { ok: false, error: 'Chưa cấu hình Google Apps Script Web App URL (bấm "⚙️ Kênh gửi").' };
+        }
+        const targetEmail = String(emailTo !== undefined ? emailTo : dp.emailTo).trim();
+        const targetChat = String(chatWebhookUrl !== undefined ? chatWebhookUrl : getEffectiveChatWebhookUrl()).trim();
+        const payload = {
+            secret: gas.gasSecret || '',
+            title: String(title || 'Nhắc hẹn WebTool 4.0'),
+            body: String(body || ''),
+            timeLabel: String(timeLabel || ''),
+            priority: priority === 'high' ? 'high' : 'normal',
+            userName: state.user?.nickname || state.user?.full_name || state.user?.email || '',
+            channels: { email: wantEmail, chat: wantChat },
+            emailTo: targetEmail,
+            chatWebhookUrl: targetChat
+        };
+
+        try {
+            const res = await fetch(gas.gasUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify(payload),
+                redirect: 'follow'
+            });
+            const text = await res.text();
+            try {
+                const parsed = JSON.parse(text);
+                return parsed;
+            } catch (_) {
+                if (res.ok) {
+                    return { ok: true, results: { email: { attempted: wantEmail, ok: wantEmail, message: 'Đã gửi' }, chat: { attempted: wantChat, ok: wantChat, message: 'Đã gửi' } } };
+                }
+                return { ok: false, error: `HTTP ${res.status}: Phản hồi không phải JSON từ Google Apps Script.` };
+            }
+        } catch (err) {
+            return { ok: false, error: 'Không kết nối được Google Apps Script: ' + (err.message || err) };
+        }
+    }
+
+    function openReminderDeliveryConfigModal() {
+        const dp = getReminderDeliveryPrefs();
+
+        openModal('⚙️ Cấu hình Kênh gửi (Email & Google Chat)', `
+            <form id="wt-rem-delivery-form" class="wt-stack-md">
+                <div class="wt-stack-md" style="padding:12px 14px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                    <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;cursor:pointer;">
+                        <input id="rem-cfg-email-on" type="checkbox" ${dp.emailEnabled ? 'checked' : ''}>
+                        <span>📧 Mặc định bật gửi Email nhắc hẹn</span>
+                    </label>
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Địa chỉ Email nhận nhắc hẹn</label>
+                        <input id="rem-cfg-email-to" class="wt-input" type="email" placeholder="ten_cua_ban@fastboy.net" value="${esc(dp.emailTo || '')}">
+                    </div>
+                </div>
+
+                <div class="wt-stack-md" style="padding:12px 14px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                    <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;cursor:pointer;">
+                        <input id="rem-cfg-chat-on" type="checkbox" ${dp.chatEnabled ? 'checked' : ''}>
+                        <span>💬 Mặc định bật gửi Google Chat nhắc hẹn (riêng tư)</span>
+                    </label>
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Google Chat Incoming Webhook URL của bạn</label>
+                        <input id="rem-cfg-chat-url" class="wt-input" type="url" placeholder="https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=..." value="${esc(dp.chatWebhookUrl || '')}">
+                        <div style="font-size:11.5px;color:var(--wt-text-muted);margin-top:4px;">
+                            🔒 Mỗi người tự tạo 1 Space cá nhân (chỉ có 1 mình bạn) để nhận nhắc hẹn riêng tư trên Google Chat (chỉ làm 1 lần duy nhất ~30 giây).
+                        </div>
+                    </div>
+
+                    <details class="wt-gchat-guide-box" ${!dp.chatWebhookUrl ? 'open' : ''}>
+                        <summary class="wt-gchat-guide-summary">📖 Xem hướng dẫn tự tạo Webhook Google Chat (4 bước có hình minh họa)</summary>
+                        <div style="font-size:11.5px;color:var(--wt-text-secondary);margin-top:6px;line-height:1.45;">
+                            💡 <b>Chuẩn bị:</b> Mở <a href="https://chat.google.com" target="_blank" rel="noopener noreferrer" style="color:var(--wt-accent);font-weight:700;">chat.google.com ↗</a> → vào Space cá nhân của bạn *(nếu chưa có thì bấm <b>New chat → Create a space</b>, đặt tên vd: "My Space" và không cần thêm ai khác)*.
+                        </div>
+                        <div class="wt-gchat-guide-grid">
+                            <!-- Bước 1: Tên Space -> Apps & integrations (khớp ảnh 1) -->
+                            <div class="wt-gchat-step">
+                                <div class="wt-gchat-step-head"><span class="wt-gchat-num">1</span> <b>Bấm tên Space → Apps &amp; integrations</b></div>
+                                <div class="wt-gchat-mockup">
+                                    <svg viewBox="0 0 280 124" width="100%" aria-hidden="true">
+                                        <rect width="280" height="124" rx="8" fill="#181714"/>
+                                        <!-- Top space header bar -->
+                                        <rect x="8" y="8" width="264" height="22" rx="6" fill="#23211d"/>
+                                        <rect x="12" y="10" width="178" height="18" rx="5" fill="#2d2a24" stroke="#f43f5e" stroke-width="1.6"/>
+                                        <text x="19" y="22.5" fill="#f5f5f4" font-size="9.5" font-weight="700" font-family="sans-serif">🔥 My Space - Tự tạo task ▾</text>
+                                        <!-- Dropdown menu matching real Google Chat -->
+                                        <rect x="14" y="34" width="174" height="84" rx="6" fill="#23211d" stroke="#3c3830" stroke-width="1"/>
+                                        <text x="24" y="48" fill="#a8a29e" font-size="8.5" font-family="sans-serif">👤 Manage members</text>
+                                        <text x="24" y="61" fill="#a8a29e" font-size="8.5" font-family="sans-serif">⚙️ Space settings</text>
+                                        <text x="24" y="74" fill="#a8a29e" font-size="8.5" font-family="sans-serif">ℹ️ Space details</text>
+                                        <rect x="18" y="80" width="166" height="18" rx="4" fill="#423925" stroke="#f43f5e" stroke-width="1.6"/>
+                                        <text x="24" y="92.5" fill="#fef08a" font-size="9" font-weight="700" font-family="sans-serif">⊞ Apps &amp; integrations</text>
+                                        <text x="24" y="111" fill="#78716c" font-size="8" font-family="sans-serif">Mark as unread / Mute</text>
+                                    </svg>
+                                </div>
+                                <div class="wt-gchat-step-desc">
+                                    Vào Space cá nhân → bấm vào <b>tên Space (▾)</b> ở trên cùng → chọn <b>Apps &amp; integrations</b>.
+                                </div>
+                            </div>
+
+                            <!-- Bước 2: Mục Webhooks -> + Add webhooks (khớp ảnh 2) -->
+                            <div class="wt-gchat-step">
+                                <div class="wt-gchat-step-head"><span class="wt-gchat-num">2</span> <b>Chọn Webhooks → + Add webhooks</b></div>
+                                <div class="wt-gchat-mockup">
+                                    <svg viewBox="0 0 280 124" width="100%" aria-hidden="true">
+                                        <rect width="280" height="124" rx="8" fill="#181714"/>
+                                        <!-- Left mini sidebar -->
+                                        <rect x="8" y="10" width="76" height="104" rx="5" fill="#1f1d19"/>
+                                        <rect x="12" y="20" width="68" height="16" rx="8" fill="#524322"/>
+                                        <text x="17" y="31" fill="#fde68a" font-size="7.5" font-weight="700" font-family="sans-serif">⊞ Apps &amp; int...</text>
+                                        <text x="20" y="49" fill="#a8a29e" font-size="8" font-family="sans-serif">Apps</text>
+                                        <rect x="14" y="55" width="64" height="16" rx="8" fill="#2d2a24" stroke="#eab308" stroke-width="1"/>
+                                        <text x="20" y="66" fill="#fef08a" font-size="8" font-weight="700" font-family="sans-serif">Webhooks</text>
+                                        <!-- Right content area -->
+                                        <text x="94" y="26" fill="#a8a29e" font-size="9" font-family="sans-serif">Apps</text>
+                                        <line x1="94" y1="42" x2="270" y2="42" stroke="#2d2a24" stroke-width="1"/>
+                                        <text x="94" y="64" fill="#f5f5f4" font-size="11" font-weight="700" font-family="sans-serif">Webhooks</text>
+                                        <text x="94" y="76" fill="#78716c" font-size="8" font-family="sans-serif">Name                    URL</text>
+                                        <rect x="186" y="50" width="84" height="22" rx="11" fill="#4f462f" stroke="#f43f5e" stroke-width="1.8"/>
+                                        <text x="195" y="64" fill="#fff" font-size="8.8" font-weight="700" font-family="sans-serif">+ Add webhooks</text>
+                                        <line x1="94" y1="84" x2="270" y2="84" stroke="#2d2a24" stroke-width="1"/>
+                                    </svg>
+                                </div>
+                                <div class="wt-gchat-step-desc">
+                                    Ở mục <b>Webhooks</b> → bấm nút <b>+ Add webhooks</b> ở góc bên phải.
+                                </div>
+                            </div>
+
+                            <!-- Bước 3: Popup Incoming webhooks -> Name + Save (khớp ảnh 3) -->
+                            <div class="wt-gchat-step">
+                                <div class="wt-gchat-step-head"><span class="wt-gchat-num">3</span> <b>Đặt tên Webhook → bấm Save</b></div>
+                                <div class="wt-gchat-mockup">
+                                    <svg viewBox="0 0 280 124" width="100%" aria-hidden="true">
+                                        <rect width="280" height="124" rx="8" fill="#181714"/>
+                                        <rect x="14" y="8" width="252" height="108" rx="8" fill="#262420" stroke="#3c3830" stroke-width="1"/>
+                                        <text x="26" y="25" fill="#f5f5f4" font-size="10.5" font-weight="700" font-family="sans-serif">Incoming webhooks</text>
+                                        <text x="250" y="24" fill="#a8a29e" font-size="11" font-family="sans-serif">✕</text>
+                                        <!-- Name input highlighted -->
+                                        <rect x="26" y="34" width="228" height="22" rx="4" fill="#1c1a17" stroke="#eab308" stroke-width="1.5"/>
+                                        <text x="34" y="48.5" fill="#fef08a" font-size="9.2" font-weight="700" font-family="sans-serif">WebTool 4.0</text>
+                                        <!-- Avatar URL optional -->
+                                        <rect x="26" y="64" width="228" height="20" rx="4" fill="#1c1a17" stroke="#3c3830" stroke-width="1"/>
+                                        <text x="34" y="77" fill="#78716c" font-size="8.5" font-family="sans-serif">Avatar URL (bỏ trống cũng được)</text>
+                                        <!-- Save button -->
+                                        <rect x="206" y="90" width="48" height="20" rx="10" fill="#4f462f" stroke="#f43f5e" stroke-width="1.8"/>
+                                        <text x="219" y="103" fill="#fff" font-size="9" font-weight="700" font-family="sans-serif">Save</text>
+                                    </svg>
+                                </div>
+                                <div class="wt-gchat-step-desc">
+                                    Nhập <b>Name</b> (vd: <i>WebTool 4.0</i>), ô <b>Avatar URL</b> có thể bỏ trống → bấm <b>Save</b>.
+                                </div>
+                            </div>
+
+                            <!-- Bước 4: Bấm ⋮ -> Copy link -> dán vào WebTool (khớp ảnh 4) -->
+                            <div class="wt-gchat-step">
+                                <div class="wt-gchat-step-head"><span class="wt-gchat-num">4</span> <b>Bấm ⋮ → Copy link → dán vào ô trên</b></div>
+                                <div class="wt-gchat-mockup">
+                                    <svg viewBox="0 0 280 124" width="100%" aria-hidden="true">
+                                        <rect width="280" height="124" rx="8" fill="#181714"/>
+                                        <text x="12" y="22" fill="#f5f5f4" font-size="10.5" font-weight="700" font-family="sans-serif">Webhooks</text>
+                                        <text x="12" y="34" fill="#78716c" font-size="7.8" font-family="sans-serif">Name              URL</text>
+                                        <line x1="12" y1="39" x2="268" y2="39" stroke="#2d2a24"/>
+                                        <!-- Webhook row -->
+                                        <circle cx="22" cy="54" r="8" fill="#e7e5e4"/>
+                                        <text x="18" y="57.5" fill="#181714" font-size="9" font-weight="800" font-family="sans-serif">W</text>
+                                        <text x="36" y="57" fill="#f5f5f4" font-size="8.8" font-weight="700" font-family="sans-serif">WebTool 4.0</text>
+                                        <text x="98" y="57" fill="#a8a29e" font-size="7.5" font-family="monospace">https://chat.googleapis.com/...</text>
+                                        <!-- 3 dots highlighted -->
+                                        <rect x="250" y="44" width="18" height="20" rx="4" fill="#2d2a24" stroke="#f43f5e" stroke-width="1.6"/>
+                                        <text x="256.5" y="58" fill="#fff" font-size="12" font-weight="800" font-family="sans-serif">⋮</text>
+                                        <!-- Context menu -->
+                                        <rect x="176" y="68" width="92" height="50" rx="6" fill="#262420" stroke="#3c3830" stroke-width="1"/>
+                                        <rect x="180" y="72" width="84" height="17" rx="4" fill="#423925" stroke="#f43f5e" stroke-width="1.6"/>
+                                        <text x="186" y="83.5" fill="#fef08a" font-size="8.8" font-weight="700" font-family="sans-serif">📋 Copy link</text>
+                                        <text x="186" y="99" fill="#a8a29e" font-size="8.2" font-family="sans-serif">✏️ Edit</text>
+                                        <text x="186" y="112" fill="#a8a29e" font-size="8.2" font-family="sans-serif">🗑 Delete</text>
+                                        <!-- Paste hint -->
+                                        <text x="12" y="96" fill="#cbd5e1" font-size="8.2" font-family="sans-serif">↓ Dán link vào ô trên</text>
+                                        <text x="12" y="110" fill="#818cf8" font-size="8.2" font-weight="700" font-family="sans-serif">→ Lưu cấu hình &amp; Test!</text>
+                                    </svg>
+                                </div>
+                                <div class="wt-gchat-step-desc">
+                                    Bấm dấu <b>⋮</b> bên phải Webhook vừa tạo → chọn <b>Copy link</b> → dán vào ô phía trên → bấm <b>💾 Lưu cấu hình</b> rồi bấm <b>🧪 Test</b>!
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+
+                <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="wt-btn" id="rem-cfg-open-test">🧪 Mở bảng Test thông báo</button>
+                    <div class="wt-row" style="gap:8px;">
+                        <button type="button" class="wt-btn" id="rem-cfg-cancel">Đóng</button>
+                        <button type="submit" class="wt-btn wt-btn-primary" id="rem-cfg-save" ${isViewingAs() ? 'disabled' : ''}>💾 Lưu cấu hình</button>
+                    </div>
+                </div>
+            </form>
+        `, () => {
+            document.getElementById('rem-cfg-cancel')?.addEventListener('click', closeModal);
+            document.getElementById('rem-cfg-open-test')?.addEventListener('click', () => {
+                openNotificationTestCenterModal();
+            });
+            document.getElementById('wt-rem-delivery-form')?.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const chatUrl = (document.getElementById('rem-cfg-chat-url')?.value || '').trim();
+                if (chatUrl && !chatUrl.startsWith('https://chat.googleapis.com/')) {
+                    toast('Google Chat Webhook URL phải bắt đầu bằng https://chat.googleapis.com/...', 'warning');
+                    return;
+                }
+                const saveBtn = document.getElementById('rem-cfg-save');
+                if (saveBtn) saveBtn.disabled = true;
+                try {
+                    await saveReminderDeliveryPrefs({
+                        emailEnabled: Boolean(document.getElementById('rem-cfg-email-on')?.checked),
+                        emailTo: (document.getElementById('rem-cfg-email-to')?.value || '').trim(),
+                        chatEnabled: Boolean(document.getElementById('rem-cfg-chat-on')?.checked),
+                        chatWebhookUrl: chatUrl
+                    });
+                    closeModal();
+                    toast('Đã lưu cấu hình kênh gửi Email & Google Chat!', 'success');
+                    if (state.activeView === 'reminders') renderActiveView();
+                } catch (err) {
+                    toast(err.message || 'Không thể lưu cấu hình kênh gửi.', 'error');
+                    if (saveBtn) saveBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function openNotificationTestCenterModal() {
+        const sp = getNotifSoundPrefs();
+        const dp = getReminderDeliveryPrefs();
+        const gas = getEffectiveGasConfig();
+        const notifPerm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+
+        openModal('🧪 Trung tâm Test Thông báo (Đầy đủ mọi kênh)', `
+            <div class="wt-stack-md">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Tiêu đề test</label>
+                        <input id="ntest-title" class="wt-input" type="text" value="Test Nhắc hẹn từ WebTool 4.0">
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Nội dung test</label>
+                        <input id="ntest-body" class="wt-input" type="text" value="Đây là thông báo kiểm tra đầy đủ các kênh nhắc hẹn.">
+                    </div>
+                </div>
+
+                <div class="wt-stack-md" style="gap:8px;">
+                    <!-- 1. Sound -->
+                    <div class="wt-row-between" style="padding:9px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);gap:8px;flex-wrap:wrap;">
+                        <div style="min-width:190px;flex:1;">
+                            <div style="font-size:13px;font-weight:700;">1. 🔊 Âm thanh chuông</div>
+                            <div id="ntest-st-sound" style="font-size:11.5px;color:var(--wt-text-muted);">Kiểu hiện tại: ${sp.style === 'bell' ? 'Chuông rõ' : sp.style === 'urgent' ? 'Khẩn cấp' : 'Chuông nhẹ'}</div>
+                        </div>
+                        <div class="wt-row" style="gap:6px;">
+                            <select id="ntest-sound-style" class="wt-input" style="width:auto;padding:4px 8px;font-size:12px;height:30px;">
+                                <option value="chime" ${sp.style === 'chime' ? 'selected' : ''}>Chuông nhẹ</option>
+                                <option value="bell" ${sp.style === 'bell' ? 'selected' : ''}>Chuông rõ</option>
+                                <option value="urgent" ${sp.style === 'urgent' ? 'selected' : ''}>Khẩn cấp</option>
+                            </select>
+                            <button type="button" id="ntest-btn-sound" class="wt-btn wt-btn-sm">▶ Test</button>
+                        </div>
+                    </div>
+
+                    <!-- 2. Toast -->
+                    <div class="wt-row-between" style="padding:9px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);gap:8px;flex-wrap:wrap;">
+                        <div style="min-width:190px;flex:1;">
+                            <div style="font-size:13px;font-weight:700;">2. 🍞 Toast thông báo trên web</div>
+                            <div id="ntest-st-toast" style="font-size:11.5px;color:var(--wt-text-muted);">Popup góc màn hình trong WebTool</div>
+                        </div>
+                        <button type="button" id="ntest-btn-toast" class="wt-btn wt-btn-sm">▶ Test</button>
+                    </div>
+
+                    <!-- 3. Bell badge -->
+                    <div class="wt-row-between" style="padding:9px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);gap:8px;flex-wrap:wrap;">
+                        <div style="min-width:190px;flex:1;">
+                            <div style="font-size:13px;font-weight:700;">3. 🔔 Chuông thông báo (+1 số đỏ)</div>
+                            <div id="ntest-st-bell" style="font-size:11.5px;color:var(--wt-text-muted);">Tăng số 1, 2, 3 trên biểu tượng chuông góc trên phải</div>
+                        </div>
+                        <button type="button" id="ntest-btn-bell" class="wt-btn wt-btn-sm">▶ Test</button>
+                    </div>
+
+                    <!-- 4. Desktop Notification -->
+                    <div class="wt-row-between" style="padding:9px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);gap:8px;flex-wrap:wrap;">
+                        <div style="min-width:190px;flex:1;">
+                            <div style="font-size:13px;font-weight:700;">4. 🖥️ Thông báo trình duyệt / Windows</div>
+                            <div id="ntest-st-desktop" style="font-size:11.5px;color:var(--wt-text-muted);">Quyền hiện tại: <b>${esc(notifPerm)}</b></div>
+                        </div>
+                        <button type="button" id="ntest-btn-desktop" class="wt-btn wt-btn-sm">▶ Test</button>
+                    </div>
+
+                    <!-- 5. Email via GAS -->
+                    <div class="wt-row-between" style="padding:9px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);gap:8px;flex-wrap:wrap;">
+                        <div style="min-width:190px;flex:1;">
+                            <div style="font-size:13px;font-weight:700;">5. 📧 Gửi Email (Google Apps Script)</div>
+                            <div id="ntest-st-email" style="font-size:11.5px;color:var(--wt-text-muted);">
+                                ${gas.gasUrl ? (dp.emailTo ? `Sẽ gửi tới: <b>${esc(dp.emailTo)}</b>` : '⚠️ Chưa nhập Email nhận') : '⚠️ Chưa cấu hình Google Apps Script URL'}
+                            </div>
+                        </div>
+                        <button type="button" id="ntest-btn-email" class="wt-btn wt-btn-sm">▶ Test</button>
+                    </div>
+
+                    <!-- 6. Google Chat via GAS -->
+                    <div class="wt-row-between" style="padding:9px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);gap:8px;flex-wrap:wrap;">
+                        <div style="min-width:190px;flex:1;">
+                            <div style="font-size:13px;font-weight:700;">6. 💬 Gửi Google Chat (Webhook qua GAS)</div>
+                            <div id="ntest-st-chat" style="font-size:11.5px;color:var(--wt-text-muted);">
+                                ${gas.gasUrl && getEffectiveChatWebhookUrl() ? '✅ Đã lưu Webhook Google Chat cá nhân' : '⚠️ Chưa nhập Webhook Google Chat (bấm "⚙️ Cài đặt Mail / Chat" để xem hướng dẫn)'}
+                            </div>
+                        </div>
+                        <button type="button" id="ntest-btn-chat" class="wt-btn wt-btn-sm">▶ Test</button>
+                    </div>
+                </div>
+
+                <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;margin-top:4px;">
+                    <button type="button" id="ntest-open-cfg" class="wt-btn wt-btn-sm">⚙️ Cài đặt Mail / Chat</button>
+                    <div class="wt-row" style="gap:8px;">
+                        <button type="button" id="ntest-close" class="wt-btn">Đóng</button>
+                        <button type="button" id="ntest-run-all" class="wt-btn wt-btn-primary">🚀 Test TẤT CẢ các kênh</button>
+                    </div>
+                </div>
+            </div>
+        `, () => {
+            const setStatus = (id, html, color = '') => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                el.innerHTML = html;
+                el.style.color = color || 'var(--wt-text-muted)';
+            };
+            const getMsg = () => ({
+                title: (document.getElementById('ntest-title')?.value || 'Test Nhắc hẹn từ WebTool 4.0').trim(),
+                body: (document.getElementById('ntest-body')?.value || 'Thông báo kiểm tra từ WebTool 4.0').trim(),
+                timeLabel: new Date().toLocaleString('vi-VN')
+            });
+
+            const testSound = () => {
+                const st = document.getElementById('ntest-sound-style')?.value || 'chime';
+                playNotificationSound(st, true);
+                setStatus('ntest-st-sound', `✅ Đã phát âm thanh (${st === 'bell' ? 'Chuông rõ' : st === 'urgent' ? 'Khẩn cấp' : 'Chuông nhẹ'})`, 'var(--wt-success,#22c55e)');
+            };
+
+            const testToast = () => {
+                const m = getMsg();
+                toast(`${m.title}: ${m.body}`, 'info');
+                setStatus('ntest-st-toast', '✅ Đã hiện Toast thông báo trên web', 'var(--wt-success,#22c55e)');
+            };
+
+            const testBell = () => {
+                const m = getMsg();
+                const item = { id: Date.now() + Math.random(), title: m.title, body: m.body, at: new Date().toISOString() };
+                state.myOnboardAlerts = [item, ...(state.myOnboardAlerts || [])].slice(0, 20);
+                updateBadges();
+                setStatus('ntest-st-bell', `✅ Đã cộng +1 vào Chuông 🔔 (hiện có ${state.myOnboardAlerts.length} nhắc nhở mới)`, 'var(--wt-success,#22c55e)');
+            };
+
+            const testDesktop = async () => {
+                if (typeof Notification === 'undefined') {
+                    setStatus('ntest-st-desktop', '❌ Trình duyệt không hỗ trợ Desktop Notification', 'var(--wt-danger,#ef4444)');
+                    return;
+                }
+                let perm = Notification.permission;
+                if (perm === 'default') {
+                    setStatus('ntest-st-desktop', '⏳ Đang xin quyền thông báo từ trình duyệt...', 'var(--wt-warning,#f59e0b)');
+                    try { perm = await Notification.requestPermission(); } catch (_) { }
+                }
+                if (perm !== 'granted') {
+                    setStatus('ntest-st-desktop', `❌ Trình duyệt đang chặn quyền thông báo (${perm}). Hãy bật Allow ở biểu tượng ổ khóa trên thanh địa chỉ.`, 'var(--wt-danger,#ef4444)');
+                    return;
+                }
+                const m = getMsg();
+                try {
+                    const n = new Notification(m.title, { body: m.body, icon: 'image/logo icon/Logo192.jpg' });
+                    n.onclick = () => { window.focus(); navigate('reminders'); n.close(); };
+                    setStatus('ntest-st-desktop', '✅ Đã bắn Desktop Notification ra hệ thống!', 'var(--wt-success,#22c55e)');
+                } catch (err) {
+                    setStatus('ntest-st-desktop', `❌ Lỗi: ${esc(err.message || err)}`, 'var(--wt-danger,#ef4444)');
+                }
+            };
+
+            const testEmail = async () => {
+                const m = getMsg();
+                setStatus('ntest-st-email', '⏳ Đang gửi Email qua Google Apps Script...', 'var(--wt-warning,#f59e0b)');
+                const res = await sendExternalReminderNotification({
+                    title: m.title,
+                    body: m.body,
+                    timeLabel: m.timeLabel,
+                    priority: 'normal',
+                    channels: { email: true, chat: false }
+                });
+                if (res?.results?.email?.ok || (res?.ok && !res?.results)) {
+                    setStatus('ntest-st-email', `✅ ${esc(res?.results?.email?.message || 'Đã gửi Email thành công!')}`, 'var(--wt-success,#22c55e)');
+                } else {
+                    setStatus('ntest-st-email', `❌ ${esc(res?.results?.email?.message || res?.error || 'Gửi Email thất bại')}`, 'var(--wt-danger,#ef4444)');
+                }
+            };
+
+            const testChat = async () => {
+                const m = getMsg();
+                setStatus('ntest-st-chat', '⏳ Đang gửi Google Chat qua Google Apps Script...', 'var(--wt-warning,#f59e0b)');
+                const res = await sendExternalReminderNotification({
+                    title: m.title,
+                    body: m.body,
+                    timeLabel: m.timeLabel,
+                    priority: 'normal',
+                    channels: { email: false, chat: true }
+                });
+                if (res?.results?.chat?.ok || (res?.ok && !res?.results)) {
+                    setStatus('ntest-st-chat', `✅ ${esc(res?.results?.chat?.message || 'Đã gửi Google Chat thành công!')}`, 'var(--wt-success,#22c55e)');
+                } else {
+                    setStatus('ntest-st-chat', `❌ ${esc(res?.results?.chat?.message || res?.error || 'Gửi Google Chat thất bại')}`, 'var(--wt-danger,#ef4444)');
+                }
+            };
+
+            document.getElementById('ntest-btn-sound')?.addEventListener('click', testSound);
+            document.getElementById('ntest-btn-toast')?.addEventListener('click', testToast);
+            document.getElementById('ntest-btn-bell')?.addEventListener('click', testBell);
+            document.getElementById('ntest-btn-desktop')?.addEventListener('click', testDesktop);
+            document.getElementById('ntest-btn-email')?.addEventListener('click', testEmail);
+            document.getElementById('ntest-btn-chat')?.addEventListener('click', testChat);
+            document.getElementById('ntest-open-cfg')?.addEventListener('click', () => openReminderDeliveryConfigModal());
+            document.getElementById('ntest-close')?.addEventListener('click', closeModal);
+            document.getElementById('ntest-run-all')?.addEventListener('click', async () => {
+                const btn = document.getElementById('ntest-run-all');
+                if (btn) btn.disabled = true;
+                testSound();
+                testToast();
+                testBell();
+                await testDesktop();
+                await Promise.all([testEmail(), testChat()]);
+                if (btn) btn.disabled = false;
+            });
+        });
+    }
+
+    function openReminderModal(existing, onSaved) {
+        const isEdit = Boolean(existing);
+        const defaultTz = existing?.timezone || 'VN';
+        const defaultDate = existing?.date || getTodayDateStrInTz(defaultTz);
+        const nowPlus30 = new Date(Date.now() + 30 * 60000);
+        const defaultTime = existing?.time || `${String(nowPlus30.getHours()).padStart(2, '0')}:${String(nowPlus30.getMinutes()).padStart(2, '0')}`;
+
+        openModal(isEdit ? `✏️ Sửa nhắc hẹn` : '⏰ Tạo nhắc hẹn mới', `
+            <form id="wt-rem-form" class="wt-stack-md">
+                <div>
+                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tiêu đề nhắc hẹn *</label>
+                    <input id="rem-f-title" class="wt-input" type="text" maxlength="100" placeholder="VD: Gọi lại tiệm #15411 kiểm tra máy POS..." value="${esc(existing?.title || '')}" required>
+                </div>
+
+                <div>
+                    <div style="font-size:11.5px;font-weight:600;color:var(--wt-text-muted);margin-bottom:5px;">Chọn nhanh thời gian:</div>
+                    <div class="wt-row" style="gap:6px;flex-wrap:wrap;">
+                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="15">+15 phút</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="30">+30 phút</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="60">+1 tiếng</button>
+                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="tomorrow9">Ngày mai 09:00</button>
+                    </div>
+                </div>
+
+                <div class="wt-grid-3" style="gap:10px;">
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Ngày *</label>
+                        <input id="rem-f-date" class="wt-input" type="date" value="${esc(defaultDate)}" required>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Giờ *</label>
+                        <input id="rem-f-time" class="wt-input" type="time" value="${esc(defaultTime)}" required>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Múi giờ</label>
+                        <select id="rem-f-tz" class="wt-select">
+                            <option value="VN" ${defaultTz === 'VN' ? 'selected' : ''}>🇻🇳 Giờ VN (HCM)</option>
+                            <option value="CT" ${defaultTz === 'CT' ? 'selected' : ''}>🇺🇸 Giờ Texas (CT)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="wt-grid-3" style="gap:10px;">
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Nhắc trước</label>
+                        <select id="rem-f-before" class="wt-select">
+                            <option value="0" ${(existing?.remindBeforeMin ?? 15) === 0 ? 'selected' : ''}>Đúng giờ</option>
+                            <option value="5" ${(existing?.remindBeforeMin ?? 15) === 5 ? 'selected' : ''}>Trước 5 phút</option>
+                            <option value="15" ${(existing?.remindBeforeMin ?? 15) === 15 ? 'selected' : ''}>Trước 15 phút</option>
+                            <option value="30" ${(existing?.remindBeforeMin ?? 15) === 30 ? 'selected' : ''}>Trước 30 phút</option>
+                            <option value="60" ${(existing?.remindBeforeMin ?? 15) === 60 ? 'selected' : ''}>Trước 1 tiếng</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Lặp lại</label>
+                        <select id="rem-f-repeat" class="wt-select">
+                            <option value="none" ${(existing?.repeat || 'none') === 'none' ? 'selected' : ''}>Không lặp</option>
+                            <option value="daily" ${existing?.repeat === 'daily' ? 'selected' : ''}>🔁 Hàng ngày</option>
+                            <option value="weekly" ${existing?.repeat === 'weekly' ? 'selected' : ''}>🔁 Hàng tuần</option>
+                            <option value="monthly" ${existing?.repeat === 'monthly' ? 'selected' : ''}>🔁 Hàng tháng</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Mức độ</label>
+                        <select id="rem-f-prio" class="wt-select">
+                            <option value="normal" ${(existing?.priority || 'normal') === 'normal' ? 'selected' : ''}>Bình thường</option>
+                            <option value="high" ${existing?.priority === 'high' ? 'selected' : ''}>🔴 Quan trọng</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Kênh gửi thông báo</label>
+                    ${(() => {
+                        const dp = getReminderDeliveryPrefs();
+                        const chkEmail = isEdit ? Boolean(existing?.notifyEmail) : Boolean(dp.emailEnabled);
+                        const chkChat = isEdit ? Boolean(existing?.notifyChat) : Boolean(dp.chatEnabled);
+                        return `
+                            <div class="wt-row" style="gap:14px;flex-wrap:wrap;padding:8px 11px;border-radius:9px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);font-size:12.5px;">
+                                <label style="display:inline-flex;align-items:center;gap:6px;opacity:0.85;">
+                                    <input type="checkbox" checked disabled>
+                                    <span>🔔 Web &amp; Trình duyệt</span>
+                                </label>
+                                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                                    <input id="rem-f-email" type="checkbox" ${chkEmail ? 'checked' : ''}>
+                                    <span>📧 Email</span>
+                                </label>
+                                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                                    <input id="rem-f-chat" type="checkbox" ${chkChat ? 'checked' : ''}>
+                                    <span>💬 Google Chat</span>
+                                </label>
+                            </div>
+                        `;
+                    })()}
+                </div>
+
+                <div>
+                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Ghi chú chi tiết (tùy chọn)</label>
+                    <textarea id="rem-f-note" class="wt-textarea" style="min-height:74px;" maxlength="400" placeholder="Số điện thoại, ID tiệm, nội dung cần trao đổi...">${esc(existing?.note || '')}</textarea>
+                </div>
+
+                <div class="wt-row" style="justify-content:flex-end;gap:8px;">
+                    <button type="button" class="wt-btn" id="rem-f-cancel">Huỷ</button>
+                    <button type="submit" class="wt-btn wt-btn-primary" id="rem-f-save">💾 ${isEdit ? 'Lưu thay đổi' : 'Tạo nhắc hẹn'}</button>
+                </div>
+            </form>
+        `, () => {
+            document.getElementById('rem-f-cancel')?.addEventListener('click', closeModal);
+
+            document.querySelectorAll('[data-rem-quick]').forEach((b) => {
+                b.addEventListener('click', () => {
+                    const mode = b.getAttribute('data-rem-quick');
+                    const tzSel = document.getElementById('rem-f-tz');
+                    const tzCode = tzSel?.value === 'CT' ? 'CT' : 'VN';
+                    const iana = tzCode === 'CT' ? 'America/Chicago' : 'Asia/Ho_Chi_Minh';
+                    const target = mode === 'tomorrow9'
+                        ? new Date(Date.now() + 24 * 60 * 60000)
+                        : new Date(Date.now() + Number(mode) * 60000);
+                    const parts = new Intl.DateTimeFormat('en-CA', {
+                        timeZone: iana,
+                        year: 'numeric', month: '2-digit', day: '2-digit',
+                        hour: '2-digit', minute: '2-digit', hour12: false
+                    }).formatToParts(target);
+                    const p = {};
+                    parts.forEach((x) => { p[x.type] = x.value; });
+                    const dateInp = document.getElementById('rem-f-date');
+                    const timeInp = document.getElementById('rem-f-time');
+                    if (dateInp) dateInp.value = `${p.year}-${p.month}-${p.day}`;
+                    if (timeInp) timeInp.value = mode === 'tomorrow9' ? '09:00' : `${String(Number(p.hour) % 24).padStart(2, '0')}:${p.minute}`;
+                });
+            });
+
+            document.getElementById('wt-rem-form')?.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const title = (document.getElementById('rem-f-title')?.value || '').trim();
+                const date = (document.getElementById('rem-f-date')?.value || '').trim();
+                const time = (document.getElementById('rem-f-time')?.value || '').trim();
+                const timezone = document.getElementById('rem-f-tz')?.value === 'CT' ? 'CT' : 'VN';
+                const remindBeforeMin = Number(document.getElementById('rem-f-before')?.value || 0);
+                const repeat = document.getElementById('rem-f-repeat')?.value || 'none';
+                const priority = document.getElementById('rem-f-prio')?.value === 'high' ? 'high' : 'normal';
+                const notifyEmail = Boolean(document.getElementById('rem-f-email')?.checked);
+                const notifyChat = Boolean(document.getElementById('rem-f-chat')?.checked);
+                const note = (document.getElementById('rem-f-note')?.value || '').trim();
+
+                if (!title || !date || !time) {
+                    toast('Vui lòng nhập đầy đủ tiêu đề, ngày và giờ.', 'warning');
+                    return;
+                }
+
+                const saveBtn = document.getElementById('rem-f-save');
+                if (saveBtn) saveBtn.disabled = true;
+                try {
+                    const now = Date.now();
+                    if (isEdit) {
+                        state.personalReminders = state.personalReminders.map((r) => r.id === existing.id
+                            ? { ...r, title, date, time, timezone, remindBeforeMin, repeat, priority, notifyEmail, notifyChat, note, updatedAt: now }
+                            : r
+                        );
+                    } else {
+                        state.personalReminders.unshift({
+                            id: `rem_${now}_${Math.random().toString(36).slice(2, 6)}`,
+                            title, note, date, time, timezone, repeat, remindBeforeMin, priority,
+                            notifyEmail, notifyChat,
+                            completed: false, completedAt: null, createdAt: now, updatedAt: now
+                        });
+                    }
+                    await savePersonalRemindersPrefs();
+                    checkCustomReminders();
+                    closeModal();
+                    toast(isEdit ? `Đã cập nhật nhắc hẹn "${title}"!` : `Đã tạo nhắc hẹn "${title}"!`, 'success');
+                    if (typeof onSaved === 'function') onSaved();
+                    else if (state.activeView === 'reminders') renderActiveView();
+                } catch (err) {
+                    toast(err.message || 'Không thể lưu nhắc hẹn.', 'error');
+                    if (saveBtn) saveBtn.disabled = false;
+                }
+            });
+        });
+    }
+
+    function renderRemindersView(el) {
+        const now = Date.now();
+        const todayVN = getTodayDateStrInTz('VN');
+        const todayCT = getTodayDateStrInTz('CT');
+        const q = (state.remindersSearch || '').trim().toLowerCase();
+        const filter = state.remindersFilter || 'upcoming';
+
+        const enriched = (state.personalReminders || []).map((r) => {
+            const targetMs = getReminderTargetMs(r);
+            const diffMin = Number.isFinite(targetMs) ? Math.round((targetMs - now) / 60000) : null;
+            const isOverdue = !r.completed && diffMin !== null && diffMin < 0;
+            const isToday = r.date === (r.timezone === 'CT' ? todayCT : todayVN);
+            return { ...r, _targetMs: targetMs, _diffMin: diffMin, _isOverdue: isOverdue, _isToday: isToday };
+        });
+
+        const counts = {
+            upcoming: enriched.filter((r) => !r.completed).length,
+            today: enriched.filter((r) => !r.completed && r._isToday).length,
+            overdue: enriched.filter((r) => r._isOverdue).length,
+            completed: enriched.filter((r) => r.completed).length,
+            all: enriched.length
+        };
+
+        const filtered = enriched.filter((r) => {
+            if (filter === 'upcoming' && r.completed) return false;
+            if (filter === 'today' && (r.completed || !r._isToday)) return false;
+            if (filter === 'overdue' && !r._isOverdue) return false;
+            if (filter === 'completed' && !r.completed) return false;
+            if (q && !`${r.title} ${r.note} ${r.date} ${r.time} ${r.timezone}`.toLowerCase().includes(q)) return false;
+            return true;
+        }).sort((a, b) => {
+            if (a.completed !== b.completed) return a.completed ? 1 : -1;
+            if (!a.completed) {
+                if (a._isOverdue !== b._isOverdue) return a._isOverdue ? -1 : 1;
+                return (a._targetMs || 0) - (b._targetMs || 0);
+            }
+            return (b.completedAt || b.updatedAt || 0) - (a.completedAt || a.updatedAt || 0);
+        });
+
+        // Automatic system reminders overview
+        const prefs = state.user?.ui_preferences || {};
+        const ws = parseHHMMToMinutes24(prefs.workStartCT);
+        const we = parseHHMMToMinutes24(prefs.workEndCT);
+        const todayOnboardCount = (state.myTodayOnboardDate === todayCT ? (state.myTodayOnboardEvents || []) : []).length;
+        const weekShiftsCount = getMyThisWeekLichTrucShifts().length;
+
+        const formatCountdownPill = (r) => {
+            if (r.completed) return `<span class="wt-notif-cd is-past">✅ Đã xong</span>`;
+            if (r._diffMin === null) return '';
+            if (r._diffMin < 0) {
+                const late = Math.abs(r._diffMin);
+                return `<span class="wt-notif-cd is-urgent">⚠️ Quá hạn ${late >= 1440 ? `${Math.floor(late / 1440)} ngày` : formatMinutesCountdownVN(late)}</span>`;
+            }
+            if (r._diffMin === 0) return `<span class="wt-notif-cd is-live">🔔 Đang tới giờ!</span>`;
+            if (r._diffMin >= 1440) {
+                const days = Math.floor(r._diffMin / 1440);
+                return `<span class="wt-notif-cd is-upcoming">⏳ Còn ${days} ngày</span>`;
+            }
+            return `<span class="wt-notif-cd ${r._diffMin <= 60 ? 'is-soon' : 'is-upcoming'}">⏳ Còn ${esc(formatMinutesCountdownVN(r._diffMin))}</span>`;
+        };
+
+        el.innerHTML = `
+            <div class="wt-stack-md">
+                <!-- Automatic System Reminders Hub -->
+                <div class="wt-rem-sys-grid">
+                    <div class="wt-card wt-rem-sys-card">
+                        <div class="wt-row-between" style="gap:6px;">
+                            <span style="font-size:12.5px;font-weight:800;">🕒 Nhắc Check-in / Check-out (CT)</span>
+                            <button type="button" id="rem-go-profile" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Chỉnh giờ →</button>
+                        </div>
+                        <div style="font-size:12px;color:var(--wt-text-secondary);">
+                            ${ws !== null || we !== null
+                                ? `${ws !== null ? `🟢 Vào: <b>${esc(formatMinutes12h(ws))}</b>` : ''}${ws !== null && we !== null ? ' • ' : ''}${we !== null ? `🔵 Ra: <b>${esc(formatMinutes12h(we))}</b>` : ''} (CT)`
+                                : `<span style="color:var(--wt-text-muted);">Chưa đặt giờ làm — bấm Chỉnh giờ để bật nhắc tự động.</span>`}
+                        </div>
+                    </div>
+                    <div class="wt-card wt-rem-sys-card">
+                        <div class="wt-row-between" style="gap:6px;">
+                            <span style="font-size:12.5px;font-weight:800;">📅 Lịch Onboard hôm nay</span>
+                            <button type="button" id="rem-go-onboard" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Xem Lịch →</button>
+                        </div>
+                        <div style="font-size:12px;color:var(--wt-text-secondary);">
+                            Bạn có <b>${todayOnboardCount}</b> lịch Onboard hôm nay (nhắc trước 1 tiếng, 5 phút &amp; đúng giờ).
+                        </div>
+                    </div>
+                    <div class="wt-card wt-rem-sys-card">
+                        <div class="wt-row-between" style="gap:6px;">
+                            <span style="font-size:12.5px;font-weight:800;">🗓 Lịch trực cuối tuần</span>
+                            <button type="button" id="rem-go-schedule" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Xem Lịch trực →</button>
+                        </div>
+                        <div style="font-size:12px;color:var(--wt-text-secondary);">
+                            Tuần này bạn có <b>${weekShiftsCount}</b> ca trực (tới T7 &amp; CN).
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Toolbar -->
+                <div class="wt-card" style="padding:12px 16px;">
+                    <div class="wt-row-between" style="flex-wrap:wrap;gap:10px;">
+                        <div class="wt-subtabs" role="tablist" style="flex-wrap:wrap;">
+                            <button type="button" class="wt-subtab-btn ${filter === 'upcoming' ? 'active' : ''}" data-rem-filter="upcoming">📌 Sắp tới (${counts.upcoming})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'today' ? 'active' : ''}" data-rem-filter="today">🔥 Hôm nay (${counts.today})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'overdue' ? 'active' : ''}" data-rem-filter="overdue">⚠️ Quá hạn (${counts.overdue})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'completed' ? 'active' : ''}" data-rem-filter="completed">✅ Đã xong (${counts.completed})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'all' ? 'active' : ''}" data-rem-filter="all">📋 Tất cả (${counts.all})</button>
+                        </div>
+                        <div class="wt-row" style="gap:8px;flex:1;justify-content:flex-end;min-width:240px;flex-wrap:wrap;">
+                            <input id="rem-search-input" class="wt-input" style="max-width:240px;flex:1;min-width:150px;" type="text" placeholder="🔍 Tìm nhắc hẹn..." value="${esc(state.remindersSearch || '')}">
+                            ${(() => {
+                                const sp = getNotifSoundPrefs();
+                                return `
+                                    <div class="wt-row" style="gap:4px;padding:3px 6px;border-radius:9px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                                        <button type="button" id="rem-sound-toggle" class="wt-btn wt-btn-sm" style="padding:3px 8px;font-size:11.5px;" title="Bật / Tắt âm thanh thông báo">${sp.enabled ? '🔊 Âm thanh: Bật' : '🔇 Âm thanh: Tắt'}</button>
+                                        <select id="rem-sound-style" class="wt-input" style="width:auto;padding:3px 6px;font-size:11.5px;height:26px;" title="Chọn kiểu chuông thông báo" ${!sp.enabled ? 'disabled' : ''}>
+                                            <option value="chime" ${sp.style === 'chime' ? 'selected' : ''}>Chuông nhẹ</option>
+                                            <option value="bell" ${sp.style === 'bell' ? 'selected' : ''}>Chuông rõ</option>
+                                            <option value="urgent" ${sp.style === 'urgent' ? 'selected' : ''}>Khẩn cấp</option>
+                                        </select>
+                                        <button type="button" id="rem-sound-test" class="wt-btn wt-btn-sm" style="padding:3px 7px;font-size:11.5px;" title="Nghe thử âm thanh thông báo">▶</button>
+                                    </div>
+                                `;
+                            })()}
+                            <button type="button" id="rem-delivery-btn" class="wt-btn wt-btn-sm" title="Cấu hình gửi Email & Google Chat qua Google Apps Script">⚙️ Kênh gửi</button>
+                            <button type="button" id="rem-test-all-btn" class="wt-btn wt-btn-sm" title="Mở bảng Test tất cả các loại thông báo">🧪 Test thông báo</button>
+                            <button type="button" id="rem-add-btn" class="wt-btn wt-btn-primary wt-btn-sm" ${isViewingAs() ? 'disabled' : ''}>➕ Tạo nhắc hẹn mới</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Reminder Cards -->
+                ${filtered.length === 0
+                    ? `<div class="wt-card" style="text-align:center;padding:42px 20px;color:var(--wt-text-muted);">
+                            <div style="font-size:32px;margin-bottom:8px;">⏰</div>
+                            <div style="font-size:13.5px;margin-bottom:12px;">${q ? 'Không tìm thấy nhắc hẹn nào khớp từ khóa.' : 'Chưa có nhắc hẹn nào trong mục này.'}</div>
+                            ${!isViewingAs() ? `<button type="button" id="rem-empty-add" class="wt-btn wt-btn-primary wt-btn-sm">➕ Tạo nhắc hẹn đầu tiên</button>` : ''}
+                       </div>`
+                    : `<div class="wt-rem-list">
+                        ${filtered.map((r) => {
+                            const repLabel = formatReminderRepeatLabel(r.repeat);
+                            return `
+                                <div class="wt-card wt-rem-card ${r.completed ? 'is-completed' : ''} ${r._isOverdue ? 'is-overdue' : ''} ${r.priority === 'high' && !r.completed ? 'is-high' : ''}">
+                                    <button type="button" class="wt-rem-check ${r.completed ? 'is-done' : ''}" data-rem-toggle="${esc(r.id)}" title="${r.completed ? 'Đánh dấu chưa xong' : (r.repeat !== 'none' ? 'Hoàn thành & chuyển sang kỳ lặp tiếp theo' : 'Đánh dấu hoàn thành')}" ${isViewingAs() ? 'disabled' : ''}>
+                                        ${r.completed ? '✓' : ''}
+                                    </button>
+                                    <div class="wt-rem-main">
+                                        <div class="wt-rem-top">
+                                            <span class="wt-rem-title">${esc(r.title)}</span>
+                                            <div class="wt-row" style="gap:5px;flex-wrap:wrap;">
+                                                ${r.priority === 'high' ? `<span class="wt-rem-tag is-high">🔴 Quan trọng</span>` : ''}
+                                                ${repLabel ? `<span class="wt-rem-tag">${esc(repLabel)}</span>` : ''}
+                                                ${r.remindBeforeMin > 0 ? `<span class="wt-rem-tag">🔔 Trước ${r.remindBeforeMin}p</span>` : ''}
+                                                ${r.notifyEmail ? `<span class="wt-rem-tag">📧 Mail</span>` : ''}
+                                                ${r.notifyChat ? `<span class="wt-rem-tag">💬 Chat</span>` : ''}
+                                                ${formatCountdownPill(r)}
+                                            </div>
+                                        </div>
+                                        ${r.note ? `<div class="wt-rem-note">${esc(r.note)}</div>` : ''}
+                                        <div class="wt-rem-meta">
+                                            <span>🕒 <b>${esc(r.time)}</b> • ${esc(formatReminderDateVN(r.date))} (${r.timezone === 'CT' ? '🇺🇸 Texas CT' : '🇻🇳 Giờ VN'})</span>
+                                        </div>
+                                    </div>
+                                    <div class="wt-row" style="gap:5px;flex-shrink:0;">
+                                        ${!r.completed ? `<button type="button" class="wt-btn wt-btn-sm" data-rem-snooze="${esc(r.id)}" title="Hoãn thêm 15 phút" ${isViewingAs() ? 'disabled' : ''}>⏱ +15p</button>` : ''}
+                                        <button type="button" class="wt-btn wt-btn-sm" data-rem-edit="${esc(r.id)}" title="Sửa nhắc hẹn" ${isViewingAs() ? 'disabled' : ''}>✏️</button>
+                                        <button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-rem-del="${esc(r.id)}" title="Xóa nhắc hẹn" ${isViewingAs() ? 'disabled' : ''}>🗑</button>
+                                    </div>
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>`}
+            </div>
+        `;
+
+        // Navigation shortcuts
+        document.getElementById('rem-go-profile')?.addEventListener('click', () => navigate('profile'));
+        document.getElementById('rem-go-onboard')?.addEventListener('click', () => navigate('onboard'));
+        document.getElementById('rem-go-schedule')?.addEventListener('click', () => navigate('schedule'));
+
+        // Notification sound controls
+        document.getElementById('rem-sound-toggle')?.addEventListener('click', async () => {
+            const cur = getNotifSoundPrefs();
+            const next = await saveNotifSoundPrefs({ enabled: !cur.enabled });
+            if (next.enabled) playNotificationSound(next.style, true);
+            toast(next.enabled ? '🔊 Đã bật âm thanh thông báo' : '🔇 Đã tắt âm thanh thông báo', 'info');
+            renderRemindersView(el);
+        });
+        document.getElementById('rem-sound-style')?.addEventListener('change', async (e) => {
+            const style = e.target.value;
+            await saveNotifSoundPrefs({ style });
+            playNotificationSound(style, true);
+        });
+        document.getElementById('rem-sound-test')?.addEventListener('click', () => {
+            const sp = getNotifSoundPrefs();
+            playNotificationSound(sp.style, true);
+        });
+        document.getElementById('rem-delivery-btn')?.addEventListener('click', () => openReminderDeliveryConfigModal());
+        document.getElementById('rem-test-all-btn')?.addEventListener('click', () => openNotificationTestCenterModal());
+
+        el.querySelectorAll('[data-rem-filter]').forEach((b) => {
+            b.addEventListener('click', () => {
+                state.remindersFilter = b.getAttribute('data-rem-filter') || 'upcoming';
+                renderRemindersView(el);
+            });
+        });
+
+        const sInp = document.getElementById('rem-search-input');
+        sInp?.addEventListener('input', () => {
+            state.remindersSearch = sInp.value;
+            renderRemindersView(el);
+            const r = document.getElementById('rem-search-input');
+            if (r) { r.focus(); try { r.setSelectionRange(r.value.length, r.value.length); } catch (_) { } }
+        });
+
+        const openNew = () => openReminderModal(null, () => renderRemindersView(el));
+        document.getElementById('rem-add-btn')?.addEventListener('click', openNew);
+        document.getElementById('rem-empty-add')?.addEventListener('click', openNew);
+
+        el.querySelectorAll('[data-rem-toggle]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                const id = b.getAttribute('data-rem-toggle');
+                const target = state.personalReminders.find((x) => x.id === id);
+                if (!target) return;
+                if (!target.completed && target.repeat && target.repeat !== 'none') {
+                    const nextDate = computeNextRepeatDateStr(target.date, target.repeat);
+                    target.date = nextDate;
+                    target.updatedAt = Date.now();
+                    await savePersonalRemindersPrefs();
+                    toast(`Đã xong kỳ này! Chuyển "${target.title}" sang ${formatReminderDateVN(nextDate)}.`, 'success');
+                } else {
+                    target.completed = !target.completed;
+                    target.completedAt = target.completed ? Date.now() : null;
+                    target.updatedAt = Date.now();
+                    await savePersonalRemindersPrefs();
+                    toast(target.completed ? `Đã hoàn thành "${target.title}"!` : `Đã mở lại "${target.title}".`, 'info');
+                }
+                renderRemindersView(el);
+            });
+        });
+
+        el.querySelectorAll('[data-rem-snooze]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                const id = b.getAttribute('data-rem-snooze');
+                const target = state.personalReminders.find((x) => x.id === id);
+                if (!target) return;
+                const baseMs = Math.max(Date.now(), getReminderTargetMs(target) || Date.now());
+                const nextDt = new Date(baseMs + 15 * 60000);
+                const iana = target.timezone === 'CT' ? 'America/Chicago' : 'Asia/Ho_Chi_Minh';
+                const parts = new Intl.DateTimeFormat('en-CA', {
+                    timeZone: iana,
+                    year: 'numeric', month: '2-digit', day: '2-digit',
+                    hour: '2-digit', minute: '2-digit', hour12: false
+                }).formatToParts(nextDt);
+                const p = {};
+                parts.forEach((x) => { p[x.type] = x.value; });
+                target.date = `${p.year}-${p.month}-${p.day}`;
+                target.time = `${String(Number(p.hour) % 24).padStart(2, '0')}:${p.minute}`;
+                target.updatedAt = Date.now();
+                await savePersonalRemindersPrefs();
+                toast(`Đã hoãn "${target.title}" thêm 15 phút (${target.time} ${target.timezone}).`, 'info');
+                renderRemindersView(el);
+            });
+        });
+
+        el.querySelectorAll('[data-rem-edit]').forEach((b) => {
+            b.addEventListener('click', () => {
+                const id = b.getAttribute('data-rem-edit');
+                const target = state.personalReminders.find((x) => x.id === id);
+                if (target) openReminderModal(target, () => renderRemindersView(el));
+            });
+        });
+
+        el.querySelectorAll('[data-rem-del]').forEach((b) => {
+            b.addEventListener('click', async () => {
+                const id = b.getAttribute('data-rem-del');
+                const target = state.personalReminders.find((x) => x.id === id);
+                if (!target) return;
+                const ok = await openConfirmDialog({
+                    title: 'Xóa nhắc hẹn',
+                    message: `Bạn có chắc muốn xóa nhắc hẹn "${target.title}"?`,
+                    confirmText: 'Xóa',
+                    variant: 'danger'
+                });
+                if (!ok) return;
+                state.personalReminders = state.personalReminders.filter((x) => x.id !== id);
+                await savePersonalRemindersPrefs();
+                toast(`Đã xóa nhắc hẹn "${target.title}".`, 'info');
+                renderRemindersView(el);
+            });
+        });
+    }
+
+    // ========================================================================
+    // VIEW 7B: GIẢI TRÍ — GAME (/game PLACEHOLDER)
+    // ========================================================================
+
+    function renderGameView(el) {
+        el.innerHTML = `
+            <div class="wt-card" style="text-align:center;padding:64px 24px;">
+                <div style="font-size:44px;margin-bottom:10px;">🎮</div>
+                <h2 style="margin:0 0 8px;font-size:20px;font-weight:800;">Giải trí — Game</h2>
+                <p style="margin:0;font-size:13.5px;color:var(--wt-text-muted);">
+                    Khu vực <code>/game</code> đã được khởi tạo sẵn — đang chờ cập nhật nội dung.
+                </p>
+            </div>
+        `;
     }
 
     function renderUsersView(el) {
@@ -12059,6 +14221,24 @@
                                 💡 <em>Nếu chưa thấy tên của bạn trong danh sách tức là bạn là nhân viên mới, bạn cứ để trống. Khi nào có tên trên Lịch trực rồi thì nhớ chọn vào để ghim lịch trực &amp; chấm công nhanh nhé.</em>
                             </div>
                         </div>
+                        <div style="padding:11px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                            <label style="display:block;font-size:12.5px;font-weight:700;margin-bottom:6px;">
+                                🕒 Giờ làm việc của bạn (Central Time — CT) <span style="font-weight:500;color:var(--wt-text-muted);">(không bắt buộc)</span>
+                            </label>
+                            <div class="wt-grid-2">
+                                <div>
+                                    <label for="pf-work-start-ct" style="display:block;font-size:11.5px;color:var(--wt-text-muted);margin-bottom:4px;">Giờ vào ca (Check-in CT)</label>
+                                    <input id="pf-work-start-ct" type="time" class="wt-input" value="${esc(prefs.workStartCT || '')}" ${isViewingAs() ? 'disabled' : ''}>
+                                </div>
+                                <div>
+                                    <label for="pf-work-end-ct" style="display:block;font-size:11.5px;color:var(--wt-text-muted);margin-bottom:4px;">Giờ tan ca (Check-out CT)</label>
+                                    <input id="pf-work-end-ct" type="time" class="wt-input" value="${esc(prefs.workEndCT || '')}" ${isViewingAs() ? 'disabled' : ''}>
+                                </div>
+                            </div>
+                            <div style="font-size:11.5px;color:var(--wt-text-muted);margin-top:5px;line-height:1.45;">
+                                🔔 Khi có giờ làm việc (giờ Texas/CT), chuông sẽ tự nhắc <b>Check-in</b> &amp; <b>Check-out</b> ở 3 mốc: <b>trước 15 phút</b>, <b>đúng giờ</b> và <b>sau 5 phút</b>.
+                            </div>
+                        </div>
                         <button type="submit" class="wt-btn wt-btn-primary" ${isViewingAs() ? 'disabled title="Đang ở chế độ xem tài khoản khác"' : ''}>💾 ${isViewingAs() ? 'Chế độ chỉ xem' : 'Lưu hồ sơ'}</button>
                     </form>
                 </section>
@@ -12203,6 +14383,8 @@
 
                 const ltSel = document.getElementById('pf-lichtruc-staff');
                 const lichTrucStaffName = ltSel ? String(ltSel.value || '').trim() : curLichTrucName;
+                const workStartCT = String(document.getElementById('pf-work-start-ct')?.value || '').trim();
+                const workEndCT = String(document.getElementById('pf-work-end-ct')?.value || '').trim();
 
                 const updated = await global.WebToolAPI.updateOwnProfile({
                     nickname: document.getElementById('pf-nickname').value,
@@ -12214,7 +14396,9 @@
                     smsNameEn,
                     onboardStaffId,
                     onboardStaffName,
-                    lichTrucStaffName
+                    lichTrucStaffName,
+                    workStartCT,
+                    workEndCT
                 });
                 updated.ui_preferences = mergedPrefs;
                 state.user = updated;
@@ -12224,6 +14408,8 @@
                     state.onboardRemindedKeys = new Set();
                     if (onboardStaffId) checkMyOnboardNotifications(true);
                 }
+                state.workShiftRemindedKeys = new Set();
+                checkWorkShiftReminders();
                 const nameEl = document.getElementById('wt-topbar-username');
                 if (nameEl) nameEl.textContent = updated.nickname;
                 updateBadges();
@@ -12306,7 +14492,7 @@
             if (hb && hb.ip) state.myPublicIp = hb.ip;
         }).catch(() => {});
 
-        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users, sessions, ipWl, logoutRules, guestPwd, onboardFetchCfg] = await Promise.all([
+        const [mainRes, docs, tags, sharedSms, anns, refreshRes, privateConfig, reqs, users, sessions, ipWl, logoutRules, guestPwd, onboardFetchCfg, reminderGasCfg] = await Promise.all([
             global.WebToolAPI.initMainInterface(),
             global.WebToolAPI.getMoreDocuments(),
             global.WebToolAPI.getDocumentTags(),
@@ -12320,7 +14506,8 @@
             isManagerOrAdmin() ? global.WebToolAPI.getIpWhitelistConfig().catch(() => ({ enabled: false, ips: [] })) : Promise.resolve({ enabled: false, ips: [] }),
             global.WebToolAPI.getForceLogoutRules().catch(() => ({ devices: {}, users: {} })),
             isManagerOrAdmin() ? global.WebToolAPI.getGuestPassword().catch(() => '') : Promise.resolve(''),
-            global.WebToolAPI.getOnboardFetchConfig().catch(() => ({ intervalSeconds: 60, updatedBy: '', updatedAt: 0 }))
+            global.WebToolAPI.getOnboardFetchConfig().catch(() => ({ intervalSeconds: 60, updatedBy: '', updatedAt: 0 })),
+            global.WebToolAPI.getReminderGasConfig ? global.WebToolAPI.getReminderGasConfig().catch(() => ({ gasUrl: '', gasSecret: '', updatedBy: '', updatedAt: 0 })) : Promise.resolve({ gasUrl: '', gasSecret: '', updatedBy: '', updatedAt: 0 })
         ]);
 
         state.profileLinks = mainRes.profile || [];
@@ -12338,6 +14525,7 @@
         state.forceLogoutRules = logoutRules || { devices: {}, users: {} };
         state.guestPassword = guestPwd || '';
         state.onboardFetchConfig = onboardFetchCfg || { intervalSeconds: 60, updatedBy: '', updatedAt: 0 };
+        state.reminderGasConfig = reminderGasCfg || { gasUrl: '', gasSecret: '', updatedBy: '', updatedAt: 0 };
         state.personalSmsList = parsePersonalSms(state.user.personal_sms || '');
         state.favoriteIds = new Set(
             String(state.user.favorite_doc_ids || '')
@@ -12355,6 +14543,9 @@
         renderCustomDock();
         renderActiveView();
 
+        // Check personal Check-in / Check-out (Central Time) & custom reminders immediately on load
+        checkWorkShiftReminders();
+        checkCustomReminders();
         // Start personal Onboard notification baseline unless Onboard view is already loading today's appointments
         if (!(state.activeView === 'onboard' && getOnboardApiConfig())) {
             checkMyOnboardNotifications(true);
@@ -12489,8 +14680,10 @@
                     updateOnboardFetchMonitorUI();
                 }
             } catch (_) { }
-            // Refresh notification badges (for snooze / month-end reminder)
+            // Check Check-in / Check-out CT & custom reminders & refresh notification badges (for snooze / month-end reminder)
             try {
+                checkWorkShiftReminders();
+                checkCustomReminders();
                 updateBadges();
             } catch (_) { }
             try {
@@ -12600,6 +14793,8 @@
             state.notesDeletedIds = new Set();
             state.personalNotes = [];
             state.activeNoteId = null;
+            state.personalReminders = [];
+            state.customRemindedKeys = new Set();
             if (state.clipFocusHandler) { global.removeEventListener('focus', state.clipFocusHandler); state.clipFocusHandler = null; }
             if (state.ltOutsideClickHandler) { document.removeEventListener('mousedown', state.ltOutsideClickHandler); state.ltOutsideClickHandler = null; }
             closeConfirmDialog(false);
@@ -12641,6 +14836,8 @@
             state.lichTrucChamCongSelected = null;
             state.lichTrucFilterPanelOpen = false;
             state.lichTrucFilterSearch = '';
+            cancelPendingLichTrucDiff();
+            state.workShiftRemindedKeys = new Set();
             resetLichTrucInteractions();
             state.user = null;
             state.realUser = null;
