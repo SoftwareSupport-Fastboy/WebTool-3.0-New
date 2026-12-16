@@ -1169,7 +1169,7 @@
             dashboard: { title: 'Tổng quan', icon: '🏠' },
             announcements: { title: 'Thông báo', icon: '📢' },
             documents: { title: 'Kho tài liệu', icon: '📚' },
-            sms: { title: 'Tin nhắn mẫu (SMS)', icon: '💬' },
+            sms: { title: 'Tin nhắn mẫu', icon: '💬' },
             links: { title: 'Liên kết nhanh', icon: '🌐' },
             notes: { title: 'Ghi chú cá nhân', icon: '📝' },
             onboard: { title: 'Lịch Onboard', icon: '📅' },
@@ -1177,6 +1177,7 @@
             reminders: { title: 'Quản lý nhắc hẹn', icon: '⏰' },
             tools: { title: 'Công cụ hỗ trợ', icon: '🛠' },
             game: { title: 'Game', icon: '🎮' },
+            feedback: { title: 'Góp ý cho Website', icon: '💡' },
             users: { title: 'Quản lý thành viên', icon: '👥' },
             settings: { title: 'Cài đặt', icon: '⚙️' },
             profile: { title: 'Hồ sơ', icon: '👤' }
@@ -1221,9 +1222,9 @@
                         ${navBtn('dashboard', '🏠', 'Tổng quan')}
                         ${navBtn('announcements', '📢', 'Thông báo', 'badge-nav-ann')}
                         ${navBtn('documents', '📚', 'Kho tài liệu', 'badge-nav-docs')}
-                        ${navBtn('sms', '💬', 'Tin nhắn mẫu (SMS)')}
+                        ${navBtn('sms', '💬', 'Tin nhắn mẫu')}
                         ${navBtn('links', '🌐', 'Liên kết nhanh')}
-                        ${navBtn('notes', '📝', 'Ghi chú (Note)')}
+                        ${navBtn('notes', '📝', 'Ghi chú')}
 
                         <div class="wt-nav-section-label">Vận hành &amp; Lịch</div>
                         ${navBtn('onboard', '📅', 'Lịch Onboard')}
@@ -1240,6 +1241,7 @@
                         ` : ''}
 
                         <div class="wt-nav-section-label">Hệ thống</div>
+                        ${navBtn('feedback', '💡', 'Góp ý', 'badge-nav-feedback')}
                         ${navBtn('profile', '👤', 'Hồ sơ')}
                         ${navBtn('settings', '⚙️', 'Cài đặt')}
                     </nav>
@@ -1600,8 +1602,16 @@
                 </div>
             `;
         } else if (activeTab === 'links') {
-            const personalDockLinks = getPersonalQuickLinks();
-            const visibleDockLinks = getEffectiveQuickLinks().filter(canViewQuickLink);
+            const qLink = (state.dockLinksSearch || '').trim().toLowerCase();
+            const normLink = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
+            const qLinkNorm = normLink(qLink);
+            const matchDockLink = (l) => {
+                if (!qLinkNorm) return true;
+                const hay = normLink(`${l.name || ''} ${l.description || ''} ${l.url || ''}`);
+                return hay.includes(qLinkNorm);
+            };
+            const personalDockLinks = getPersonalQuickLinks().filter(matchDockLink);
+            const visibleDockLinks = getEffectiveQuickLinks().filter(canViewQuickLink).filter(matchDockLink);
             const dockGroups = [
                 { role: 'Personal', label: '⭐ Cá nhân', isPersonal: true, items: personalDockLinks },
                 { role: 'User', label: 'All Users', items: visibleDockLinks.filter((l) => parseQuickLinkMeta(l).role === 'User') },
@@ -1612,14 +1622,17 @@
             panelHtml = `
                 <div class="wt-dock-panel">
                     <div class="wt-dock-panel-head">
-                        <strong style="font-size:13.5px;">🌐 Liên kết nhanh</strong>
+                        <div class="wt-row" style="gap:10px;flex:1;min-width:220px;">
+                            <strong style="font-size:13.5px;white-space:nowrap;">🌐 Liên kết nhanh</strong>
+                            <input id="dock-links-search" class="wt-input" style="max-width:280px;padding:6px 10px;font-size:12.5px;" type="search" placeholder="🔍 Tìm nhanh liên kết..." value="${esc(state.dockLinksSearch || '')}">
+                        </div>
                         <div class="wt-row" style="gap:6px;">
                             <button type="button" id="dock-go-links" class="wt-btn wt-btn-sm">${isManagerOrAdmin() ? '⚙️ Quản lý →' : 'Xem tất cả →'}</button>
                             <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
                         </div>
                     </div>
                     <div class="wt-stack-md" style="gap:10px;">
-                        ${dockGroups.map((grp) => `
+                        ${dockGroups.length ? dockGroups.map((grp) => `
                             <div style="display:flex;flex-direction:column;gap:6px;">
                                 <div style="display:flex;align-items:center;gap:6px;">
                                     ${grp.isPersonal
@@ -1639,7 +1652,7 @@
                                     }).join('')}
                                 </div>
                             </div>
-                        `).join('')}
+                        `).join('') : `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:12px;">Không tìm thấy liên kết nào khớp từ khóa.</div>`}
                     </div>
                 </div>
             `;
@@ -1819,6 +1832,13 @@
         }
 
         if (activeTab === 'links') {
+            const lInput = document.getElementById('dock-links-search');
+            lInput?.addEventListener('input', (e) => {
+                state.dockLinksSearch = e.target.value;
+                renderCustomDock();
+                const ref = document.getElementById('dock-links-search');
+                if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
+            });
             document.getElementById('dock-go-links')?.addEventListener('click', () => {
                 state.activeDockTab = null;
                 renderCustomDock();
@@ -2700,10 +2720,10 @@
                                 <button type="button" id="notif-edit-workhours" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11.5px;">Đổi giờ →</button>
                             </div>
                             <div style="font-size:12.5px;color:var(--wt-text-secondary);display:flex;gap:14px;flex-wrap:wrap;">
-                                ${ws !== null ? `<span>🟢 Check-in: <b>${esc(formatMinutes12h(ws))} CT</b></span>` : ''}
-                                ${we !== null ? `<span>🔵 Check-out: <b>${esc(formatMinutes12h(we))} CT</b></span>` : ''}
+                                ${ws !== null ? `<span>🟢 Check-in: <b>${esc(formatCtWithHcm(ws))}</b></span>` : ''}
+                                ${we !== null ? `<span>🔵 Check-out: <b>${esc(formatCtWithHcm(we))}</b></span>` : ''}
                             </div>
-                            <div style="font-size:11px;color:var(--wt-text-muted);">🔔 Tự động nhắc trước 15 phút, đúng giờ và sau 5 phút.</div>
+                            <div style="font-size:11px;color:var(--wt-text-muted);">🔔 Tự động nhắc Check-in/out (-15p, đúng giờ, +5p) &amp; Daily Report (-30p trước Check-out).</div>
                         </div>
                     `;
                 })()}
@@ -3089,6 +3109,13 @@
         if (navRem) {
             navRem.textContent = activeRemCount > 99 ? '99+' : String(activeRemCount);
             navRem.classList.toggle('hidden-el', activeRemCount === 0);
+        }
+
+        const newFeedbacks = (state.feedbacks || []).filter((f) => f.status === 'new').length;
+        const navFeedback = document.getElementById('badge-nav-feedback');
+        if (navFeedback) {
+            navFeedback.textContent = String(newFeedbacks);
+            navFeedback.classList.toggle('hidden-el', !isAdmin() || newFeedbacks === 0);
         }
     }
 
@@ -4163,47 +4190,113 @@
     }
 
     function openGlobalSearchModal() {
+        if (!state.personalNotes.length) loadPersonalNotesPrefs();
+        const normGs = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
+
         openModal('Tìm kiếm nhanh (Ctrl + K)', `
             <div class="wt-stack-md">
-                <input id="wt-gsearch-input" class="wt-input" type="text" placeholder="Gõ từ khóa để tìm Tài liệu, Tin nhắn SMS, Thông báo..." autofocus>
-                <div id="wt-gsearch-results" class="wt-stack-md" style="max-height:55vh;overflow-y:auto;"></div>
+                <input id="wt-gsearch-input" class="wt-input" type="text" placeholder="Gõ từ khóa để tìm Tài liệu, SMS, Liên kết nhanh, Ghi chú, Thông báo..." autofocus>
+                <div id="wt-gsearch-results" class="wt-stack-md" style="max-height:58vh;overflow-y:auto;"></div>
             </div>
         `, () => {
             const input = document.getElementById('wt-gsearch-input');
             const out = document.getElementById('wt-gsearch-results');
-            const renderRes = () => {
-                const q = (input.value || '').trim().toLowerCase();
-                if (!q) {
-                    out.innerHTML = `<div style="font-size:13px;color:var(--wt-text-muted);text-align:center;padding:18px;">Nhập từ khóa để tìm nhanh trong ${state.documents.length} tài liệu, ${state.sharedSms.length + state.personalSmsList.length} tin nhắn mẫu và ${state.announcements.length} thông báo.</div>`;
-                    return;
-                }
-                const docHits = state.documents.filter((d) => d.plainText.includes(q)).slice(0, 8);
-                const smsHits = [
-                    ...state.personalSmsList.map((s) => ({ title: s.subject, content: s.content, group: 'SMS cá nhân' })),
-                    ...state.sharedSms.map((s) => ({ title: s.title, content: s.content, group: s.group_name }))
-                ].filter((s) => (s.title + ' ' + s.content).toLowerCase().includes(q)).slice(0, 6);
-                const annHits = state.announcements.filter((a) => (a.title + ' ' + a.content).toLowerCase().includes(q)).slice(0, 4);
 
-                if (!docHits.length && !smsHits.length && !annHits.length) {
-                    out.innerHTML = `<div style="text-align:center;color:var(--wt-text-muted);padding:20px;">Không tìm thấy kết quả phù hợp cho "<b>${esc(q)}</b>".</div>`;
+            const allGroupedSms = groupSmsWithVersions([
+                ...state.personalSmsList.map((s, idx) => ({
+                    id: `p_${idx}`,
+                    title: s.subject || 'SMS cá nhân',
+                    content: s.content || '',
+                    group_name: 'SMS cá nhân',
+                    has_input: false
+                })),
+                ...state.sharedSms
+            ]);
+
+            const allQuickLinks = [
+                ...getPersonalQuickLinks().map((l) => ({ ...l, _badge: '⭐ Cá nhân', _isPersonal: true })),
+                ...getEffectiveQuickLinks().filter(canViewQuickLink).map((l) => {
+                    const role = parseQuickLinkMeta(l).role;
+                    const badge = role === 'Admin' ? 'Admin Only' : role === 'Manager' ? 'Manager Only' : 'All Users';
+                    return { ...l, _badge: badge, _isPersonal: false };
+                })
+            ];
+
+            const renderRes = () => {
+                const rawQ = (input.value || '').trim();
+                const q = normGs(rawQ);
+                if (!q) {
+                    out.innerHTML = `<div style="font-size:13px;color:var(--wt-text-muted);text-align:center;padding:18px;">Nhập từ khóa để tìm nhanh trong <b>${state.documents.length}</b> tài liệu, <b>${allGroupedSms.length}</b> tin nhắn mẫu, <b>${allQuickLinks.length}</b> liên kết nhanh, <b>${state.personalNotes.length}</b> ghi chú và <b>${state.announcements.length}</b> thông báo.</div>`;
                     return;
                 }
+
+                const linkHits = allQuickLinks.filter((l) => normGs(`${l.name || ''} ${l.description || ''} ${l.url || ''}`).includes(q)).slice(0, 6);
+                const noteHits = (state.personalNotes || []).filter((n) => normGs(`${n.title || ''} ${n.content || ''}`).includes(q)).slice(0, 5);
+                const smsHits = allGroupedSms.filter((g) =>
+                    normGs(`${g.title} ${g.group_name} ${g.versions.map((v) => `${v.label} ${v.content}`).join(' ')}`).includes(q)
+                ).slice(0, 6);
+                const docHits = state.documents.filter((d) => normGs(d.plainText).includes(q)).slice(0, 8);
+                const annHits = state.announcements.filter((a) => normGs(`${a.title || ''} ${a.content || ''}`).includes(q)).slice(0, 4);
+
+                if (!docHits.length && !smsHits.length && !linkHits.length && !noteHits.length && !annHits.length) {
+                    out.innerHTML = `<div style="text-align:center;color:var(--wt-text-muted);padding:20px;">Không tìm thấy kết quả phù hợp cho "<b>${esc(rawQ)}</b>".</div>`;
+                    return;
+                }
+
                 out.innerHTML = `
-                    ${docHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);">📚 TÀI LIỆU (${docHits.length})</div>` +
+                    ${linkHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);">🌐 LIÊN KẾT NHANH (${linkHits.length} — BẤM ĐỂ MỞ)</div>` +
+                        `<div class="wt-row" style="gap:7px;flex-wrap:wrap;">` +
+                        linkHits.map((l, idx) => `
+                            <button type="button" class="wt-btn wt-btn-sm" data-gs-open-link="${idx}" title="${esc(l.url || '')}">
+                                <span>🌐 ${esc(l.name)} ↗</span>
+                                <span class="wt-doc-tag-pill" style="font-size:9.5px;padding:1px 6px;">${esc(l._badge)}</span>
+                            </button>
+                        `).join('') +
+                        `</div>` : ''}
+
+                    ${noteHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);margin-top:6px;">📝 GHI CHÚ CÁ NHÂN (${noteHits.length})</div>` +
+                        noteHits.map((n, idx) => `
+                            <div class="wt-sms-card" data-gs-open-note="${esc(n.id)}">
+                                <div class="wt-sms-title">
+                                    <span>📝 ${esc(n.title || 'Ghi chú')}</span>
+                                    <button type="button" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;" data-gs-copy-note="${idx}" title="Copy nội dung ghi chú">📋 Copy</button>
+                                </div>
+                                <div class="wt-sms-preview">${esc((n.content || '(Ghi chú trống)').slice(0, 160))}</div>
+                            </div>
+                        `).join('') : ''}
+
+                    ${smsHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);margin-top:6px;">💬 SMS (BẤM ĐỂ COPY)</div>` +
+                        smsHits.map((s, idx) => {
+                            const isMulti = s.versions.length > 1;
+                            const firstText = formatSmsCopyContent(s.versions[0]);
+                            return `
+                                <div class="wt-sms-card" data-copy-gsms="${idx}">
+                                    <div class="wt-sms-title">
+                                        <span>${esc(s.title)}</span>
+                                        <span class="wt-doc-tag-pill">${esc(s.group_name)}</span>
+                                    </div>
+                                    <div class="wt-sms-preview">${esc(firstText.slice(0, 170))}${firstText.length > 170 ? '...' : ''}</div>
+                                    ${isMulti ? `
+                                        <div class="wt-row" style="gap:5px;flex-wrap:wrap;margin-top:6px;">
+                                            ${s.versions.map((v, vIdx) => `
+                                                <button type="button" class="wt-btn wt-btn-sm" style="padding:3px 9px;font-size:11px;" data-copy-gsms-ver="${idx}:${vIdx}" title="Copy phiên bản ${esc(v.label)}">📋 ${esc(v.label)}</button>
+                                            `).join('')}
+                                            <button type="button" class="wt-btn wt-btn-primary wt-btn-sm" style="padding:3px 9px;font-size:11px;" data-copy-gsms-all="${idx}" title="Copy tất cả các phiên bản">📋 Copy tất cả (${s.versions.length})</button>
+                                        </div>
+                                    ` : ''}
+                                </div>
+                            `;
+                        }).join('') : ''}
+
+                    ${docHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);margin-top:6px;">📚 TÀI LIỆU (${docHits.length})</div>` +
                         docHits.map((d) => `
-                            <div class="wt-sms-card" data-jump-doc="${esc(q)}">
+                            <div class="wt-sms-card" data-jump-doc="${esc(rawQ)}">
                                 <div class="wt-sms-title"><span>#${d.id} • ${d.titleHtml.replace(/<[^>]+>/g, '').slice(0, 90)}</span></div>
                                 <div class="wt-sms-preview">${esc(d.bodyHtml.replace(/<[^>]+>/g, ' ').slice(0, 140))}</div>
                             </div>
                         `).join('') : ''}
-                    ${smsHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);margin-top:6px;">💬 SMS (BẤM ĐỂ COPY)</div>` +
-                        smsHits.map((s, idx) => `
-                            <div class="wt-sms-card" data-copy-gsms="${idx}">
-                                <div class="wt-sms-title"><span>${esc(s.title)}</span><span class="wt-doc-tag-pill">${esc(s.group)}</span></div>
-                                <div class="wt-sms-preview">${esc(s.content)}</div>
-                            </div>
-                        `).join('') : ''}
-                    ${annHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);margin-top:6px;">📢 THÔNG BÁO</div>` +
+
+                    ${annHits.length ? `<div style="font-size:11.5px;font-weight:700;color:var(--wt-text-muted);margin-top:6px;">📢 THÔNG BÁO (${annHits.length})</div>` +
                         annHits.map((a) => `
                             <div class="wt-sms-card" data-jump-ann="1">
                                 <div class="wt-sms-title"><span>${esc(a.title || 'Thông báo')}</span></div>
@@ -4212,17 +4305,77 @@
                         `).join('') : ''}
                 `;
 
+                const formatAllVersionsClean = (hit) => hit.versions
+                    .map((v) => `[${v.label}]\n${formatSmsCopyContent(v)}`)
+                    .join('\n\n');
+
+                out.querySelectorAll('[data-gs-open-link]').forEach((btn) => {
+                    btn.addEventListener('click', () => {
+                        const lnk = linkHits[Number(btn.getAttribute('data-gs-open-link'))];
+                        if (lnk) {
+                            openQuickLinkUrls(lnk.url);
+                            closeModal();
+                        }
+                    });
+                });
+
+                out.querySelectorAll('[data-gs-copy-note]').forEach((btn) => {
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        const n = noteHits[Number(btn.getAttribute('data-gs-copy-note'))];
+                        if (n) copyText(n.content || '', `Đã copy ghi chú: ${n.title}`);
+                    });
+                });
+
+                out.querySelectorAll('[data-gs-open-note]').forEach((card) => {
+                    card.addEventListener('click', (e) => {
+                        if (e.target.closest('[data-gs-copy-note]')) return;
+                        const id = card.getAttribute('data-gs-open-note');
+                        if (id) {
+                            state.activeNoteId = id;
+                            state.notesViewTab = 'active';
+                            closeModal();
+                            navigate('notes');
+                        }
+                    });
+                });
+
+                out.querySelectorAll('[data-copy-gsms-ver]').forEach((btn) => {
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        const [sIdx, vIdx] = btn.getAttribute('data-copy-gsms-ver').split(':').map(Number);
+                        const hit = smsHits[sIdx];
+                        const ver = hit?.versions?.[vIdx];
+                        if (ver) copyText(formatSmsCopyContent(ver), `Đã copy SMS: ${hit.title} (${ver.label})`);
+                    });
+                });
+
+                out.querySelectorAll('[data-copy-gsms-all]').forEach((btn) => {
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        const hit = smsHits[Number(btn.getAttribute('data-copy-gsms-all'))];
+                        if (hit) copyText(formatAllVersionsClean(hit), `Đã copy tất cả ${hit.versions.length} mẫu: ${hit.title}`);
+                    });
+                });
+
+                out.querySelectorAll('[data-copy-gsms]').forEach((card) => {
+                    card.addEventListener('click', (e) => {
+                        if (e.target.closest('[data-copy-gsms-ver]') || e.target.closest('[data-copy-gsms-all]')) return;
+                        const hit = smsHits[Number(card.getAttribute('data-copy-gsms'))];
+                        if (!hit) return;
+                        if (hit.versions.length > 1) {
+                            copyText(formatAllVersionsClean(hit), `Đã copy tất cả ${hit.versions.length} mẫu: ${hit.title}`);
+                        } else {
+                            copyText(formatSmsCopyContent(hit.versions[0]), `Đã copy SMS: ${hit.title}`);
+                        }
+                    });
+                });
+
                 out.querySelectorAll('[data-jump-doc]').forEach((el) => {
                     el.addEventListener('click', () => {
                         state.docSearch = input.value.trim();
                         closeModal();
                         navigate('documents');
-                    });
-                });
-                out.querySelectorAll('[data-copy-gsms]').forEach((el) => {
-                    el.addEventListener('click', () => {
-                        const hit = smsHits[Number(el.getAttribute('data-copy-gsms'))];
-                        if (hit) copyText(hit.content, `Đã copy SMS: ${hit.title}`);
                     });
                 });
                 out.querySelectorAll('[data-jump-ann]').forEach((el) => {
@@ -4254,6 +4407,7 @@
         reminders: 'reminders',
         tools: 'tools',
         game: 'game',
+        feedback: 'feedback',
         users: 'users',
         settings: 'settings',
         profile: 'profile'
@@ -4274,6 +4428,8 @@
         reminders: 'reminders',
         tools: 'tools',
         game: 'game',
+        feedback: 'feedback',
+        gopy: 'feedback',
         users: 'users',
         settings: 'settings',
         profile: 'profile'
@@ -4331,6 +4487,7 @@
     }
 
     function renderActiveView() {
+        cleanupActiveGame();
         const container = document.getElementById('wt-content');
         if (!container) return;
         switch (state.activeView) {
@@ -4345,6 +4502,7 @@
             case 'reminders': renderRemindersView(container); break;
             case 'tools': renderToolsView(container); break;
             case 'game': renderGameView(container); break;
+            case 'feedback': renderFeedbackView(container); break;
             case 'users': renderUsersView(container); break;
             case 'settings': renderSettingsView(container); break;
             case 'profile': renderProfileView(container); break;
@@ -4401,12 +4559,10 @@
                     </div>
                 </section>
 
-                <div class="wt-grid-2">
+                <div class="wt-grid-2" style="margin-top:6px;">
                     <!-- Check ID Information -->
-                    <section class="wt-card">
-                    <div class="wt-card-header">
-                        <h3 class="wt-card-title">🔎 Check ID Information</h3>
-                    </div>
+                    <section class="wt-card wt-card-titled">
+                    <span class="wt-card-float-title">🔎 Check ID Information</span>
                     <div class="wt-stack-md">
                         <div class="wt-row">
                             <input id="dash-store-id-input" class="wt-input" style="flex:1;" type="text" value="${esc(state.dashIdDraft || '')}" placeholder="Dán ID tiệm hoặc đoạn văn chứa ID (vd: 12345, 67890)...">
@@ -4481,27 +4637,27 @@
                         if (!state.personalNotes.length) loadPersonalNotesPrefs();
                         const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId) || state.personalNotes[0];
                         return `
-                            <section class="wt-card" style="display:flex;flex-direction:column;">
-                                <div class="wt-card-header">
-                                    <h3 class="wt-card-title">📝 Ghi chú nhanh cá nhân</h3>
-                                    <div style="flex:1;min-width:160px;display:flex;align-items:center;gap:8px;margin:0 12px;">
+                            <section class="wt-card wt-card-titled" style="display:flex;flex-direction:column;">
+                                <span class="wt-card-float-title">📝 Ghi chú nhanh cá nhân</span>
+                                <div class="wt-row" style="gap:8px;margin-bottom:10px;align-items:center;flex-wrap:wrap;">
+                                    <div style="flex:1;min-width:160px;display:flex;align-items:center;gap:6px;">
                                         <input id="dash-note-search" class="wt-input" style="flex:1;padding:6px 12px;font-size:12.5px;" type="search" placeholder="🔍 Tìm trong tất cả ghi chú (tiêu đề & nội dung)..." value="${esc(state.noteSearch || '')}" autocomplete="off">
                                         <span id="dash-note-search-info" style="font-size:11px;color:var(--wt-text-muted);white-space:nowrap;"></span>
                                     </div>
                                     <div class="wt-row" style="gap:6px;align-items:center;">
                                         <span id="dash-note-status" style="font-size:15px;font-weight:800;color:var(--wt-success);cursor:default;padding:0 4px;" title="Đã lưu & đồng bộ tự động">✓</span>
-                                        <button type="button" id="dash-open-notes-tab" class="wt-btn wt-btn-sm" title="Mở trang quản lý Ghi chú cá nhân &amp; Thùng rác 30 ngày">Quản lý${state.personalNotesTrash.length ? ` (🗑${state.personalNotesTrash.length})` : ''} →</button>
-                                        <button type="button" id="dash-add-note" class="wt-btn wt-btn-sm wt-btn-primary" title="Tạo ghi chú mới">➕</button>
                                         <button type="button" id="dash-copy-note" class="wt-btn wt-btn-sm" title="Copy nội dung ghi chú đang mở">📋</button>
                                     </div>
                                 </div>
                                 <div class="wt-note-layout">
                                     <div class="wt-note-sidebar">
                                         <div class="wt-note-tabs">
+                                            <button type="button" id="dash-add-note" class="wt-note-tab-add" title="Tạo ghi chú mới">➕ Tạo ghi chú mới</button>
                                             ${state.personalNotes.map((n) => `
-                                                <button type="button" class="wt-note-tab ${n.id === activeNote.id ? 'active' : ''}" data-note-tab="${esc(n.id)}" title="${esc(n.title)}">
-                                                    <span>${esc(n.title)}</span>
-                                                </button>
+                                                <div class="wt-note-tab ${n.id === activeNote.id ? 'active' : ''}" data-note-tab="${esc(n.id)}" role="button" tabindex="0" title="${esc(n.title)}">
+                                                    <span class="wt-note-tab-label">${esc(n.title)}</span>
+                                                    ${state.personalNotes.length > 1 ? `<button type="button" class="wt-note-tab-del" data-note-del-id="${esc(n.id)}" title="Chuyển ghi chú này vào Thùng rác (lưu 30 ngày)">🗑</button>` : ''}
+                                                </div>
                                             `).join('')}
                                         </div>
                                     </div>
@@ -4512,7 +4668,6 @@
                                                 🖼️
                                                 <input id="dash-note-img-file" type="file" accept="image/*" style="display:none;">
                                             </label>
-                                            ${state.personalNotes.length > 1 ? `<button type="button" id="dash-del-note" class="wt-btn wt-btn-sm wt-btn-danger" title="Xóa ghi chú này">🗑</button>` : ''}
                                         </div>
                                         <textarea id="dash-personal-note" class="wt-textarea" style="flex:1;min-height:175px;" placeholder="Nhập ghi chú hoặc bấm Ctrl+V để dán trực tiếp hình ảnh (tự lưu dạng mã Base64 lên Supabase)...">${esc(activeNote.content)}</textarea>
                                         ${Array.isArray(activeNote.images) && activeNote.images.length ? `
@@ -4538,13 +4693,13 @@
                     if (!newStaffUrl) return '';
                     const isRead = hasReadNewStaffDoc();
                     return `
-                        <section class="wt-card">
-                            <div class="wt-card-header">
-                                <h3 class="wt-card-title">📖 Tài liệu Lính mới</h3>
+                        <section class="wt-card wt-card-titled" style="margin-top:6px;">
+                            <span class="wt-card-float-title">📖 Tài liệu Lính mới</span>
+                            <span class="wt-card-float-right">
                                 ${isRead
                                     ? `<span class="wt-newstaff-badge-read">✓ Đã xem</span>`
                                     : `<span class="wt-newstaff-badge-unread">🔔 Chưa đọc — Bấm xem 1 lần để tắt nhắc</span>`}
-                            </div>
+                            </span>
                             <a id="dash-new-staff-link" class="wt-ext-card wt-newstaff-card ${isRead ? '' : 'is-unread'}" href="${esc(newStaffUrl)}" target="_blank" rel="noopener noreferrer">
                                 <img src="image/logo icon/Linh-moi-can-doc.png" alt="Lính mới">
                                 <div>
@@ -4829,10 +4984,39 @@
         noteTitleEl?.addEventListener('blur', () => flushNotesAutosave());
 
         el.querySelectorAll('[data-note-tab]').forEach((tabBtn) => {
-            tabBtn.addEventListener('click', () => {
+            tabBtn.addEventListener('click', (e) => {
+                if (e.target.closest('[data-note-del-id]')) return;
                 if (syncActiveNoteDraft()) scheduleNotesAutosave(300);
                 state.activeNoteId = tabBtn.getAttribute('data-note-tab');
                 renderDashboard(el);
+            });
+            tabBtn.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    tabBtn.click();
+                }
+            });
+        });
+
+        el.querySelectorAll('[data-note-del-id]').forEach((delBtn) => {
+            delBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                if (state.personalNotes.length <= 1) return;
+                const noteId = delBtn.getAttribute('data-note-del-id');
+                const targetNote = state.personalNotes.find((n) => n.id === noteId);
+                if (!targetNote) return;
+                const ok = await openConfirmDialog({
+                    title: 'Chuyển ghi chú vào Thùng rác',
+                    message: `Chuyển ghi chú "${targetNote.title}" vào Thùng rác? Bạn có thể khôi phục trong vòng 30 ngày tại tab Ghi chú (/note).`,
+                    confirmText: 'Chuyển vào thùng rác',
+                    variant: 'danger'
+                });
+                if (!ok) return;
+                try {
+                    await movePersonalNoteToTrash(targetNote.id);
+                    toast(`Đã chuyển "${targetNote.title}" vào Thùng rác (lưu 30 ngày).`, 'info');
+                    renderDashboard(el);
+                } catch (err) { toast(err.message, 'error'); }
             });
         });
 
@@ -8581,7 +8765,145 @@
         return h * 60 + min;
     }
 
+    const CHAM_CONG_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1s2a2QqSHId1XKQTW2dSoBcQ-aBNBiF54VtNKMMZ_ADQ/edit?gid=347967945#gid=347967945';
+    const ATTENDANCE_CRM_URL = 'https://crm.fastboy.dev/user/profile#attendance';
+    const MONTH_END_DONE_LS_KEY = 'wt4_month_end_done_v1';
+    const MONTH_END_NOTIFIED_LS_KEY = 'wt4_month_end_notified_v1';
+
+    function getCtToHcmOffsetMinutes() {
+        const now = new Date();
+        const getPartMin = (tz) => {
+            const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone: tz,
+                year: 'numeric', month: '2-digit', day: '2-digit',
+                hour: '2-digit', minute: '2-digit', hour12: false
+            }).formatToParts(now);
+            const p = {};
+            parts.forEach((x) => { p[x.type] = Number(x.value); });
+            return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute) / 60000;
+        };
+        return Math.round(getPartMin('Asia/Ho_Chi_Minh') - getPartMin('America/Chicago'));
+    }
+
+    function ctMinutesToHcmMinutes(ctMin) {
+        if (ctMin === null || ctMin === undefined) return null;
+        const off = getCtToHcmOffsetMinutes();
+        return ((ctMin + off) % 1440 + 1440) % 1440;
+    }
+
+    function hcmMinutesToCtMinutes(hcmMin) {
+        if (hcmMin === null || hcmMin === undefined) return null;
+        const off = getCtToHcmOffsetMinutes();
+        return ((hcmMin - off) % 1440 + 1440) % 1440;
+    }
+
+    function formatMinutes24HHMM(min) {
+        if (min === null || min === undefined) return '';
+        const norm = ((Math.round(min) % 1440) + 1440) % 1440;
+        return `${String(Math.floor(norm / 60)).padStart(2, '0')}:${String(norm % 60).padStart(2, '0')}`;
+    }
+
+    function formatCtWithHcm(ctMin) {
+        if (ctMin === null || ctMin === undefined) return '';
+        const hcmMin = ctMinutesToHcmMinutes(ctMin);
+        return `${formatMinutes12h(ctMin)} CT (${formatMinutes12h(hcmMin)} HCM)`;
+    }
+
+    function getMonthEndAutoRemindersState() {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Ho_Chi_Minh',
+            year: 'numeric', month: '2-digit', day: '2-digit'
+        }).formatToParts(new Date());
+        const p = {};
+        parts.forEach((x) => { p[x.type] = Number(x.value); });
+        const year = p.year;
+        const monthNum = p.month;
+        const day = p.day;
+        const lastDay = new Date(year, monthNum, 0).getDate();
+        const daysLeft = Math.max(0, lastDay - day);
+        const startRemindDay = Math.max(1, lastDay - 6);
+        const inLast7Days = day >= startRemindDay;
+        const ym = `${year}-${String(monthNum).padStart(2, '0')}`;
+        const todayStr = `${ym}-${String(day).padStart(2, '0')}`;
+
+        let ls = {};
+        try { ls = JSON.parse(localStorage.getItem(MONTH_END_DONE_LS_KEY) || '{}') || {}; } catch (_) { }
+        const up = state.user?.ui_preferences?.monthEndDone || {};
+        const chamCongDone = (up.chamCongMonth || ls.chamCongMonth) === ym;
+        const attendanceDone = (up.attendanceMonth || ls.attendanceMonth) === ym;
+
+        return {
+            ym, todayStr, year, monthNum, day, lastDay, daysLeft, startRemindDay,
+            inLast7Days, chamCongDone, attendanceDone
+        };
+    }
+
+    async function toggleMonthEndAutoDone(kind) {
+        const info = getMonthEndAutoRemindersState();
+        let ls = {};
+        try { ls = JSON.parse(localStorage.getItem(MONTH_END_DONE_LS_KEY) || '{}') || {}; } catch (_) { }
+        const up = state.user?.ui_preferences?.monthEndDone || {};
+        const next = {
+            chamCongMonth: up.chamCongMonth || ls.chamCongMonth || '',
+            attendanceMonth: up.attendanceMonth || ls.attendanceMonth || ''
+        };
+        if (kind === 'chamCong') {
+            next.chamCongMonth = info.chamCongDone ? '' : info.ym;
+        } else if (kind === 'attendance') {
+            next.attendanceMonth = info.attendanceDone ? '' : info.ym;
+        }
+        try { localStorage.setItem(MONTH_END_DONE_LS_KEY, JSON.stringify(next)); } catch (_) { }
+        if (state.user) {
+            state.user.ui_preferences = { ...(state.user.ui_preferences || {}), monthEndDone: next };
+        }
+        if (state.realUser && !isViewingAs() && global.WebToolAPI?.updateUiPreferences) {
+            try {
+                const merged = await global.WebToolAPI.updateUiPreferences({ monthEndDone: next });
+                if (state.user) state.user.ui_preferences = merged;
+                if (state.realUser) state.realUser.ui_preferences = merged;
+            } catch (_) { }
+        }
+        return next;
+    }
+
+    function checkMonthEndDailyReminders() {
+        const info = getMonthEndAutoRemindersState();
+        if (!info.inLast7Days) return;
+        let sentMap = {};
+        try { sentMap = JSON.parse(localStorage.getItem(MONTH_END_NOTIFIED_LS_KEY) || '{}') || {}; } catch (_) { }
+        let changed = false;
+
+        if (!info.chamCongDone) {
+            const key = `${info.todayStr}:chamCong`;
+            if (!sentMap[key]) {
+                sentMap[key] = Date.now();
+                changed = true;
+                pushOnboardAlert(
+                    `📝 Nhắc điền Chấm công Lịch trực (tháng ${info.monthNum}/${info.year})`,
+                    `Đang trong 7 ngày cuối tháng (còn ${info.daysLeft} ngày đến ${info.lastDay}/${info.monthNum}). Nhớ điền chấm công lịch trực trên Google Sheet nhé!`,
+                    'reminders'
+                );
+            }
+        }
+        if (!info.attendanceDone) {
+            const key = `${info.todayStr}:attendance`;
+            if (!sentMap[key]) {
+                sentMap[key] = Date.now();
+                changed = true;
+                pushOnboardAlert(
+                    `✅ Nhắc Request Attendance (tháng ${info.monthNum}/${info.year})`,
+                    `Đang trong 7 ngày cuối tháng (còn ${info.daysLeft} ngày đến ${info.lastDay}/${info.monthNum}). Nhớ gửi Request Attendance trên CRM nhé!`,
+                    'reminders'
+                );
+            }
+        }
+        if (changed) {
+            try { localStorage.setItem(MONTH_END_NOTIFIED_LS_KEY, JSON.stringify(sentMap)); } catch (_) { }
+        }
+    }
+
     function checkWorkShiftReminders() {
+        checkMonthEndDailyReminders();
         const prefs = state.user?.ui_preferences || {};
         const startMin = parseHHMMToMinutes24(prefs.workStartCT);
         const endMin = parseHHMMToMinutes24(prefs.workEndCT);
@@ -8597,53 +8919,60 @@
             const fullKey = `${today}:${stageKey}`;
             if (state.workShiftRemindedKeys.has(fullKey)) return;
             state.workShiftRemindedKeys.add(fullKey);
-            pushOnboardAlert(title, body);
+            pushOnboardAlert(title, body, 'reminders');
         };
 
         if (startMin !== null) {
             const diff = startMin - nowMin; // positive = before start, negative = after start
-            const label12 = formatMinutes12h(startMin);
+            const labelDual = formatCtWithHcm(startMin);
             if (diff >= 1 && diff <= 15) {
                 fireStage(
                     `checkin:${startMin}:-15m`,
                     `⏰ Nhắc Check-in (còn ${diff} phút)`,
-                    `Ca làm việc của bạn bắt đầu lúc ${label12} (Central Time).`
+                    `Ca làm việc của bạn bắt đầu lúc ${labelDual}.`
                 );
             } else if (diff <= 0 && diff >= -1) {
                 fireStage(
                     `checkin:${startMin}:0m`,
                     '🟢 ĐẾN GIỜ Check-in!',
-                    `Đã đến giờ vào ca ${label12} (CT) — đừng quên Check-in nhé!`
+                    `Đã đến giờ vào ca ${labelDual} — đừng quên Check-in nhé!`
                 );
             } else if (diff <= -5 && diff >= -6) {
                 fireStage(
                     `checkin:${startMin}:+5m`,
                     '⚠️ Quá giờ Check-in 5 phút!',
-                    `Ca làm việc đã bắt đầu lúc ${label12} (CT) — hãy kiểm tra xem bạn đã Check-in chưa nhé!`
+                    `Ca làm việc đã bắt đầu lúc ${labelDual} — hãy kiểm tra xem bạn đã Check-in chưa nhé!`
                 );
             }
         }
 
         if (endMin !== null) {
             const diff = endMin - nowMin;
-            const label12 = formatMinutes12h(endMin);
+            const labelDual = formatCtWithHcm(endMin);
+            if (diff >= 28 && diff <= 30) {
+                fireStage(
+                    `dailyreport:${endMin}:-30m`,
+                    '📋 Nhắc làm Báo Cáo "Daily Report"',
+                    `Còn ${diff} phút nữa hết ca (Check-out lúc ${labelDual}). Nhớ hoàn thành Daily Report trước khi tan ca nhé!`
+                );
+            }
             if (diff >= 1 && diff <= 15) {
                 fireStage(
                     `checkout:${endMin}:-15m`,
                     `⏰ Nhắc Check-out (còn ${diff} phút)`,
-                    `Ca làm việc của bạn kết thúc lúc ${label12} (Central Time).`
+                    `Ca làm việc của bạn kết thúc lúc ${labelDual}.`
                 );
             } else if (diff <= 0 && diff >= -1) {
                 fireStage(
                     `checkout:${endMin}:0m`,
                     '🔵 ĐẾN GIỜ Check-out!',
-                    `Đã đến giờ tan ca ${label12} (CT) — nhớ Check-out trước khi nghỉ nhé!`
+                    `Đã đến giờ tan ca ${labelDual} — nhớ Check-out trước khi nghỉ nhé!`
                 );
             } else if (diff <= -5 && diff >= -6) {
                 fireStage(
                     `checkout:${endMin}:+5m`,
                     '⚠️ Quá giờ Check-out 5 phút!',
-                    `Ca làm việc kết thúc lúc ${label12} (CT) — kiểm tra lại xem bạn đã Check-out chưa nhé!`
+                    `Ca làm việc kết thúc lúc ${labelDual} — kiểm tra lại xem bạn đã Check-out chưa nhé!`
                 );
             }
         }
@@ -9161,7 +9490,7 @@
             document.getElementById('ob-copy-cust')?.addEventListener('click', () => copyText(custName, 'Đã copy tên khách hàng'));
             document.getElementById('ob-copy-phone')?.addEventListener('click', () => copyText(phone, `Đã copy SĐT: ${phone}`));
             document.getElementById('ob-copy-note')?.addEventListener('click', () => copyText(note, 'Đã copy ghi chú'));
-            document.getElementById('ob-close-modal')?.addEventListener('click', () => closeModal());
+            document.getElementById('ob-close-modal')?.addEventListener('click', closeModal);
         });
     }
 
@@ -12327,9 +12656,25 @@
 
     function openReminderDeliveryConfigModal() {
         const dp = getReminderDeliveryPrefs();
+        const sp = getNotifSoundPrefs();
 
-        openModal('⚙️ Cấu hình Kênh gửi (Email & Google Chat)', `
+        openModal('⚙️ Cài đặt nhắc hẹn (Âm thanh, Email & Chat)', `
             <form id="wt-rem-delivery-form" class="wt-stack-md">
+                <div class="wt-row-between" style="padding:10px 14px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);gap:10px;flex-wrap:wrap;">
+                    <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;cursor:pointer;">
+                        <input id="rem-cfg-sound-on" type="checkbox" ${sp.enabled ? 'checked' : ''}>
+                        <span>🔊 Âm thanh chuông thông báo</span>
+                    </label>
+                    <div class="wt-row" style="gap:6px;">
+                        <select id="rem-cfg-sound-style" class="wt-select" style="width:auto;padding:4px 8px;font-size:12px;">
+                            <option value="chime" ${sp.style === 'chime' ? 'selected' : ''}>Chuông nhẹ</option>
+                            <option value="bell" ${sp.style === 'bell' ? 'selected' : ''}>Chuông rõ</option>
+                            <option value="urgent" ${sp.style === 'urgent' ? 'selected' : ''}>Khẩn cấp</option>
+                        </select>
+                        <button type="button" id="rem-cfg-sound-test" class="wt-btn wt-btn-sm" title="Nghe thử">▶ Thử</button>
+                    </div>
+                </div>
+
                 <div class="wt-stack-md" style="padding:12px 14px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
                     <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;cursor:pointer;">
                         <input id="rem-cfg-email-on" type="checkbox" ${dp.emailEnabled ? 'checked' : ''}>
@@ -12484,6 +12829,10 @@
             </form>
         `, () => {
             document.getElementById('rem-cfg-cancel')?.addEventListener('click', closeModal);
+            document.getElementById('rem-cfg-sound-test')?.addEventListener('click', () => {
+                const st = document.getElementById('rem-cfg-sound-style')?.value || 'chime';
+                playNotificationSound(st, true);
+            });
             document.getElementById('rem-cfg-open-test')?.addEventListener('click', () => {
                 openNotificationTestCenterModal();
             });
@@ -12497,6 +12846,10 @@
                 const saveBtn = document.getElementById('rem-cfg-save');
                 if (saveBtn) saveBtn.disabled = true;
                 try {
+                    await saveNotifSoundPrefs({
+                        enabled: Boolean(document.getElementById('rem-cfg-sound-on')?.checked),
+                        style: document.getElementById('rem-cfg-sound-style')?.value || 'chime'
+                    });
                     await saveReminderDeliveryPrefs({
                         emailEnabled: Boolean(document.getElementById('rem-cfg-email-on')?.checked),
                         emailTo: (document.getElementById('rem-cfg-email-to')?.value || '').trim(),
@@ -12504,7 +12857,7 @@
                         chatWebhookUrl: chatUrl
                     });
                     closeModal();
-                    toast('Đã lưu cấu hình kênh gửi Email & Google Chat!', 'success');
+                    toast('Đã lưu cài đặt nhắc hẹn!', 'success');
                     if (state.activeView === 'reminders') renderActiveView();
                 } catch (err) {
                     toast(err.message || 'Không thể lưu cấu hình kênh gửi.', 'error');
@@ -12722,10 +13075,23 @@
 
     function openReminderModal(existing, onSaved) {
         const isEdit = Boolean(existing);
-        const defaultTz = existing?.timezone || 'VN';
-        const defaultDate = existing?.date || getTodayDateStrInTz(defaultTz);
+        const defaultTz = existing?.timezone || 'CT';
         const nowPlus30 = new Date(Date.now() + 30 * 60000);
-        const defaultTime = existing?.time || `${String(nowPlus30.getHours()).padStart(2, '0')}:${String(nowPlus30.getMinutes()).padStart(2, '0')}`;
+        const ianaDef = defaultTz === 'CT' ? 'America/Chicago' : 'Asia/Ho_Chi_Minh';
+        const defParts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: ianaDef,
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', hour12: false
+        }).formatToParts(nowPlus30);
+        const dpObj = {};
+        defParts.forEach((x) => { dpObj[x.type] = x.value; });
+        const defaultDate = existing?.date || `${dpObj.year}-${dpObj.month}-${dpObj.day}`;
+        const defaultTime = existing?.time || `${String(Number(dpObj.hour) % 24).padStart(2, '0')}:${dpObj.minute}`;
+
+        const dp = getReminderDeliveryPrefs();
+        const chkEmail = isEdit ? Boolean(existing?.notifyEmail) : Boolean(dp.emailEnabled);
+        const chkChat = isEdit ? Boolean(existing?.notifyChat) : Boolean(dp.chatEnabled);
+        const openAdvanced = isEdit && ((existing?.repeat && existing.repeat !== 'none') || existing?.priority === 'high');
 
         openModal(isEdit ? `✏️ Sửa nhắc hẹn` : '⏰ Tạo nhắc hẹn mới', `
             <form id="wt-rem-form" class="wt-stack-md">
@@ -12735,91 +13101,79 @@
                 </div>
 
                 <div>
-                    <div style="font-size:11.5px;font-weight:600;color:var(--wt-text-muted);margin-bottom:5px;">Chọn nhanh thời gian:</div>
-                    <div class="wt-row" style="gap:6px;flex-wrap:wrap;">
-                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="15">+15 phút</button>
-                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="30">+30 phút</button>
-                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="60">+1 tiếng</button>
-                        <button type="button" class="wt-btn wt-btn-sm" data-rem-quick="tomorrow9">Ngày mai 09:00</button>
+                    <div class="wt-row-between" style="gap:6px;flex-wrap:wrap;margin-bottom:5px;">
+                        <label style="font-size:12.5px;font-weight:600;">Thời gian *</label>
+                        <div class="wt-row" style="gap:4px;">
+                            <button type="button" class="wt-btn wt-btn-sm" style="padding:2px 7px;font-size:11px;" data-rem-quick="15">+15p</button>
+                            <button type="button" class="wt-btn wt-btn-sm" style="padding:2px 7px;font-size:11px;" data-rem-quick="30">+30p</button>
+                            <button type="button" class="wt-btn wt-btn-sm" style="padding:2px 7px;font-size:11px;" data-rem-quick="60">+1h</button>
+                            <button type="button" class="wt-btn wt-btn-sm" style="padding:2px 7px;font-size:11px;" data-rem-quick="tomorrow9">Mai 9h</button>
+                        </div>
                     </div>
-                </div>
-
-                <div class="wt-grid-3" style="gap:10px;">
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Ngày *</label>
+                    <div class="wt-grid-3" style="gap:8px;">
                         <input id="rem-f-date" class="wt-input" type="date" value="${esc(defaultDate)}" required>
-                    </div>
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Giờ *</label>
                         <input id="rem-f-time" class="wt-input" type="time" value="${esc(defaultTime)}" required>
-                    </div>
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Múi giờ</label>
                         <select id="rem-f-tz" class="wt-select">
-                            <option value="VN" ${defaultTz === 'VN' ? 'selected' : ''}>🇻🇳 Giờ VN (HCM)</option>
-                            <option value="CT" ${defaultTz === 'CT' ? 'selected' : ''}>🇺🇸 Giờ Texas (CT)</option>
-                        </select>
-                    </div>
-                </div>
-
-                <div class="wt-grid-3" style="gap:10px;">
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Nhắc trước</label>
-                        <select id="rem-f-before" class="wt-select">
-                            <option value="0" ${(existing?.remindBeforeMin ?? 15) === 0 ? 'selected' : ''}>Đúng giờ</option>
-                            <option value="5" ${(existing?.remindBeforeMin ?? 15) === 5 ? 'selected' : ''}>Trước 5 phút</option>
-                            <option value="15" ${(existing?.remindBeforeMin ?? 15) === 15 ? 'selected' : ''}>Trước 15 phút</option>
-                            <option value="30" ${(existing?.remindBeforeMin ?? 15) === 30 ? 'selected' : ''}>Trước 30 phút</option>
-                            <option value="60" ${(existing?.remindBeforeMin ?? 15) === 60 ? 'selected' : ''}>Trước 1 tiếng</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Lặp lại</label>
-                        <select id="rem-f-repeat" class="wt-select">
-                            <option value="none" ${(existing?.repeat || 'none') === 'none' ? 'selected' : ''}>Không lặp</option>
-                            <option value="daily" ${existing?.repeat === 'daily' ? 'selected' : ''}>🔁 Hàng ngày</option>
-                            <option value="weekly" ${existing?.repeat === 'weekly' ? 'selected' : ''}>🔁 Hàng tuần</option>
-                            <option value="monthly" ${existing?.repeat === 'monthly' ? 'selected' : ''}>🔁 Hàng tháng</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Mức độ</label>
-                        <select id="rem-f-prio" class="wt-select">
-                            <option value="normal" ${(existing?.priority || 'normal') === 'normal' ? 'selected' : ''}>Bình thường</option>
-                            <option value="high" ${existing?.priority === 'high' ? 'selected' : ''}>🔴 Quan trọng</option>
+                            <option value="VN" ${defaultTz === 'VN' ? 'selected' : ''}>🇻🇳 Giờ HCM</option>
+                            <option value="CT" ${defaultTz === 'CT' ? 'selected' : ''}>🇺🇸 Giờ CT</option>
                         </select>
                     </div>
                 </div>
 
                 <div>
-                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Kênh gửi thông báo</label>
-                    ${(() => {
-                        const dp = getReminderDeliveryPrefs();
-                        const chkEmail = isEdit ? Boolean(existing?.notifyEmail) : Boolean(dp.emailEnabled);
-                        const chkChat = isEdit ? Boolean(existing?.notifyChat) : Boolean(dp.chatEnabled);
-                        return `
-                            <div class="wt-row" style="gap:14px;flex-wrap:wrap;padding:8px 11px;border-radius:9px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);font-size:12.5px;">
-                                <label style="display:inline-flex;align-items:center;gap:6px;opacity:0.85;">
-                                    <input type="checkbox" checked disabled>
-                                    <span>🔔 Web &amp; Trình duyệt</span>
-                                </label>
-                                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
-                                    <input id="rem-f-email" type="checkbox" ${chkEmail ? 'checked' : ''}>
-                                    <span>📧 Email</span>
-                                </label>
-                                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
-                                    <input id="rem-f-chat" type="checkbox" ${chkChat ? 'checked' : ''}>
-                                    <span>💬 Google Chat</span>
-                                </label>
+                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Ghi chú (tùy chọn)</label>
+                    <textarea id="rem-f-note" class="wt-textarea" style="min-height:58px;" maxlength="400" placeholder="Số điện thoại, ID tiệm, nội dung cần trao đổi...">${esc(existing?.note || '')}</textarea>
+                </div>
+
+                <details style="padding:9px 11px;border-radius:9px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);" ${openAdvanced ? 'open' : ''}>
+                    <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--wt-text-secondary);">
+                        ⚙️ Tùy chọn thêm (Nhắc trước • Lặp lại • Mức độ • Email / Chat)
+                    </summary>
+                    <div class="wt-stack-md" style="margin-top:10px;">
+                        <div class="wt-grid-3" style="gap:8px;">
+                            <div>
+                                <label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:4px;">Nhắc trước</label>
+                                <select id="rem-f-before" class="wt-select">
+                                    <option value="0" ${(existing?.remindBeforeMin ?? 15) === 0 ? 'selected' : ''}>Đúng giờ</option>
+                                    <option value="5" ${(existing?.remindBeforeMin ?? 15) === 5 ? 'selected' : ''}>Trước 5p</option>
+                                    <option value="15" ${(existing?.remindBeforeMin ?? 15) === 15 ? 'selected' : ''}>Trước 15p</option>
+                                    <option value="30" ${(existing?.remindBeforeMin ?? 15) === 30 ? 'selected' : ''}>Trước 30p</option>
+                                    <option value="60" ${(existing?.remindBeforeMin ?? 15) === 60 ? 'selected' : ''}>Trước 1h</option>
+                                </select>
                             </div>
-                        `;
-                    })()}
-                </div>
-
-                <div>
-                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Ghi chú chi tiết (tùy chọn)</label>
-                    <textarea id="rem-f-note" class="wt-textarea" style="min-height:74px;" maxlength="400" placeholder="Số điện thoại, ID tiệm, nội dung cần trao đổi...">${esc(existing?.note || '')}</textarea>
-                </div>
+                            <div>
+                                <label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:4px;">Lặp lại</label>
+                                <select id="rem-f-repeat" class="wt-select">
+                                    <option value="none" ${(existing?.repeat || 'none') === 'none' ? 'selected' : ''}>Không lặp</option>
+                                    <option value="daily" ${existing?.repeat === 'daily' ? 'selected' : ''}>🔁 Hàng ngày</option>
+                                    <option value="weekly" ${existing?.repeat === 'weekly' ? 'selected' : ''}>🔁 Hàng tuần</option>
+                                    <option value="monthly" ${existing?.repeat === 'monthly' ? 'selected' : ''}>🔁 Hàng tháng</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:4px;">Mức độ</label>
+                                <select id="rem-f-prio" class="wt-select">
+                                    <option value="normal" ${(existing?.priority || 'normal') === 'normal' ? 'selected' : ''}>Bình thường</option>
+                                    <option value="high" ${existing?.priority === 'high' ? 'selected' : ''}>🔴 Quan trọng</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="wt-row" style="gap:14px;flex-wrap:wrap;font-size:12px;">
+                            <label style="display:inline-flex;align-items:center;gap:5px;opacity:0.8;">
+                                <input type="checkbox" checked disabled>
+                                <span>🔔 Web</span>
+                            </label>
+                            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                                <input id="rem-f-email" type="checkbox" ${chkEmail ? 'checked' : ''}>
+                                <span>📧 Email</span>
+                            </label>
+                            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                                <input id="rem-f-chat" type="checkbox" ${chkChat ? 'checked' : ''}>
+                                <span>💬 Google Chat</span>
+                            </label>
+                        </div>
+                    </div>
+                </details>
 
                 <div class="wt-row" style="justify-content:flex-end;gap:8px;">
                     <button type="button" class="wt-btn" id="rem-f-cancel">Huỷ</button>
@@ -12965,67 +13319,105 @@
         el.innerHTML = `
             <div class="wt-stack-md">
                 <!-- Automatic System Reminders Hub -->
-                <div class="wt-rem-sys-grid">
-                    <div class="wt-card wt-rem-sys-card">
-                        <div class="wt-row-between" style="gap:6px;">
-                            <span style="font-size:12.5px;font-weight:800;">🕒 Nhắc Check-in / Check-out (CT)</span>
-                            <button type="button" id="rem-go-profile" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Chỉnh giờ →</button>
-                        </div>
-                        <div style="font-size:12px;color:var(--wt-text-secondary);">
-                            ${ws !== null || we !== null
-                                ? `${ws !== null ? `🟢 Vào: <b>${esc(formatMinutes12h(ws))}</b>` : ''}${ws !== null && we !== null ? ' • ' : ''}${we !== null ? `🔵 Ra: <b>${esc(formatMinutes12h(we))}</b>` : ''} (CT)`
-                                : `<span style="color:var(--wt-text-muted);">Chưa đặt giờ làm — bấm Chỉnh giờ để bật nhắc tự động.</span>`}
-                        </div>
-                    </div>
-                    <div class="wt-card wt-rem-sys-card">
-                        <div class="wt-row-between" style="gap:6px;">
-                            <span style="font-size:12.5px;font-weight:800;">📅 Lịch Onboard hôm nay</span>
-                            <button type="button" id="rem-go-onboard" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Xem Lịch →</button>
-                        </div>
-                        <div style="font-size:12px;color:var(--wt-text-secondary);">
-                            Bạn có <b>${todayOnboardCount}</b> lịch Onboard hôm nay (nhắc trước 1 tiếng, 5 phút &amp; đúng giờ).
-                        </div>
-                    </div>
-                    <div class="wt-card wt-rem-sys-card">
-                        <div class="wt-row-between" style="gap:6px;">
-                            <span style="font-size:12.5px;font-weight:800;">🗓 Lịch trực cuối tuần</span>
-                            <button type="button" id="rem-go-schedule" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Xem Lịch trực →</button>
-                        </div>
-                        <div style="font-size:12px;color:var(--wt-text-secondary);">
-                            Tuần này bạn có <b>${weekShiftsCount}</b> ca trực (tới T7 &amp; CN).
-                        </div>
-                    </div>
-                </div>
+                ${(() => {
+                    const me = getMonthEndAutoRemindersState();
+                    const drMin = we !== null ? ((we - 30 + 1440) % 1440) : null;
+                    return `
+                        <div class="wt-rem-sys-grid">
+                            <div class="wt-card wt-rem-sys-card">
+                                <div class="wt-row-between" style="gap:6px;">
+                                    <span style="font-size:12.5px;font-weight:800;">🕒 Check-in / Check-out (CT &amp; HCM)</span>
+                                    <button type="button" id="rem-go-profile" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Chỉnh giờ →</button>
+                                </div>
+                                <div style="font-size:12px;color:var(--wt-text-secondary);line-height:1.5;">
+                                    ${ws !== null || we !== null
+                                        ? `${ws !== null ? `<div>🟢 Vào: <b>${esc(formatCtWithHcm(ws))}</b></div>` : ''}${we !== null ? `<div>🔵 Ra: <b>${esc(formatCtWithHcm(we))}</b></div>` : ''}`
+                                        : `<span style="color:var(--wt-text-muted);">Chưa đặt giờ làm — bấm Chỉnh giờ để bật nhắc tự động.</span>`}
+                                </div>
+                            </div>
 
-                <!-- Toolbar -->
-                <div class="wt-card" style="padding:12px 16px;">
-                    <div class="wt-row-between" style="flex-wrap:wrap;gap:10px;">
-                        <div class="wt-subtabs" role="tablist" style="flex-wrap:wrap;">
-                            <button type="button" class="wt-subtab-btn ${filter === 'upcoming' ? 'active' : ''}" data-rem-filter="upcoming">📌 Sắp tới (${counts.upcoming})</button>
-                            <button type="button" class="wt-subtab-btn ${filter === 'today' ? 'active' : ''}" data-rem-filter="today">🔥 Hôm nay (${counts.today})</button>
-                            <button type="button" class="wt-subtab-btn ${filter === 'overdue' ? 'active' : ''}" data-rem-filter="overdue">⚠️ Quá hạn (${counts.overdue})</button>
-                            <button type="button" class="wt-subtab-btn ${filter === 'completed' ? 'active' : ''}" data-rem-filter="completed">✅ Đã xong (${counts.completed})</button>
-                            <button type="button" class="wt-subtab-btn ${filter === 'all' ? 'active' : ''}" data-rem-filter="all">📋 Tất cả (${counts.all})</button>
-                        </div>
-                        <div class="wt-row" style="gap:8px;flex:1;justify-content:flex-end;min-width:240px;flex-wrap:wrap;">
-                            <input id="rem-search-input" class="wt-input" style="max-width:240px;flex:1;min-width:150px;" type="text" placeholder="🔍 Tìm nhắc hẹn..." value="${esc(state.remindersSearch || '')}">
-                            ${(() => {
-                                const sp = getNotifSoundPrefs();
-                                return `
-                                    <div class="wt-row" style="gap:4px;padding:3px 6px;border-radius:9px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
-                                        <button type="button" id="rem-sound-toggle" class="wt-btn wt-btn-sm" style="padding:3px 8px;font-size:11.5px;" title="Bật / Tắt âm thanh thông báo">${sp.enabled ? '🔊 Âm thanh: Bật' : '🔇 Âm thanh: Tắt'}</button>
-                                        <select id="rem-sound-style" class="wt-input" style="width:auto;padding:3px 6px;font-size:11.5px;height:26px;" title="Chọn kiểu chuông thông báo" ${!sp.enabled ? 'disabled' : ''}>
-                                            <option value="chime" ${sp.style === 'chime' ? 'selected' : ''}>Chuông nhẹ</option>
-                                            <option value="bell" ${sp.style === 'bell' ? 'selected' : ''}>Chuông rõ</option>
-                                            <option value="urgent" ${sp.style === 'urgent' ? 'selected' : ''}>Khẩn cấp</option>
-                                        </select>
-                                        <button type="button" id="rem-sound-test" class="wt-btn wt-btn-sm" style="padding:3px 7px;font-size:11.5px;" title="Nghe thử âm thanh thông báo">▶</button>
+                            <div class="wt-card wt-rem-sys-card">
+                                <div class="wt-row-between" style="gap:6px;">
+                                    <span style="font-size:12.5px;font-weight:800;">📋 Báo Cáo "Daily Report"</span>
+                                    <span class="wt-rem-tag">Tự động -30p</span>
+                                </div>
+                                <div style="font-size:12px;color:var(--wt-text-secondary);line-height:1.5;">
+                                    ${drMin !== null
+                                        ? `Tự động nhắc trước 30 phút Check-out: <b>${esc(formatCtWithHcm(drMin))}</b>.`
+                                        : `<span style="color:var(--wt-text-muted);">Đặt giờ Check-out trong Hồ sơ để tự động nhắc làm Daily Report trước 30 phút.</span>`}
+                                </div>
+                            </div>
+
+                            <div class="wt-card wt-rem-sys-card">
+                                <div class="wt-row-between" style="gap:6px;">
+                                    <span style="font-size:12.5px;font-weight:800;">📅 Lịch Onboard hôm nay</span>
+                                    <button type="button" id="rem-go-onboard" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Xem Lịch →</button>
+                                </div>
+                                <div style="font-size:12px;color:var(--wt-text-secondary);">
+                                    Bạn có <b>${todayOnboardCount}</b> lịch Onboard hôm nay (nhắc trước 1 tiếng, 5 phút &amp; đúng giờ).
+                                </div>
+                            </div>
+
+                            <div class="wt-card wt-rem-sys-card">
+                                <div class="wt-row-between" style="gap:6px;">
+                                    <span style="font-size:12.5px;font-weight:800;">🗓 Lịch trực cuối tuần</span>
+                                    <button type="button" id="rem-go-schedule" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">Xem Lịch trực →</button>
+                                </div>
+                                <div style="font-size:12px;color:var(--wt-text-secondary);">
+                                    Tuần này bạn có <b>${weekShiftsCount}</b> ca trực (tới T7 &amp; CN).
+                                </div>
+                            </div>
+
+                            <div class="wt-card wt-rem-sys-card" style="${me.inLast7Days && !me.chamCongDone ? 'border-color:var(--wt-warning);' : ''}">
+                                <div class="wt-row-between" style="gap:6px;flex-wrap:wrap;">
+                                    <span style="font-size:12.5px;font-weight:800;">📝 Chấm công Lịch trực</span>
+                                    <div class="wt-row" style="gap:4px;">
+                                        <a class="wt-btn wt-btn-sm wt-btn-primary" style="padding:2px 8px;font-size:11px;" href="${esc(CHAM_CONG_SHEET_URL)}" target="_blank" rel="noopener noreferrer">Mở Sheet ↗</a>
+                                        <button type="button" id="rem-me-cc-done" class="wt-btn wt-btn-sm ${me.chamCongDone ? 'wt-btn-success' : ''}" style="padding:2px 8px;font-size:11px;" ${isViewingAs() ? 'disabled' : ''}>${me.chamCongDone ? '✓ Đã xong' : 'Xong tháng này'}</button>
                                     </div>
-                                `;
-                            })()}
-                            <button type="button" id="rem-delivery-btn" class="wt-btn wt-btn-sm" title="Cấu hình gửi Email & Google Chat qua Google Apps Script">⚙️ Kênh gửi</button>
-                            <button type="button" id="rem-test-all-btn" class="wt-btn wt-btn-sm" title="Mở bảng Test tất cả các loại thông báo">🧪 Test thông báo</button>
-                            <button type="button" id="rem-add-btn" class="wt-btn wt-btn-primary wt-btn-sm" ${isViewingAs() ? 'disabled' : ''}>➕ Tạo nhắc hẹn mới</button>
+                                </div>
+                                <div style="font-size:11.5px;color:var(--wt-text-secondary);line-height:1.45;">
+                                    ${me.chamCongDone
+                                        ? `<span style="color:var(--wt-success,#22c55e);font-weight:700;">✓ Đã hoàn thành chấm công tháng ${me.monthNum}/${me.year}.</span>`
+                                        : (me.inLast7Days
+                                            ? `<span style="color:var(--wt-warning,#f59e0b);font-weight:700;">🔥 Đang trong 7 ngày cuối tháng (còn ${me.daysLeft} ngày)</span> — nhắc mỗi ngày điền Google Sheet.`
+                                            : `Tự động nhắc mỗi ngày trong <b>7 ngày cuối tháng</b> (từ ${me.startRemindDay}/${me.monthNum} → ${me.lastDay}/${me.monthNum}).`)}
+                                </div>
+                            </div>
+
+                            <div class="wt-card wt-rem-sys-card" style="${me.inLast7Days && !me.attendanceDone ? 'border-color:var(--wt-warning);' : ''}">
+                                <div class="wt-row-between" style="gap:6px;flex-wrap:wrap;">
+                                    <span style="font-size:12.5px;font-weight:800;">✅ Request Attendance</span>
+                                    <div class="wt-row" style="gap:4px;">
+                                        <a class="wt-btn wt-btn-sm wt-btn-primary" style="padding:2px 8px;font-size:11px;" href="${esc(ATTENDANCE_CRM_URL)}" target="_blank" rel="noopener noreferrer">Mở CRM ↗</a>
+                                        <button type="button" id="rem-me-att-done" class="wt-btn wt-btn-sm ${me.attendanceDone ? 'wt-btn-success' : ''}" style="padding:2px 8px;font-size:11px;" ${isViewingAs() ? 'disabled' : ''}>${me.attendanceDone ? '✓ Đã xong' : 'Xong tháng này'}</button>
+                                    </div>
+                                </div>
+                                <div style="font-size:11.5px;color:var(--wt-text-secondary);line-height:1.45;">
+                                    ${me.attendanceDone
+                                        ? `<span style="color:var(--wt-success,#22c55e);font-weight:700;">✓ Đã hoàn thành Request Attendance tháng ${me.monthNum}/${me.year}.</span>`
+                                        : (me.inLast7Days
+                                            ? `<span style="color:var(--wt-warning,#f59e0b);font-weight:700;">🔥 Đang trong 7 ngày cuối tháng (còn ${me.daysLeft} ngày)</span> — nhắc mỗi ngày gửi CRM.`
+                                            : `Tự động nhắc mỗi ngày trong <b>7 ngày cuối tháng</b> (từ ${me.startRemindDay}/${me.monthNum} → ${me.lastDay}/${me.monthNum}).`)}
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                })()}
+
+                <!-- Toolbar (1 single clean row) -->
+                <div class="wt-card" style="padding:10px 14px;">
+                    <div class="wt-row-between" style="flex-wrap:wrap;gap:8px;">
+                        <div class="wt-subtabs" role="tablist">
+                            <button type="button" class="wt-subtab-btn ${filter === 'upcoming' ? 'active' : ''}" data-rem-filter="upcoming">📌 Sắp tới (${counts.upcoming})</button>
+                            ${counts.overdue > 0 ? `<button type="button" class="wt-subtab-btn ${filter === 'overdue' ? 'active' : ''}" data-rem-filter="overdue">⚠️ Quá hạn (${counts.overdue})</button>` : ''}
+                            <button type="button" class="wt-subtab-btn ${filter === 'completed' ? 'active' : ''}" data-rem-filter="completed">✅ Đã xong (${counts.completed})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'all' ? 'active' : ''}" data-rem-filter="all">Tất cả (${counts.all})</button>
+                        </div>
+                        <div class="wt-row" style="gap:8px;flex:1;justify-content:flex-end;min-width:220px;">
+                            <input id="rem-search-input" class="wt-input" style="max-width:220px;flex:1;min-width:130px;padding:6px 10px;font-size:12.5px;" type="text" placeholder="🔍 Tìm nhắc hẹn..." value="${esc(state.remindersSearch || '')}">
+                            <button type="button" id="rem-delivery-btn" class="wt-btn wt-btn-sm" title="Cài đặt âm thanh, Email, Google Chat &amp; Test thông báo">⚙️ Cài đặt</button>
+                            <button type="button" id="rem-add-btn" class="wt-btn wt-btn-primary wt-btn-sm" ${isViewingAs() ? 'disabled' : ''}>➕ Tạo nhắc hẹn</button>
                         </div>
                     </div>
                 </div>
@@ -13078,6 +13470,14 @@
         document.getElementById('rem-go-profile')?.addEventListener('click', () => navigate('profile'));
         document.getElementById('rem-go-onboard')?.addEventListener('click', () => navigate('onboard'));
         document.getElementById('rem-go-schedule')?.addEventListener('click', () => navigate('schedule'));
+        document.getElementById('rem-me-cc-done')?.addEventListener('click', async () => {
+            await toggleMonthEndAutoDone('chamCong');
+            renderRemindersView(el);
+        });
+        document.getElementById('rem-me-att-done')?.addEventListener('click', async () => {
+            await toggleMonthEndAutoDone('attendance');
+            renderRemindersView(el);
+        });
 
         // Notification sound controls
         document.getElementById('rem-sound-toggle')?.addEventListener('click', async () => {
@@ -13193,19 +13593,1383 @@
     }
 
     // ========================================================================
-    // VIEW 7B: GIẢI TRÍ — GAME (/game PLACEHOLDER)
+    // VIEW 7B: GIẢI TRÍ — GAME (RẮN SĂN MỒI & KHỦNG LONG CHẠY VÔ CỰC + BXH)
     // ========================================================================
 
+    const GAME_LOCAL_SCORES_KEY = 'wt4_game_scores_v1';
+    let _activeGameCleanup = null;
+    let _activeGameTab = null; // null = Lobby | 'snake' | 'dino'
+    let _snakeSpeedLevel = 'normal'; // 'slow' | 'normal' | 'fast'
+    let _gameSoundMuted = false;
+    const _gameLeaderboardCache = { snake: null, dino: null };
+
+    function cleanupActiveGame() {
+        if (typeof _activeGameCleanup === 'function') {
+            try { _activeGameCleanup(); } catch (_) { }
+            _activeGameCleanup = null;
+        }
+    }
+
+    function playGameSfx(type) {
+        if (_gameSoundMuted) return;
+        try {
+            const AudioCtx = global.AudioContext || global.webkitAudioContext;
+            if (!AudioCtx) return;
+            if (!_wtAudioCtx) _wtAudioCtx = new AudioCtx();
+            if (_wtAudioCtx.state === 'suspended') _wtAudioCtx.resume().catch(() => { });
+            const ctx = _wtAudioCtx;
+            const now = ctx.currentTime + 0.01;
+            const beep = (freq, dur, wave = 'square', vol = 0.07, delay = 0) => {
+                const osc = ctx.createOscillator();
+                const g = ctx.createGain();
+                osc.type = wave;
+                osc.frequency.setValueAtTime(freq, now + delay);
+                g.gain.setValueAtTime(vol, now + delay);
+                g.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
+                osc.connect(g);
+                g.connect(ctx.destination);
+                osc.start(now + delay);
+                osc.stop(now + delay + dur + 0.02);
+            };
+            if (type === 'eat') {
+                beep(587.3, 0.07, 'triangle', 0.12, 0);
+                beep(880.0, 0.11, 'triangle', 0.12, 0.05);
+            } else if (type === 'gold') {
+                beep(784.0, 0.07, 'sine', 0.14, 0);
+                beep(1046.5, 0.09, 'sine', 0.14, 0.06);
+                beep(1318.5, 0.14, 'sine', 0.14, 0.12);
+            } else if (type === 'jump') {
+                beep(420, 0.08, 'triangle', 0.10, 0);
+                beep(620, 0.07, 'triangle', 0.08, 0.04);
+            } else if (type === 'milestone') {
+                beep(659.2, 0.08, 'sine', 0.12, 0);
+                beep(987.8, 0.15, 'sine', 0.12, 0.07);
+            } else if (type === 'gameover') {
+                beep(240, 0.14, 'sawtooth', 0.09, 0);
+                beep(160, 0.24, 'sawtooth', 0.09, 0.12);
+            }
+        } catch (_) { }
+    }
+
+    function getMyGameBestScore(gameKey) {
+        const backendBest = Number(state.user?.ui_preferences?.gameScores?.[gameKey]?.best || 0);
+        let localBest = 0;
+        try {
+            const ls = JSON.parse(localStorage.getItem(GAME_LOCAL_SCORES_KEY) || '{}') || {};
+            localBest = Number(ls[gameKey] || 0);
+        } catch (_) { }
+        return Math.max(
+            Number.isFinite(backendBest) ? Math.round(backendBest) : 0,
+            Number.isFinite(localBest) ? Math.round(localBest) : 0
+        );
+    }
+
+    async function submitMyGameResult(gameKey, score) {
+        const cleanScore = Math.max(0, Math.round(Number(score) || 0));
+        if (cleanScore <= 0) return { isNewBest: false, best: getMyGameBestScore(gameKey) };
+        const prevBest = getMyGameBestScore(gameKey);
+        if (cleanScore <= prevBest) {
+            return { isNewBest: false, best: prevBest };
+        }
+        // Only write to localStorage & Supabase ONCE when breaking personal best!
+        try {
+            const ls = JSON.parse(localStorage.getItem(GAME_LOCAL_SCORES_KEY) || '{}') || {};
+            ls[gameKey] = cleanScore;
+            localStorage.setItem(GAME_LOCAL_SCORES_KEY, JSON.stringify(ls));
+        } catch (_) { }
+
+        const nextGameScores = {
+            ...(state.user?.ui_preferences?.gameScores || {}),
+            [gameKey]: { best: cleanScore, updatedAt: Date.now() }
+        };
+        if (state.user) {
+            state.user.ui_preferences = { ...(state.user.ui_preferences || {}), gameScores: nextGameScores };
+        }
+        if (state.realUser && !isViewingAs() && global.WebToolAPI?.updateUiPreferences) {
+            try {
+                const merged = await global.WebToolAPI.updateUiPreferences({ gameScores: nextGameScores });
+                if (state.user) state.user.ui_preferences = merged;
+                if (state.realUser) state.realUser.ui_preferences = merged;
+            } catch (err) {
+                console.warn('Could not sync game high score:', err);
+            }
+        }
+        _gameLeaderboardCache[gameKey] = null; // Force leaderboard refresh
+        return { isNewBest: true, best: cleanScore };
+    }
+
+    async function renderGameLeaderboardBox(gameKey, forceReload = false) {
+        const listEl = document.getElementById('wt-game-lb-list');
+        if (!listEl) return;
+        const myEmail = String(state.user?.email || '').trim().toLowerCase();
+        const myName = state.user?.nickname || state.user?.full_name || 'Bạn';
+        const myBest = getMyGameBestScore(gameKey);
+
+        if (forceReload || !_gameLeaderboardCache[gameKey]) {
+            listEl.innerHTML = `<div style="padding:18px;text-align:center;font-size:12px;color:var(--wt-text-muted);">Đang tải bảng xếp hạng...</div>`;
+            try {
+                const rows = global.WebToolAPI?.getGameLeaderboard
+                    ? await global.WebToolAPI.getGameLeaderboard(gameKey)
+                    : [];
+                _gameLeaderboardCache[gameKey] = Array.isArray(rows) ? rows : [];
+            } catch (_) {
+                _gameLeaderboardCache[gameKey] = [];
+            }
+        }
+
+        // Merge local user's best in case Supabase hasn't returned it yet
+        const merged = [...(_gameLeaderboardCache[gameKey] || [])];
+        if (myBest > 0) {
+            const idx = merged.findIndex((r) => r.email === myEmail);
+            if (idx >= 0) {
+                if (myBest > merged[idx].best) merged[idx] = { ...merged[idx], best: myBest };
+            } else {
+                merged.push({ email: myEmail, name: myName, best: myBest, updatedAt: Date.now() });
+            }
+            merged.sort((a, b) => b.best - a.best);
+        }
+
+        const top = merged.slice(0, 12);
+        if (!top.length) {
+            listEl.innerHTML = `
+                <div style="padding:26px 12px;text-align:center;font-size:12.5px;color:var(--wt-text-muted);">
+                    <div style="font-size:26px;margin-bottom:6px;">🏆</div>
+                    Chưa có kỷ lục nào.<br>Hãy chơi ván đầu tiên để lên Top 1!
+                </div>
+            `;
+            return;
+        }
+
+        const medals = ['🥇', '🥈', '🥉'];
+        listEl.innerHTML = top.map((r, i) => {
+            const isMe = myEmail && r.email === myEmail;
+            return `
+                <div class="wt-game-lb-row ${isMe ? 'is-me' : ''}">
+                    <span class="wt-game-lb-rank">${medals[i] || `#${i + 1}`}</span>
+                    <span class="wt-game-lb-name" title="${esc(r.name)}">${esc(r.name)}${isMe ? ' <span class="wt-self-pill">Bạn</span>' : ''}</span>
+                    <span class="wt-game-lb-score">${r.best.toLocaleString('en-US')}</span>
+                </div>
+            `;
+        }).join('');
+    }
+
     function renderGameView(el) {
+        cleanupActiveGame();
+
+        // 1. LOBBY SCREEN: Show available games first, click a game to enter & play
+        if (!_activeGameTab) {
+            const snakeBest = getMyGameBestScore('snake');
+            const dinoBest = getMyGameBestScore('dino');
+            el.innerHTML = `
+                <div class="wt-stack-md">
+                    <div class="wt-card" style="padding:14px 18px;">
+                        <div class="wt-row-between" style="flex-wrap:wrap;gap:8px;">
+                            <div>
+                                <div style="font-size:17px;font-weight:800;">🎮 Khu vực Giải trí</div>
+                                <div style="font-size:12.5px;color:var(--wt-text-muted);margin-top:2px;">Chọn một trò chơi bên dưới để bắt đầu — chạy nhẹ 100% trên trình duyệt, chỉ lưu điểm khi phá kỷ lục.</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="wt-game-lobby-grid">
+                        <div class="wt-card wt-game-lobby-card" data-enter-game="snake" role="button" tabindex="0">
+                            <div class="wt-game-lobby-banner is-snake">
+                                <span class="wt-game-lobby-emoji">🐍</span>
+                            </div>
+                            <div class="wt-game-lobby-body">
+                                <div class="wt-row-between" style="gap:8px;">
+                                    <h3 style="margin:0;font-size:16px;font-weight:800;">Rắn săn mồi</h3>
+                                    <span class="wt-game-stat-pill is-best">🏆 Kỷ lục: <b>${snakeBest.toLocaleString('en-US')}</b></span>
+                                </div>
+                                <p style="margin:6px 0 12px;font-size:12.5px;color:var(--wt-text-secondary);line-height:1.5;">
+                                    3 mức tốc độ (Chậm / Vừa / Nhanh), giữ phím hướng đang chạy để tăng tốc Turbo, ăn táo đỏ +10đ và táo vàng +30đ!
+                                </p>
+                                <button type="button" class="wt-btn wt-btn-primary wt-btn-sm" data-enter-game="snake">▶ Vào chơi ngay</button>
+                            </div>
+                        </div>
+
+                        <div class="wt-card wt-game-lobby-card" data-enter-game="dino" role="button" tabindex="0">
+                            <div class="wt-game-lobby-banner is-dino">
+                                <span class="wt-game-lobby-emoji">🦖</span>
+                            </div>
+                            <div class="wt-game-lobby-body">
+                                <div class="wt-row-between" style="gap:8px;">
+                                    <h3 style="margin:0;font-size:16px;font-weight:800;">Khủng long chạy vô cực</h3>
+                                    <span class="wt-game-stat-pill is-best">🏆 Kỷ lục: <b>${dinoBest.toLocaleString('en-US')}</b></span>
+                                </div>
+                                <p style="margin:6px 0 12px;font-size:12.5px;color:var(--wt-text-secondary);line-height:1.5;">
+                                    Nhảy qua xương rồng, cúi thấp né chim bay tầm trung &amp; cao, tốc độ tăng dần cùng chế độ ngày/đêm cổ điển!
+                                </p>
+                                <button type="button" class="wt-btn wt-btn-primary wt-btn-sm" data-enter-game="dino">▶ Vào chơi ngay</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            el.querySelectorAll('[data-enter-game]').forEach((node) => {
+                node.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    _activeGameTab = node.getAttribute('data-enter-game');
+                    renderGameView(el);
+                });
+            });
+            return;
+        }
+
+        // 2. ACTIVE GAME SCREEN
+        const activeTab = _activeGameTab === 'dino' ? 'dino' : 'snake';
+        const myBest = getMyGameBestScore(activeTab);
+
         el.innerHTML = `
-            <div class="wt-card" style="text-align:center;padding:64px 24px;">
-                <div style="font-size:44px;margin-bottom:10px;">🎮</div>
-                <h2 style="margin:0 0 8px;font-size:20px;font-weight:800;">Giải trí — Game</h2>
-                <p style="margin:0;font-size:13.5px;color:var(--wt-text-muted);">
-                    Khu vực <code>/game</code> đã được khởi tạo sẵn — đang chờ cập nhật nội dung.
-                </p>
+            <div class="wt-stack-md">
+                <div class="wt-card" style="padding:10px 14px;">
+                    <div class="wt-row-between" style="flex-wrap:wrap;gap:8px;">
+                        <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                            <button type="button" id="wt-game-back-lobby" class="wt-btn wt-btn-sm">← Chọn game khác</button>
+                            <span style="font-size:14.5px;font-weight:800;">${activeTab === 'snake' ? '🐍 Rắn săn mồi' : '🦖 Khủng long chạy vô cực'}</span>
+                        </div>
+                        <div class="wt-row" style="gap:6px;flex-wrap:wrap;">
+                            ${activeTab === 'snake' ? `
+                                <div class="wt-subtabs" style="padding:2px;">
+                                    <button type="button" class="wt-subtab-btn ${_snakeSpeedLevel === 'slow' ? 'active' : ''}" style="padding:3px 9px;font-size:11.5px;" data-snake-speed="slow">🐢 Chậm</button>
+                                    <button type="button" class="wt-subtab-btn ${_snakeSpeedLevel === 'normal' ? 'active' : ''}" style="padding:3px 9px;font-size:11.5px;" data-snake-speed="normal">⚡ Vừa</button>
+                                    <button type="button" class="wt-subtab-btn ${_snakeSpeedLevel === 'fast' ? 'active' : ''}" style="padding:3px 9px;font-size:11.5px;" data-snake-speed="fast">🚀 Nhanh</button>
+                                </div>
+                            ` : ''}
+                            <button type="button" id="wt-game-mute" class="wt-btn wt-btn-sm" title="Bật / Tắt âm thanh game">${_gameSoundMuted ? '🔇 Tắt tiếng' : '🔊 Âm thanh'}</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="wt-game-grid">
+                    <!-- Left: Game Stage -->
+                    <div id="wt-game-stage" class="wt-card wt-game-stage-card">
+                        <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                            <div class="wt-row" style="gap:8px;align-items:center;flex-wrap:wrap;">
+                                <span class="wt-game-stat-pill">Điểm: <b id="wt-game-score">0</b></span>
+                                <span class="wt-game-stat-pill is-best">Kỷ lục: <b id="wt-game-best">${myBest.toLocaleString('en-US')}</b></span>
+                                ${activeTab === 'snake' ? `<span id="wt-snake-boost-pill" class="wt-game-stat-pill hidden-el" style="border-color:#facc15;color:#facc15;font-weight:800;">⚡ BOOST</span>` : ''}
+                            </div>
+                            <div class="wt-row" style="gap:6px;">
+                                ${activeTab === 'snake' ? `<button type="button" id="wt-game-pause" class="wt-btn wt-btn-sm">⏸ Tạm dừng</button>` : ''}
+                                <button type="button" id="wt-game-fullscreen" class="wt-btn wt-btn-sm" title="Chơi toàn màn hình">⛶ Toàn màn hình</button>
+                                <button type="button" id="wt-game-restart" class="wt-btn wt-btn-primary wt-btn-sm">▶ Chơi mới</button>
+                            </div>
+                        </div>
+
+                        <div class="wt-game-canvas-wrap">
+                            <canvas id="wt-game-canvas" width="${activeTab === 'snake' ? 528 : 640}" height="${activeTab === 'snake' ? 384 : 240}"></canvas>
+                            <div id="wt-game-overlay" class="wt-game-overlay">
+                                <div id="wt-game-ov-title" class="wt-game-ov-title">${activeTab === 'snake' ? '🐍 Rắn săn mồi' : '🦖 Khủng long chạy vô cực'}</div>
+                                <div id="wt-game-ov-sub" class="wt-game-ov-sub">
+                                    ${activeTab === 'snake'
+                                        ? 'Dùng <b>↑ ↓ ← →</b> hoặc <b>W A S D</b> để di chuyển • <b>Giữ phím đang đi</b> để tăng tốc.<br>Táo đỏ +10đ • Táo vàng +30đ!'
+                                        : 'Nhấn <b>Space / ↑</b> hoặc <b>Click</b> để nhảy • Giữ <b>↓</b> để cúi thấp né chim bay!'}
+                                </div>
+                                <button type="button" id="wt-game-start-btn" class="wt-btn wt-btn-primary">▶ Bắt đầu chơi</button>
+                            </div>
+                        </div>
+
+                        <div class="wt-row-between" style="margin-top:10px;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--wt-text-muted);">
+                            <span>${activeTab === 'snake'
+                                ? '🎮 <b>↑ ↓ ← →</b> / <b>WASD</b> • <b>Giữ nút tới</b>: Tăng tốc • <b>Space</b>: Tạm dừng'
+                                : '🎮 <b>Space / ↑ / W / Click</b>: Nhảy • <b>↓ / S</b>: Cúi thấp né chim / Rơi nhanh'}</span>
+                            ${activeTab === 'snake' ? `
+                                <div class="wt-game-dpad">
+                                    <button type="button" class="wt-btn wt-btn-sm" data-snake-dir="up">▲</button>
+                                    <div class="wt-row" style="gap:4px;">
+                                        <button type="button" class="wt-btn wt-btn-sm" data-snake-dir="left">◀</button>
+                                        <button type="button" class="wt-btn wt-btn-sm" data-snake-dir="down">▼</button>
+                                        <button type="button" class="wt-btn wt-btn-sm" data-snake-dir="right">▶</button>
+                                    </div>
+                                </div>
+                            ` : ''}
+                        </div>
+                    </div>
+
+                    <!-- Right: Team Leaderboard -->
+                    <div class="wt-card wt-game-lb-card">
+                        <div class="wt-row-between" style="margin-bottom:10px;gap:6px;">
+                            <span style="font-size:14px;font-weight:800;">🏆 Bảng xếp hạng Team</span>
+                            <div class="wt-row" style="gap:5px;">
+                                ${isManagerOrAdmin() && !isViewingAs() ? `<button type="button" id="wt-game-lb-reset" class="wt-btn wt-btn-danger wt-btn-sm" style="padding:3px 8px;font-size:11px;" title="Reset toàn bộ điểm &amp; bảng xếp hạng của trò này (chỉ Admin &amp; Manager)">🗑 Reset</button>` : ''}
+                                <button type="button" id="wt-game-lb-refresh" class="wt-btn wt-btn-sm" style="padding:3px 8px;font-size:11px;" title="Làm mới bảng xếp hạng">🔄</button>
+                            </div>
+                        </div>
+                        <div id="wt-game-lb-list" class="wt-game-lb-list"></div>
+                    </div>
+                </div>
             </div>
         `;
+
+        document.getElementById('wt-game-back-lobby')?.addEventListener('click', () => {
+            if (document.fullscreenElement) document.exitFullscreen().catch(() => { });
+            _activeGameTab = null;
+            renderGameView(el);
+        });
+
+        // Fullscreen toggle
+        const stageEl = document.getElementById('wt-game-stage');
+        const fsBtn = document.getElementById('wt-game-fullscreen');
+        const syncFsLabel = () => {
+            if (!fsBtn) return;
+            fsBtn.textContent = document.fullscreenElement === stageEl ? '⛶ Thoát' : '⛶ Toàn màn hình';
+        };
+        const onFsChange = () => syncFsLabel();
+        document.addEventListener('fullscreenchange', onFsChange);
+        fsBtn?.addEventListener('click', () => {
+            if (!stageEl) return;
+            if (document.fullscreenElement === stageEl) {
+                document.exitFullscreen().catch(() => { });
+            } else {
+                stageEl.requestFullscreen?.().catch(() => {
+                    toast('Trình duyệt không hỗ trợ chế độ toàn màn hình.', 'warning');
+                });
+            }
+        });
+
+        document.getElementById('wt-game-mute')?.addEventListener('click', (e) => {
+            _gameSoundMuted = !_gameSoundMuted;
+            e.currentTarget.textContent = _gameSoundMuted ? '🔇 Tắt tiếng' : '🔊 Âm thanh';
+        });
+
+        document.getElementById('wt-game-lb-refresh')?.addEventListener('click', () => {
+            renderGameLeaderboardBox(activeTab, true);
+        });
+
+        document.getElementById('wt-game-lb-reset')?.addEventListener('click', async () => {
+            if (!isManagerOrAdmin() || isViewingAs()) return;
+            const gameLabel = activeTab === 'snake' ? 'Rắn săn mồi' : 'Khủng long chạy vô cực';
+            const ok = await openConfirmDialog({
+                title: `Reset bảng xếp hạng — ${gameLabel}`,
+                message: `Xóa toàn bộ điểm kỷ lục của tất cả thành viên trong trò "${gameLabel}" để bắt đầu lại từ 0?`,
+                confirmText: 'Reset bảng xếp hạng',
+                variant: 'danger'
+            });
+            if (!ok) return;
+            const btn = document.getElementById('wt-game-lb-reset');
+            if (btn) btn.disabled = true;
+            try {
+                await global.WebToolAPI.resetGameLeaderboard(activeTab);
+                // Clear local cached best for current user too
+                try {
+                    const ls = JSON.parse(localStorage.getItem(GAME_LOCAL_SCORES_KEY) || '{}') || {};
+                    delete ls[activeTab];
+                    localStorage.setItem(GAME_LOCAL_SCORES_KEY, JSON.stringify(ls));
+                } catch (_) { }
+                if (state.user?.ui_preferences?.gameScores) {
+                    delete state.user.ui_preferences.gameScores[activeTab];
+                }
+                if (state.realUser?.ui_preferences?.gameScores) {
+                    delete state.realUser.ui_preferences.gameScores[activeTab];
+                }
+                _gameLeaderboardCache[activeTab] = null;
+                const bestEl = document.getElementById('wt-game-best');
+                if (bestEl) bestEl.textContent = '0';
+                await renderGameLeaderboardBox(activeTab, true);
+                toast(`Đã reset toàn bộ bảng xếp hạng trò ${gameLabel}!`, 'success');
+            } catch (err) {
+                toast(err.message || 'Không thể reset bảng xếp hạng.', 'error');
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        });
+
+        renderGameLeaderboardBox(activeTab, false);
+
+        if (activeTab === 'snake') {
+            mountSnakeGame(el, onFsChange);
+        } else {
+            mountDinoGame(onFsChange);
+        }
+    }
+
+    function mountSnakeGame(el, onFsChange) {
+        const canvas = document.getElementById('wt-game-canvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const scoreEl = document.getElementById('wt-game-score');
+        const bestEl = document.getElementById('wt-game-best');
+        const boostPill = document.getElementById('wt-snake-boost-pill');
+        const overlay = document.getElementById('wt-game-overlay');
+        const ovTitle = document.getElementById('wt-game-ov-title');
+        const ovSub = document.getElementById('wt-game-ov-sub');
+        const startBtn = document.getElementById('wt-game-start-btn');
+        const pauseBtn = document.getElementById('wt-game-pause');
+
+        const CELL = 24;
+        const COLS = Math.floor(canvas.width / CELL); // 22
+        const ROWS = Math.floor(canvas.height / CELL); // 16
+
+        let snake = [];
+        let dir = { x: 1, y: 0 };
+        let dirQueue = [];
+        let heldDir = null; // { x, y } while holding arrow/WASD
+        let boosting = false;
+        let food = { x: 15, y: 8 };
+        let bonus = null; // { x, y, expiresAt }
+        let score = 0;
+        let running = false;
+        let paused = false;
+        let gameOver = false;
+        let tickTimer = null;
+
+        const spawnFreeCell = (avoid) => {
+            for (let tries = 0; tries < 200; tries++) {
+                const x = Math.floor(Math.random() * COLS);
+                const y = Math.floor(Math.random() * ROWS);
+                const hitSnake = snake.some((s) => s.x === x && s.y === y);
+                const hitAvoid = avoid && avoid.x === x && avoid.y === y;
+                if (!hitSnake && !hitAvoid) return { x, y };
+            }
+            return { x: 0, y: 0 };
+        };
+
+        const getTickMs = () => {
+            const baseMap = { slow: 235, normal: 165, fast: 112 };
+            const minMap = { slow: 140, normal: 95, fast: 68 };
+            const base = baseMap[_snakeSpeedLevel] || 165;
+            const floor = minMap[_snakeSpeedLevel] || 95;
+            const ramped = Math.max(floor, base - Math.floor(score / 80) * 3);
+            const isBoostNow = Boolean(heldDir && heldDir.x === dir.x && heldDir.y === dir.y);
+            boosting = isBoostNow;
+            if (boostPill) boostPill.classList.toggle('hidden-el', !isBoostNow || !running || paused || gameOver);
+            return isBoostNow ? Math.max(52, Math.round(ramped * 0.54)) : ramped;
+        };
+
+        const draw = () => {
+            // Board checkerboard background
+            for (let y = 0; y < ROWS; y++) {
+                for (let x = 0; x < COLS; x++) {
+                    ctx.fillStyle = (x + y) % 2 === 0 ? '#121826' : '#161e2f';
+                    ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+                }
+            }
+
+            // Regular red apple
+            const fx = food.x * CELL + CELL / 2;
+            const fy = food.y * CELL + CELL / 2;
+            ctx.fillStyle = '#ef4444';
+            ctx.beginPath();
+            ctx.arc(fx, fy, CELL * 0.36, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#4ade80';
+            ctx.fillRect(fx - 1, fy - CELL * 0.44, 3, 5);
+
+            // Golden bonus fruit
+            if (bonus) {
+                const remain = Math.max(0, (bonus.expiresAt - Date.now()) / 6000);
+                const bx = bonus.x * CELL + CELL / 2;
+                const by = bonus.y * CELL + CELL / 2;
+                ctx.fillStyle = '#facc15';
+                ctx.beginPath();
+                ctx.arc(bx, by, CELL * 0.4, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = '#fde047';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(bx, by, CELL * 0.48, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * remain);
+                ctx.stroke();
+            }
+
+            // Snake segments
+            snake.forEach((seg, i) => {
+                const isHead = i === 0;
+                const pad = isHead ? 1.5 : 2.5;
+                const ratio = 1 - (i / Math.max(12, snake.length)) * 0.45;
+                ctx.fillStyle = isHead ? '#34d399' : `rgba(16, 185, 129, ${ratio.toFixed(2)})`;
+                const rx = seg.x * CELL + pad;
+                const ry = seg.y * CELL + pad;
+                const rw = CELL - pad * 2;
+                ctx.beginPath();
+                ctx.roundRect ? ctx.roundRect(rx, ry, rw, rw, isHead ? 6 : 5) : ctx.fillRect(rx, ry, rw, rw);
+                ctx.fill();
+
+                if (isHead) {
+                    // Cute eyes facing direction
+                    ctx.fillStyle = '#0f172a';
+                    const cx = seg.x * CELL + CELL / 2;
+                    const cy = seg.y * CELL + CELL / 2;
+                    const ex1 = cx + dir.x * 4 - dir.y * 4;
+                    const ey1 = cy + dir.y * 4 + dir.x * 4;
+                    const ex2 = cx + dir.x * 4 + dir.y * 4;
+                    const ey2 = cy + dir.y * 4 - dir.x * 4;
+                    ctx.beginPath();
+                    ctx.arc(ex1, ey1, 2.2, 0, Math.PI * 2);
+                    ctx.arc(ex2, ey2, 2.2, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            });
+        };
+
+        const scheduleNextTick = () => {
+            if (tickTimer) clearTimeout(tickTimer);
+            if (!running || paused || gameOver) return;
+            tickTimer = setTimeout(step, getTickMs());
+        };
+
+        const handleGameOver = async () => {
+            running = false;
+            gameOver = true;
+            if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+            playGameSfx('gameover');
+            const res = await submitMyGameResult('snake', score);
+            if (bestEl) bestEl.textContent = res.best.toLocaleString('en-US');
+            if (ovTitle) ovTitle.textContent = res.isNewBest ? `🎉 Kỷ lục mới: ${score} điểm!` : `💀 Hết lượt — ${score} điểm`;
+            if (ovSub) ovSub.innerHTML = res.isNewBest
+                ? 'Đã lưu kỷ lục mới của bạn lên Bảng xếp hạng Team!'
+                : `Kỷ lục của bạn: <b>${res.best}</b> điểm. Nhấn <b>Space</b> hoặc bấm nút để chơi lại.`;
+            if (startBtn) startBtn.textContent = '🔄 Chơi lại';
+            overlay?.classList.remove('hidden-el');
+            if (res.isNewBest) renderGameLeaderboardBox('snake', true);
+        };
+
+        const step = () => {
+            if (!running || paused || gameOver) return;
+            if (dirQueue.length) {
+                dir = dirQueue.shift();
+            }
+            const head = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
+
+            // Wall or self collision
+            if (head.x < 0 || head.x >= COLS || head.y < 0 || head.y >= ROWS ||
+                snake.some((s) => s.x === head.x && s.y === head.y)) {
+                handleGameOver();
+                return;
+            }
+
+            snake.unshift(head);
+
+            if (bonus && Date.now() > bonus.expiresAt) bonus = null;
+
+            if (head.x === food.x && head.y === food.y) {
+                score += 10;
+                if (scoreEl) scoreEl.textContent = String(score);
+                playGameSfx('eat');
+                food = spawnFreeCell(bonus);
+                if (!bonus && score > 0 && score % 50 === 0) {
+                    const bPos = spawnFreeCell(food);
+                    bonus = { x: bPos.x, y: bPos.y, expiresAt: Date.now() + 6000 };
+                }
+            } else if (bonus && head.x === bonus.x && head.y === bonus.y) {
+                score += 30;
+                if (scoreEl) scoreEl.textContent = String(score);
+                playGameSfx('gold');
+                bonus = null;
+            } else {
+                snake.pop();
+            }
+
+            draw();
+            scheduleNextTick();
+        };
+
+        const startNew = () => {
+            snake = [
+                { x: 7, y: 8 },
+                { x: 6, y: 8 },
+                { x: 5, y: 8 }
+            ];
+            dir = { x: 1, y: 0 };
+            dirQueue = [];
+            food = spawnFreeCell(null);
+            bonus = null;
+            score = 0;
+            running = true;
+            paused = false;
+            gameOver = false;
+            if (scoreEl) scoreEl.textContent = '0';
+            if (pauseBtn) pauseBtn.textContent = '⏸ Tạm dừng';
+            overlay?.classList.add('hidden-el');
+            draw();
+            scheduleNextTick();
+        };
+
+        const queueDir = (nx, ny) => {
+            const last = dirQueue.length ? dirQueue[dirQueue.length - 1] : dir;
+            if (last.x + nx === 0 && last.y + ny === 0) return; // Prevent 180° reverse
+            if (last.x === nx && last.y === ny) return;
+            if (dirQueue.length < 2) dirQueue.push({ x: nx, y: ny });
+        };
+
+        const togglePause = () => {
+            if (!running || gameOver) return;
+            paused = !paused;
+            if (pauseBtn) pauseBtn.textContent = paused ? '▶ Tiếp tục' : '⏸ Tạm dừng';
+            if (paused) {
+                if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+                if (ovTitle) ovTitle.textContent = '⏸ Đang tạm dừng';
+                if (ovSub) ovSub.textContent = 'Nhấn Space hoặc bấm Tiếp tục để chơi tiếp.';
+                if (startBtn) startBtn.textContent = '▶ Tiếp tục';
+                overlay?.classList.remove('hidden-el');
+            } else {
+                overlay?.classList.add('hidden-el');
+                scheduleNextTick();
+            }
+        };
+
+        const keyToDir = (k) => {
+            if (k === 'ArrowUp' || k === 'w' || k === 'W') return { x: 0, y: -1 };
+            if (k === 'ArrowDown' || k === 's' || k === 'S') return { x: 0, y: 1 };
+            if (k === 'ArrowLeft' || k === 'a' || k === 'A') return { x: -1, y: 0 };
+            if (k === 'ArrowRight' || k === 'd' || k === 'D') return { x: 1, y: 0 };
+            return null;
+        };
+
+        const onKeyDown = (e) => {
+            if (document.getElementById('wt-modal-backdrop')) return;
+            const tag = (e.target?.tagName || '').toLowerCase();
+            if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+            const k = e.key;
+            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(k)) {
+                e.preventDefault();
+            }
+            if (k === ' ') {
+                if (!running || gameOver) startNew();
+                else togglePause();
+                return;
+            }
+            const nd = keyToDir(k);
+            if (!nd) return;
+            if (!running && !gameOver) {
+                startNew();
+            }
+            const wasSameHeld = heldDir && heldDir.x === nd.x && heldDir.y === nd.y;
+            heldDir = nd;
+            if (!e.repeat) {
+                queueDir(nd.x, nd.y);
+            }
+            // If player starts holding the current moving direction, kick into boost immediately
+            if (running && !paused && !gameOver && nd.x === dir.x && nd.y === dir.y && !wasSameHeld) {
+                scheduleNextTick();
+            }
+        };
+
+        const onKeyUp = (e) => {
+            const nd = keyToDir(e.key);
+            if (nd && heldDir && heldDir.x === nd.x && heldDir.y === nd.y) {
+                heldDir = null;
+                if (boostPill) boostPill.classList.add('hidden-el');
+            }
+        };
+
+        document.addEventListener('keydown', onKeyDown);
+        document.addEventListener('keyup', onKeyUp);
+        startBtn?.addEventListener('click', () => {
+            if (paused && running) togglePause();
+            else startNew();
+        });
+        document.getElementById('wt-game-restart')?.addEventListener('click', startNew);
+        pauseBtn?.addEventListener('click', togglePause);
+        el.querySelectorAll('[data-snake-speed]').forEach((b) => {
+            b.addEventListener('click', () => {
+                _snakeSpeedLevel = b.getAttribute('data-snake-speed') || 'normal';
+                el.querySelectorAll('[data-snake-speed]').forEach((x) => x.classList.toggle('active', x === b));
+                if (running && !paused && !gameOver) scheduleNextTick();
+            });
+        });
+        el.querySelectorAll('[data-snake-dir]').forEach((b) => {
+            const getBtnDir = () => {
+                const d = b.getAttribute('data-snake-dir');
+                if (d === 'up') return { x: 0, y: -1 };
+                if (d === 'down') return { x: 0, y: 1 };
+                if (d === 'left') return { x: -1, y: 0 };
+                return { x: 1, y: 0 };
+            };
+            b.addEventListener('pointerdown', () => {
+                if (!running || gameOver) startNew();
+                const nd = getBtnDir();
+                heldDir = nd;
+                queueDir(nd.x, nd.y);
+            });
+            const clearHeld = () => {
+                heldDir = null;
+                if (boostPill) boostPill.classList.add('hidden-el');
+            };
+            b.addEventListener('pointerup', clearHeld);
+            b.addEventListener('pointerleave', clearHeld);
+        });
+
+        // Initial idle board preview
+        snake = [{ x: 7, y: 8 }, { x: 6, y: 8 }, { x: 5, y: 8 }];
+        food = { x: 15, y: 8 };
+        draw();
+
+        _activeGameCleanup = () => {
+            if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+            document.removeEventListener('keydown', onKeyDown);
+            document.removeEventListener('keyup', onKeyUp);
+            if (onFsChange) document.removeEventListener('fullscreenchange', onFsChange);
+        };
+    }
+
+    function mountDinoGame(onFsChange) {
+        const canvas = document.getElementById('wt-game-canvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const scoreEl = document.getElementById('wt-game-score');
+        const bestEl = document.getElementById('wt-game-best');
+        const overlay = document.getElementById('wt-game-overlay');
+        const ovTitle = document.getElementById('wt-game-ov-title');
+        const ovSub = document.getElementById('wt-game-ov-sub');
+        const startBtn = document.getElementById('wt-game-start-btn');
+
+        const W = canvas.width;  // 640
+        const H = canvas.height; // 240
+        const GROUND_Y = H - 38;
+        const GRAVITY = 0.56;
+        const JUMP_VEL = -11.6;
+
+        let dino = { x: 62, y: GROUND_Y - 44, w: 36, h: 44, vy: 0, ducking: false, onGround: true };
+        let obstacles = [];
+        let clouds = [
+            { x: 140, y: 42, w: 46 },
+            { x: 380, y: 66, w: 58 },
+            { x: 560, y: 36, w: 40 }
+        ];
+        let groundOffset = 0;
+        let speed = 5.0;
+        let dist = 0;
+        let score = 0;
+        let lastMilestone = 0;
+        let spawnTimer = 55;
+        let frame = 0;
+        let lastTs = 0;
+        let running = false;
+        let gameOver = false;
+        let rafId = null;
+
+        const drawDino = () => {
+            const x = Math.round(dino.x);
+            const y = Math.round(dino.y);
+            ctx.fillStyle = '#38bdf8';
+            if (dino.ducking && dino.onGround) {
+                // Ducking wide pose (48x26)
+                ctx.fillRect(x, y + 6, 36, 14);
+                ctx.fillRect(x + 30, y + 2, 18, 12); // head forward
+                ctx.fillStyle = '#0f172a';
+                ctx.fillRect(x + 41, y + 5, 3, 3); // eye
+                ctx.fillStyle = '#38bdf8';
+                const legA = Math.floor(frame / 6) % 2 === 0;
+                ctx.fillRect(x + 8, y + 20, 6, legA ? 6 : 3);
+                ctx.fillRect(x + 22, y + 20, 6, legA ? 3 : 6);
+            } else {
+                // Standing / running T-Rex (36x44)
+                ctx.fillRect(x + 14, y, 22, 16); // head
+                ctx.fillStyle = '#0f172a';
+                ctx.fillRect(x + 27, y + 4, 3, 3); // eye
+                ctx.fillStyle = '#38bdf8';
+                ctx.fillRect(x + 6, y + 14, 22, 18); // body
+                ctx.fillRect(x, y + 18, 8, 10); // tail
+                ctx.fillRect(x + 26, y + 19, 8, 4); // arm
+                const legA = !dino.onGround ? true : (Math.floor(frame / 6) % 2 === 0);
+                ctx.fillRect(x + 10, y + 32, 6, legA ? 12 : 7);
+                ctx.fillRect(x + 20, y + 32, 6, legA ? 7 : 12);
+            }
+        };
+
+        const drawObstacle = (ob) => {
+            if (ob.kind === 'bird') {
+                const flap = Math.floor(frame / 9) % 2 === 0;
+                ctx.fillStyle = '#f472b6';
+                ctx.fillRect(ob.x + 6, ob.y + 8, 22, 10); // body
+                ctx.fillRect(ob.x, ob.y + 10, 8, 5); // beak
+                ctx.fillRect(ob.x + 12, flap ? ob.y : ob.y + 16, 10, 8); // wing
+                return;
+            }
+            // Cactus cluster
+            ctx.fillStyle = '#22c55e';
+            const drawSingle = (cx, cw, ch) => {
+                const cy = GROUND_Y - ch;
+                ctx.fillRect(cx + cw * 0.32, cy, cw * 0.36, ch);
+                ctx.fillRect(cx, cy + ch * 0.28, cw * 0.32, 5);
+                ctx.fillRect(cx, cy + ch * 0.14, 5, ch * 0.22);
+                ctx.fillRect(cx + cw * 0.68, cy + ch * 0.38, cw * 0.32, 5);
+                ctx.fillRect(cx + cw - 5, cy + ch * 0.22, 5, ch * 0.22);
+            };
+            if (ob.kind === 'double') {
+                drawSingle(ob.x, 18, ob.h);
+                drawSingle(ob.x + 20, 18, Math.round(ob.h * 0.8));
+            } else {
+                drawSingle(ob.x, ob.w, ob.h);
+            }
+        };
+
+        const draw = () => {
+            // Subtle night shift every 500 pts
+            const isNight = Math.floor(score / 500) % 2 === 1;
+            ctx.fillStyle = isNight ? '#0b1020' : '#121826';
+            ctx.fillRect(0, 0, W, H);
+
+            // Clouds
+            ctx.fillStyle = isNight ? 'rgba(148,163,184,0.14)' : 'rgba(148,163,184,0.22)';
+            clouds.forEach((c) => {
+                ctx.beginPath();
+                ctx.roundRect ? ctx.roundRect(c.x, c.y, c.w, 12, 6) : ctx.fillRect(c.x, c.y, c.w, 12);
+                ctx.fill();
+            });
+
+            // Ground line & pebbles
+            ctx.strokeStyle = '#334155';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(0, GROUND_Y);
+            ctx.lineTo(W, GROUND_Y);
+            ctx.stroke();
+
+            ctx.fillStyle = '#475569';
+            for (let gx = -Math.floor(groundOffset % 36); gx < W; gx += 36) {
+                ctx.fillRect(gx, GROUND_Y + 8, 12, 2);
+                ctx.fillRect(gx + 18, GROUND_Y + 15, 6, 2);
+            }
+
+            obstacles.forEach(drawObstacle);
+            drawDino();
+        };
+
+        const handleGameOver = async () => {
+            running = false;
+            gameOver = true;
+            if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+            playGameSfx('gameover');
+            const res = await submitMyGameResult('dino', score);
+            if (bestEl) bestEl.textContent = res.best.toLocaleString('en-US');
+            if (ovTitle) ovTitle.textContent = res.isNewBest ? `🎉 Kỷ lục mới: ${score} điểm!` : `💥 Đụng chướng ngại vật — ${score} điểm`;
+            if (ovSub) ovSub.innerHTML = res.isNewBest
+                ? 'Đã lưu kỷ lục mới của bạn lên Bảng xếp hạng Team!'
+                : `Kỷ lục của bạn: <b>${res.best}</b> điểm. Nhấn <b>Space</b> hoặc bấm để chạy lại!`;
+            if (startBtn) startBtn.textContent = '🔄 Chạy lại';
+            overlay?.classList.remove('hidden-el');
+            if (res.isNewBest) renderGameLeaderboardBox('dino', true);
+        };
+
+        const loop = (ts) => {
+            if (!running || gameOver) return;
+            // Normalize physics to 60 FPS so 120Hz/144Hz/240Hz monitors play at the exact same speed
+            const dt = lastTs ? Math.min(2.2, Math.max(0.25, (ts - lastTs) / (1000 / 60))) : 1;
+            lastTs = ts;
+
+            frame += dt;
+            speed = Math.min(10.2, 5.0 + score * 0.0028);
+            dist += speed * 0.16 * dt;
+            score = Math.floor(dist);
+            if (scoreEl) scoreEl.textContent = String(score);
+
+            if (score >= lastMilestone + 100 && score > 0) {
+                lastMilestone = Math.floor(score / 100) * 100;
+                playGameSfx('milestone');
+            }
+
+            groundOffset += speed * dt;
+            clouds.forEach((c) => {
+                c.x -= speed * 0.22 * dt;
+                if (c.x + c.w < 0) {
+                    c.x = W + 20 + Math.random() * 80;
+                    c.y = 26 + Math.random() * 55;
+                }
+            });
+
+            // Dino physics
+            const targetH = (dino.ducking && dino.onGround) ? 26 : 44;
+            const targetW = (dino.ducking && dino.onGround) ? 48 : 36;
+            dino.w = targetW;
+            dino.h = targetH;
+
+            if (!dino.onGround) {
+                dino.vy += (dino.ducking ? GRAVITY * 2.1 : GRAVITY) * dt;
+                dino.y += dino.vy * dt;
+                if (dino.y >= GROUND_Y - dino.h) {
+                    dino.y = GROUND_Y - dino.h;
+                    dino.vy = 0;
+                    dino.onGround = true;
+                }
+            } else {
+                dino.y = GROUND_Y - dino.h;
+            }
+
+            // Spawn obstacles (including high / mid / low flying birds starting from 60 pts!)
+            spawnTimer -= dt;
+            if (spawnTimer <= 0) {
+                const canBird = score >= 60 && Math.random() < 0.36;
+                if (canBird) {
+                    const roll = Math.random();
+                    // high (safe to run under, hits if jumping), mid (must duck ↓!), low (jump over!)
+                    const birdY = roll < 0.45
+                        ? (GROUND_Y - 52) // mid-air: hits standing dino (44px), ducking (26px) clears safely!
+                        : (roll < 0.78
+                            ? (GROUND_Y - 82) // high sky: fly overhead, punishes careless jumping!
+                            : (GROUND_Y - 26)); // low skim: jump over!
+                    obstacles.push({
+                        kind: 'bird',
+                        x: W + 20,
+                        y: birdY,
+                        w: 32,
+                        h: 22
+                    });
+                } else {
+                    const isDouble = score >= 80 && Math.random() < 0.35;
+                    const h = isDouble ? 36 : (28 + Math.floor(Math.random() * 18));
+                    obstacles.push({
+                        kind: isDouble ? 'double' : 'cactus',
+                        x: W + 20,
+                        y: GROUND_Y - h,
+                        w: isDouble ? 38 : 20,
+                        h
+                    });
+                }
+                const minGap = Math.max(44, Math.floor(92 - speed * 3.5));
+                spawnTimer = minGap + Math.floor(Math.random() * 44);
+            }
+
+            // Move & collide (forgiving hitbox padding 5px)
+            const pad = 5;
+            for (let i = obstacles.length - 1; i >= 0; i--) {
+                const ob = obstacles[i];
+                ob.x -= speed * dt;
+                if (ob.x + ob.w < -10) {
+                    obstacles.splice(i, 1);
+                    continue;
+                }
+                const hit =
+                    dino.x + pad < ob.x + ob.w - pad &&
+                    dino.x + dino.w - pad > ob.x + pad &&
+                    dino.y + pad < ob.y + ob.h - pad &&
+                    dino.y + dino.h - pad > ob.y + pad;
+                if (hit) {
+                    draw();
+                    handleGameOver();
+                    return;
+                }
+            }
+
+            draw();
+            rafId = requestAnimationFrame(loop);
+        };
+
+        const jump = () => {
+            if (!running || gameOver) {
+                startNew();
+                return;
+            }
+            if (dino.onGround) {
+                dino.vy = JUMP_VEL;
+                dino.onGround = false;
+                dino.ducking = false;
+                playGameSfx('jump');
+            }
+        };
+
+        const startNew = () => {
+            dino = { x: 62, y: GROUND_Y - 44, w: 36, h: 44, vy: 0, ducking: false, onGround: true };
+            obstacles = [];
+            speed = 5.0;
+            dist = 0;
+            score = 0;
+            lastMilestone = 0;
+            spawnTimer = 50;
+            frame = 0;
+            lastTs = 0;
+            running = true;
+            gameOver = false;
+            if (scoreEl) scoreEl.textContent = '0';
+            overlay?.classList.add('hidden-el');
+            if (rafId) cancelAnimationFrame(rafId);
+            rafId = requestAnimationFrame(loop);
+        };
+
+        const onKeyDown = (e) => {
+            if (document.getElementById('wt-modal-backdrop')) return;
+            const tag = (e.target?.tagName || '').toLowerCase();
+            if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+            if ([' ', 'ArrowUp', 'ArrowDown', 'w', 'W', 's', 'S'].includes(e.key)) {
+                e.preventDefault();
+            }
+            if (e.key === ' ' || e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+                jump();
+            } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
+                dino.ducking = true;
+            }
+        };
+
+        const onKeyUp = (e) => {
+            if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
+                dino.ducking = false;
+            }
+        };
+
+        const onPointerDown = () => jump();
+
+        document.addEventListener('keydown', onKeyDown);
+        document.addEventListener('keyup', onKeyUp);
+        canvas.addEventListener('pointerdown', onPointerDown);
+        startBtn?.addEventListener('click', startNew);
+        document.getElementById('wt-game-restart')?.addEventListener('click', startNew);
+
+        draw();
+
+        _activeGameCleanup = () => {
+            if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+            document.removeEventListener('keydown', onKeyDown);
+            document.removeEventListener('keyup', onKeyUp);
+            canvas.removeEventListener('pointerdown', onPointerDown);
+            if (onFsChange) document.removeEventListener('fullscreenchange', onFsChange);
+        };
+    }
+
+    // ========================================================================
+    // VIEW 7C: GÓP Ý CHO WEBSITE (USER & MANAGER -> ADMIN, BASE64 IMAGES)
+    // ========================================================================
+
+    async function reloadFeedbacks(silent = false) {
+        if (!global.WebToolAPI?.listFeedbacks) return;
+        try {
+            const res = await global.WebToolAPI.listFeedbacks();
+            state.feedbacksMissingTable = Boolean(res?.missingTable);
+            state.feedbacks = Array.isArray(res?.items) ? res.items : [];
+            updateBadges();
+            if (state.activeView === 'feedback') renderActiveView();
+        } catch (err) {
+            if (!silent) toast(err.message || 'Không thể tải danh sách góp ý.', 'error');
+        }
+    }
+
+    function renderFeedbackView(el) {
+        if (!Array.isArray(state.feedbacks)) state.feedbacks = [];
+        if (!Array.isArray(state.feedbackDraftImages)) state.feedbackDraftImages = [];
+        const filter = state.feedbackFilter || 'all';
+        const admin = isAdmin();
+        const myEmail = String(state.user?.email || '').trim().toLowerCase();
+
+        const CAT_MAP = {
+            feature: { label: '✨ Đề xuất tính năng', color: '#6366f1' },
+            bug: { label: '🐛 Báo lỗi', color: '#ef4444' },
+            ui: { label: '🎨 Giao diện', color: '#ec4899' },
+            other: { label: '💬 Khác', color: '#64748b' }
+        };
+        const STATUS_MAP = {
+            new: { label: '🆕 Mới gửi', cls: 'st-new' },
+            reviewing: { label: '👀 Đang xem', cls: 'st-reviewing' },
+            planned: { label: '🗓 Lên kế hoạch', cls: 'st-planned' },
+            done: { label: '✅ Đã cập nhật', cls: 'st-done' },
+            declined: { label: '❌ Không phù hợp', cls: 'st-declined' }
+        };
+
+        const counts = {
+            all: state.feedbacks.length,
+            new: state.feedbacks.filter((f) => f.status === 'new').length,
+            reviewing: state.feedbacks.filter((f) => f.status === 'reviewing').length,
+            planned: state.feedbacks.filter((f) => f.status === 'planned').length,
+            done: state.feedbacks.filter((f) => f.status === 'done').length
+        };
+
+        const filtered = state.feedbacks.filter((f) => filter === 'all' || f.status === filter);
+
+        el.innerHTML = `
+            <div class="wt-stack-md">
+                ${state.feedbacksMissingTable ? `
+                    <div class="wt-card" style="border-color:var(--wt-warning);background:color-mix(in srgb, var(--wt-warning) 10%, var(--wt-bg-elevated));padding:13px 16px;font-size:13px;">
+                        <b>⚠️ Chưa khởi tạo bảng <code>wt3_feedbacks</code> trên Supabase:</b>
+                        ${admin
+                            ? `Hãy mở <b>Supabase → SQL Editor</b>, chạy 1 lần file <code>supabase-setup-feedbacks.sql</code> có sẵn trong thư mục dự án rồi bấm <b>Làm mới</b>.`
+                            : `Vui lòng báo Admin chạy file <code>supabase-setup-feedbacks.sql</code> trên Supabase để kích hoạt tính năng Góp ý.`}
+                    </div>
+                ` : ''}
+
+                <div class="wt-fb-grid">
+                    <!-- Left: Submit Feedback Form -->
+                    <section class="wt-card wt-stack-md" style="padding:16px 18px;">
+                        <div>
+                            <h3 class="wt-card-title" style="margin-bottom:3px;">💡 Gửi góp ý cho Admin</h3>
+                            <div style="font-size:12px;color:var(--wt-text-muted);">
+                                Đề xuất tính năng mới, báo lỗi hoặc cải thiện giao diện để Admin nâng cấp WebTool 4.0.
+                            </div>
+                        </div>
+
+                        <form id="wt-fb-form" class="wt-stack-md">
+                            <div>
+                                <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Phân loại</label>
+                                <select id="fb-f-cat" class="wt-select" ${isViewingAs() ? 'disabled' : ''}>
+                                    <option value="feature" ${(state.feedbackDraftCategory || 'feature') === 'feature' ? 'selected' : ''}>✨ Đề xuất tính năng mới</option>
+                                    <option value="bug" ${state.feedbackDraftCategory === 'bug' ? 'selected' : ''}>🐛 Báo lỗi / sự cố</option>
+                                    <option value="ui" ${state.feedbackDraftCategory === 'ui' ? 'selected' : ''}>🎨 Cải thiện giao diện</option>
+                                    <option value="other" ${state.feedbackDraftCategory === 'other' ? 'selected' : ''}>💬 Góp ý khác</option>
+                                </select>
+                            </div>
+
+                            <div>
+                                <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Tiêu đề *</label>
+                                <input id="fb-f-title" class="wt-input" type="text" maxlength="140" placeholder="VD: Thêm nút xuất Excel ở Lịch trực..." value="${esc(state.feedbackDraftTitle || '')}" required ${isViewingAs() ? 'disabled' : ''}>
+                            </div>
+
+                            <div>
+                                <label style="display:block;font-size:12px;font-weight:700;margin-bottom:4px;">Nội dung chi tiết * <span style="font-weight:500;color:var(--wt-text-muted);">(hỗ trợ Ctrl + V dán ảnh trực tiếp)</span></label>
+                                <textarea id="fb-f-content" class="wt-textarea" style="min-height:110px;" maxlength="2000" placeholder="Mô tả chi tiết ý tưởng hoặc lỗi bạn gặp phải — có thể nhấn Ctrl+V để dán thẳng ảnh chụp màn hình..." required ${isViewingAs() ? 'disabled' : ''}>${esc(state.feedbackDraftContent || '')}</textarea>
+                            </div>
+
+                            <div>
+                                <div class="wt-row-between" style="gap:8px;margin-bottom:6px;">
+                                    <span style="font-size:12px;font-weight:700;">🖼️ Hình ảnh đính kèm (${state.feedbackDraftImages.length}/4 — mã Base64)</span>
+                                    <label class="wt-btn wt-btn-sm" style="cursor:pointer;${isViewingAs() || state.feedbackDraftImages.length >= 4 ? 'opacity:0.5;pointer-events:none;' : ''}">
+                                        ➕ Chọn ảnh
+                                        <input id="fb-f-img-file" type="file" accept="image/*" multiple style="display:none;" ${isViewingAs() ? 'disabled' : ''}>
+                                    </label>
+                                </div>
+                                ${state.feedbackDraftImages.length ? `
+                                    <div class="wt-note-images">
+                                        ${state.feedbackDraftImages.map((src, idx) => `
+                                            <div class="wt-note-img-thumb" data-fb-draft-view="${idx}" title="Bấm để xem ảnh lớn">
+                                                <img src="${src}" alt="Ảnh góp ý #${idx + 1}">
+                                                <button type="button" class="wt-note-img-del" data-fb-draft-del="${idx}" title="Xóa ảnh">✕</button>
+                                            </div>
+                                        `).join('')}
+                                    </div>
+                                ` : `<div style="font-size:11.5px;color:var(--wt-text-muted);padding:8px 10px;border-radius:8px;border:1px dashed var(--wt-border);text-align:center;">Chưa có ảnh — bấm <b>➕ Chọn ảnh</b> hoặc dán <b>Ctrl + V</b> vào ô nội dung.</div>`}
+                            </div>
+
+                            <button type="submit" id="fb-f-submit" class="wt-btn wt-btn-primary" ${isViewingAs() ? 'disabled' : ''}>🚀 Gửi góp ý cho Admin</button>
+                        </form>
+                    </section>
+
+                    <!-- Right: Feedback List -->
+                    <section class="wt-card wt-stack-md" style="padding:16px 18px;">
+                        <div class="wt-row-between" style="flex-wrap:wrap;gap:8px;">
+                            <div>
+                                <h3 class="wt-card-title" style="margin-bottom:2px;">
+                                    ${admin ? `📥 Hộp thư góp ý từ Team (${state.feedbacks.length})` : `📋 Góp ý của bạn (${state.feedbacks.length})`}
+                                </h3>
+                                <div style="font-size:11.5px;color:var(--wt-text-muted);">
+                                    ${admin ? 'Admin có thể xem toàn bộ góp ý, cập nhật trạng thái và phản hồi trực tiếp.' : 'Theo dõi trạng thái xử lý và phản hồi từ Admin cho các góp ý bạn đã gửi.'}
+                                </div>
+                            </div>
+                            <button type="button" id="fb-refresh-btn" class="wt-btn wt-btn-sm">🔄 Làm mới</button>
+                        </div>
+
+                        <div class="wt-subtabs" style="flex-wrap:wrap;">
+                            <button type="button" class="wt-subtab-btn ${filter === 'all' ? 'active' : ''}" data-fb-filter="all">Tất cả (${counts.all})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'new' ? 'active' : ''}" data-fb-filter="new">🆕 Mới (${counts.new})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'reviewing' ? 'active' : ''}" data-fb-filter="reviewing">👀 Đang xem (${counts.reviewing})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'planned' ? 'active' : ''}" data-fb-filter="planned">🗓 Kế hoạch (${counts.planned})</button>
+                            <button type="button" class="wt-subtab-btn ${filter === 'done' ? 'active' : ''}" data-fb-filter="done">✅ Đã xong (${counts.done})</button>
+                        </div>
+
+                        ${filtered.length === 0
+                            ? `<div style="text-align:center;padding:38px 16px;color:var(--wt-text-muted);font-size:13px;">
+                                    <div style="font-size:30px;margin-bottom:6px;">💡</div>
+                                    Chưa có góp ý nào trong mục này.
+                               </div>`
+                            : `<div class="wt-fb-list">
+                                ${filtered.map((fb) => {
+                                    const cat = CAT_MAP[fb.category] || CAT_MAP.other;
+                                    const st = STATUS_MAP[fb.status] || STATUS_MAP.new;
+                                    const canDelete = !isViewingAs() && (admin || (fb.user_email === myEmail && fb.status === 'new'));
+                                    return `
+                                        <article class="wt-fb-item" data-fb-id="${esc(fb.id)}">
+                                            <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;">
+                                                <div class="wt-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+                                                    <span class="wt-fb-cat" style="--fb-cat-color:${cat.color};">${cat.label}</span>
+                                                    <span class="wt-fb-status ${st.cls}">${st.label}</span>
+                                                </div>
+                                                <div class="wt-row" style="gap:6px;align-items:center;">
+                                                    <span style="font-size:11px;color:var(--wt-text-muted);">${esc(formatDateTimeVN(fb.created_at))}</span>
+                                                    ${canDelete ? `<button type="button" class="wt-btn wt-btn-danger wt-btn-sm" style="padding:2px 7px;font-size:11px;" data-fb-del="${esc(fb.id)}" title="Xóa góp ý">🗑</button>` : ''}
+                                                </div>
+                                            </div>
+
+                                            <div class="wt-fb-title">${esc(fb.title)}</div>
+                                            <div class="wt-fb-author">
+                                                👤 <b>${esc(fb.user_name)}</b>
+                                                <span class="wt-role-badge role-${esc(fb.user_role)}" style="font-size:9.5px;padding:1px 6px;">${esc(fb.user_role)}</span>
+                                            </div>
+                                            <div class="wt-fb-content">${esc(fb.content)}</div>
+
+                                            ${fb.images && fb.images.length ? `
+                                                <div class="wt-note-images" style="margin-top:4px;">
+                                                    ${fb.images.map((imgSrc, iIdx) => `
+                                                        <div class="wt-note-img-thumb" data-fb-item-img="${esc(fb.id)}:${iIdx}" title="Bấm để phóng to ảnh">
+                                                            <img src="${imgSrc}" alt="Ảnh góp ý">
+                                                        </div>
+                                                    `).join('')}
+                                                </div>
+                                            ` : ''}
+
+                                            ${fb.admin_reply && !admin ? `
+                                                <div class="wt-fb-reply-box">
+                                                    <div style="font-size:11.5px;font-weight:800;color:var(--wt-accent);margin-bottom:3px;">💬 Phản hồi từ Admin (${esc(fb.replied_by || 'Admin')}):</div>
+                                                    <div style="font-size:12.5px;white-space:pre-wrap;user-select:text;">${esc(fb.admin_reply)}</div>
+                                                </div>
+                                            ` : ''}
+
+                                            ${admin && !isViewingAs() ? `
+                                                <div class="wt-fb-admin-bar">
+                                                    <div class="wt-row" style="gap:6px;flex-wrap:wrap;width:100%;">
+                                                        <select class="wt-select" style="width:auto;padding:4px 8px;font-size:12px;" data-fb-status-sel="${esc(fb.id)}">
+                                                            <option value="new" ${fb.status === 'new' ? 'selected' : ''}>🆕 Mới gửi</option>
+                                                            <option value="reviewing" ${fb.status === 'reviewing' ? 'selected' : ''}>👀 Đang xem</option>
+                                                            <option value="planned" ${fb.status === 'planned' ? 'selected' : ''}>🗓 Lên kế hoạch</option>
+                                                            <option value="done" ${fb.status === 'done' ? 'selected' : ''}>✅ Đã cập nhật</option>
+                                                            <option value="declined" ${fb.status === 'declined' ? 'selected' : ''}>❌ Không phù hợp</option>
+                                                        </select>
+                                                        <input type="text" class="wt-input" style="flex:1;min-width:160px;padding:5px 9px;font-size:12px;" data-fb-reply-inp="${esc(fb.id)}" placeholder="Viết phản hồi cho thành viên..." value="${esc(fb.admin_reply || '')}">
+                                                        <button type="button" class="wt-btn wt-btn-primary wt-btn-sm" data-fb-admin-save="${esc(fb.id)}">💾 Lưu</button>
+                                                    </div>
+                                                </div>
+                                            ` : ''}
+                                        </article>
+                                    `;
+                                }).join('')}
+                            </div>`}
+                    </section>
+                </div>
+            </div>
+        `;
+
+        // Sync draft inputs while typing so adding images never wipes text
+        const catEl = document.getElementById('fb-f-cat');
+        const titleEl = document.getElementById('fb-f-title');
+        const contentEl = document.getElementById('fb-f-content');
+        catEl?.addEventListener('change', () => { state.feedbackDraftCategory = catEl.value; });
+        titleEl?.addEventListener('input', () => { state.feedbackDraftTitle = titleEl.value; });
+        contentEl?.addEventListener('input', () => { state.feedbackDraftContent = contentEl.value; });
+
+        const addFeedbackFiles = async (fileList) => {
+            const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith('image/'));
+            if (!files.length) return;
+            for (const f of files) {
+                if (state.feedbackDraftImages.length >= 4) {
+                    toast('Mỗi góp ý đính kèm tối đa 4 hình ảnh.', 'warning');
+                    break;
+                }
+                try {
+                    const b64 = await fileToCompressedNoteImage(f);
+                    state.feedbackDraftImages.push(b64);
+                } catch (err) {
+                    toast(err.message || 'Không thể nén hình ảnh.', 'error');
+                }
+            }
+            renderFeedbackView(el);
+        };
+
+        document.getElementById('fb-f-img-file')?.addEventListener('change', (e) => {
+            addFeedbackFiles(e.target.files);
+        });
+
+        contentEl?.addEventListener('paste', (e) => {
+            const items = e.clipboardData?.items;
+            if (!items) return;
+            const imgFiles = [];
+            for (const it of items) {
+                if (it.type && it.type.startsWith('image/')) {
+                    const f = it.getAsFile();
+                    if (f) imgFiles.push(f);
+                }
+            }
+            if (imgFiles.length) {
+                e.preventDefault();
+                addFeedbackFiles(imgFiles);
+            }
+        });
+
+        el.querySelectorAll('[data-fb-draft-del]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const idx = Number(b.getAttribute('data-fb-draft-del'));
+                state.feedbackDraftImages = state.feedbackDraftImages.filter((_, i) => i !== idx);
+                renderFeedbackView(el);
+            });
+        });
+
+        el.querySelectorAll('[data-fb-draft-view]').forEach((thumb) => {
+            thumb.addEventListener('click', (e) => {
+                if (e.target.closest('[data-fb-draft-del]')) return;
+                const idx = Number(thumb.getAttribute('data-fb-draft-view'));
+                if (state.feedbackDraftImages[idx]) {
+                    openNoteImagePreviewModal([...state.feedbackDraftImages], idx, 'Ảnh đính kèm góp ý');
+                }
+            });
+        });
+
+        document.getElementById('wt-fb-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const submitBtn = document.getElementById('fb-f-submit');
+            if (submitBtn) submitBtn.disabled = true;
+            try {
+                await global.WebToolAPI.createFeedback({
+                    category: catEl?.value || 'feature',
+                    title: (titleEl?.value || '').trim(),
+                    content: (contentEl?.value || '').trim(),
+                    images: [...state.feedbackDraftImages]
+                });
+                state.feedbackDraftTitle = '';
+                state.feedbackDraftContent = '';
+                state.feedbackDraftCategory = 'feature';
+                state.feedbackDraftImages = [];
+                toast('🎉 Đã gửi góp ý tới Admin thành công!', 'success');
+                await reloadFeedbacks(true);
+            } catch (err) {
+                toast(err.message || 'Không thể gửi góp ý.', 'error');
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        });
+
+        document.getElementById('fb-refresh-btn')?.addEventListener('click', () => reloadFeedbacks(false));
+
+        el.querySelectorAll('[data-fb-filter]').forEach((b) => {
+            b.addEventListener('click', () => {
+                state.feedbackFilter = b.getAttribute('data-fb-filter') || 'all';
+                renderFeedbackView(el);
+            });
+        });
+
+        el.querySelectorAll('[data-fb-item-img]').forEach((thumb) => {
+            thumb.addEventListener('click', () => {
+                const [fbId, idxStr] = thumb.getAttribute('data-fb-item-img').split(':');
+                const fb = state.feedbacks.find((x) => String(x.id) === String(fbId));
+                if (fb && fb.images && fb.images[Number(idxStr)]) {
+                    openNoteImagePreviewModal([...fb.images], Number(idxStr), fb.title);
+                }
+            });
+        });
+
+        el.querySelectorAll('[data-fb-admin-save]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const id = btn.getAttribute('data-fb-admin-save');
+                const sel = el.querySelector(`[data-fb-status-sel="${id}"]`);
+                const inp = el.querySelector(`[data-fb-reply-inp="${id}"]`);
+                btn.disabled = true;
+                try {
+                    await global.WebToolAPI.updateFeedback(id, {
+                        status: sel?.value || 'reviewing',
+                        admin_reply: inp?.value || ''
+                    });
+                    toast('Đã cập nhật trạng thái & phản hồi góp ý!', 'success');
+                    await reloadFeedbacks(true);
+                } catch (err) {
+                    toast(err.message || 'Không thể cập nhật góp ý.', 'error');
+                    btn.disabled = false;
+                }
+            });
+        });
+
+        el.querySelectorAll('[data-fb-del]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const id = btn.getAttribute('data-fb-del');
+                const ok = await openConfirmDialog({
+                    title: 'Xóa góp ý',
+                    message: 'Bạn có chắc muốn xóa góp ý này vĩnh viễn?',
+                    confirmText: 'Xóa',
+                    variant: 'danger'
+                });
+                if (!ok) return;
+                try {
+                    await global.WebToolAPI.deleteFeedback(id);
+                    toast('Đã xóa góp ý.', 'info');
+                    await reloadFeedbacks(true);
+                } catch (err) {
+                    toast(err.message || 'Không thể xóa góp ý.', 'error');
+                }
+            });
+        });
     }
 
     function renderUsersView(el) {
@@ -14221,24 +15985,44 @@
                                 💡 <em>Nếu chưa thấy tên của bạn trong danh sách tức là bạn là nhân viên mới, bạn cứ để trống. Khi nào có tên trên Lịch trực rồi thì nhớ chọn vào để ghim lịch trực &amp; chấm công nhanh nhé.</em>
                             </div>
                         </div>
-                        <div style="padding:11px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
-                            <label style="display:block;font-size:12.5px;font-weight:700;margin-bottom:6px;">
-                                🕒 Giờ làm việc của bạn (Central Time — CT) <span style="font-weight:500;color:var(--wt-text-muted);">(không bắt buộc)</span>
-                            </label>
-                            <div class="wt-grid-2">
-                                <div>
-                                    <label for="pf-work-start-ct" style="display:block;font-size:11.5px;color:var(--wt-text-muted);margin-bottom:4px;">Giờ vào ca (Check-in CT)</label>
-                                    <input id="pf-work-start-ct" type="time" class="wt-input" value="${esc(prefs.workStartCT || '')}" ${isViewingAs() ? 'disabled' : ''}>
+                        ${(() => {
+                            const workTz = prefs.workHoursTz === 'VN' ? 'VN' : 'CT';
+                            const sCt = parseHHMMToMinutes24(prefs.workStartCT);
+                            const eCt = parseHHMMToMinutes24(prefs.workEndCT);
+                            const dispStart = workTz === 'VN' && sCt !== null ? formatMinutes24HHMM(ctMinutesToHcmMinutes(sCt)) : (prefs.workStartCT || '');
+                            const dispEnd = workTz === 'VN' && eCt !== null ? formatMinutes24HHMM(ctMinutesToHcmMinutes(eCt)) : (prefs.workEndCT || '');
+                            return `
+                                <div style="padding:11px 12px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                                    <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                                        <label style="font-size:12.5px;font-weight:700;">
+                                            🕒 Giờ làm việc của bạn <span style="font-weight:500;color:var(--wt-text-muted);">(không bắt buộc)</span>
+                                        </label>
+                                        <select id="pf-work-tz" class="wt-select" style="width:auto;padding:4px 9px;font-size:12px;" ${isViewingAs() ? 'disabled' : ''}>
+                                            <option value="CT" ${workTz === 'CT' ? 'selected' : ''}>🇺🇸 Nhập theo Central Time (CT)</option>
+                                            <option value="VN" ${workTz === 'VN' ? 'selected' : ''}>🇻🇳 Nhập theo Giờ HCM (VN)</option>
+                                        </select>
+                                    </div>
+                                    <div class="wt-grid-2">
+                                        <div>
+                                            <label id="pf-work-start-lbl" for="pf-work-start-ct" style="display:block;font-size:11.5px;color:var(--wt-text-muted);margin-bottom:4px;">Giờ vào ca (Check-in ${workTz === 'VN' ? 'HCM' : 'CT'})</label>
+                                            <input id="pf-work-start-ct" type="time" class="wt-input" value="${esc(dispStart)}" ${isViewingAs() ? 'disabled' : ''}>
+                                        </div>
+                                        <div>
+                                            <label id="pf-work-end-lbl" for="pf-work-end-ct" style="display:block;font-size:11.5px;color:var(--wt-text-muted);margin-bottom:4px;">Giờ tan ca (Check-out ${workTz === 'VN' ? 'HCM' : 'CT'})</label>
+                                            <input id="pf-work-end-ct" type="time" class="wt-input" value="${esc(dispEnd)}" ${isViewingAs() ? 'disabled' : ''}>
+                                        </div>
+                                    </div>
+                                    <div id="pf-work-dual-preview" style="font-size:12px;color:var(--wt-text);margin-top:7px;padding:6px 9px;border-radius:8px;background:var(--wt-bg-elevated);border:1px solid var(--wt-border);">
+                                        ${sCt !== null || eCt !== null
+                                            ? `${sCt !== null ? `🟢 Vào: <b>${esc(formatCtWithHcm(sCt))}</b>` : ''}${sCt !== null && eCt !== null ? ' &nbsp;•&nbsp; ' : ''}${eCt !== null ? `🔵 Ra: <b>${esc(formatCtWithHcm(eCt))}</b>` : ''}`
+                                            : `<span style="color:var(--wt-text-muted);">Nhập giờ vào / ra để xem quy đổi song song giữa giờ CT và giờ HCM.</span>`}
+                                    </div>
+                                    <div style="font-size:11.5px;color:var(--wt-text-muted);margin-top:5px;line-height:1.45;">
+                                        🔔 Tự động nhắc <b>Check-in / Check-out</b> (trước 15p, đúng giờ, sau 5p) &amp; nhắc làm <b>Báo Cáo "Daily Report"</b> trước 30 phút Check-out.
+                                    </div>
                                 </div>
-                                <div>
-                                    <label for="pf-work-end-ct" style="display:block;font-size:11.5px;color:var(--wt-text-muted);margin-bottom:4px;">Giờ tan ca (Check-out CT)</label>
-                                    <input id="pf-work-end-ct" type="time" class="wt-input" value="${esc(prefs.workEndCT || '')}" ${isViewingAs() ? 'disabled' : ''}>
-                                </div>
-                            </div>
-                            <div style="font-size:11.5px;color:var(--wt-text-muted);margin-top:5px;line-height:1.45;">
-                                🔔 Khi có giờ làm việc (giờ Texas/CT), chuông sẽ tự nhắc <b>Check-in</b> &amp; <b>Check-out</b> ở 3 mốc: <b>trước 15 phút</b>, <b>đúng giờ</b> và <b>sau 5 phút</b>.
-                            </div>
-                        </div>
+                            `;
+                        })()}
                         <button type="submit" class="wt-btn wt-btn-primary" ${isViewingAs() ? 'disabled title="Đang ở chế độ xem tài khoản khác"' : ''}>💾 ${isViewingAs() ? 'Chế độ chỉ xem' : 'Lưu hồ sơ'}</button>
                     </form>
                 </section>
@@ -14368,6 +16152,52 @@
             refreshProfileLichTrucSelect(true);
         });
 
+        // Live CT <-> HCM work-hours timezone switcher & dual-time preview
+        const pfWorkTzSel = document.getElementById('pf-work-tz');
+        const pfWorkStartInp = document.getElementById('pf-work-start-ct');
+        const pfWorkEndInp = document.getElementById('pf-work-end-ct');
+        const pfWorkPreview = document.getElementById('pf-work-dual-preview');
+        const pfWorkStartLbl = document.getElementById('pf-work-start-lbl');
+        const pfWorkEndLbl = document.getElementById('pf-work-end-lbl');
+        let lastPfWorkTz = pfWorkTzSel?.value === 'VN' ? 'VN' : 'CT';
+
+        const updateProfileWorkDualPreview = () => {
+            if (!pfWorkPreview) return;
+            const tz = pfWorkTzSel?.value === 'VN' ? 'VN' : 'CT';
+            const sRaw = parseHHMMToMinutes24(pfWorkStartInp?.value);
+            const eRaw = parseHHMMToMinutes24(pfWorkEndInp?.value);
+            const sCt = sRaw !== null ? (tz === 'VN' ? hcmMinutesToCtMinutes(sRaw) : sRaw) : null;
+            const eCt = eRaw !== null ? (tz === 'VN' ? hcmMinutesToCtMinutes(eRaw) : eRaw) : null;
+            if (sCt === null && eCt === null) {
+                pfWorkPreview.innerHTML = `<span style="color:var(--wt-text-muted);">Nhập giờ vào / ra để xem quy đổi song song giữa giờ CT và giờ HCM.</span>`;
+                return;
+            }
+            pfWorkPreview.innerHTML =
+                `${sCt !== null ? `🟢 Vào: <b>${esc(formatCtWithHcm(sCt))}</b>` : ''}` +
+                `${sCt !== null && eCt !== null ? ' &nbsp;•&nbsp; ' : ''}` +
+                `${eCt !== null ? `🔵 Ra: <b>${esc(formatCtWithHcm(eCt))}</b>` : ''}`;
+        };
+
+        pfWorkTzSel?.addEventListener('change', () => {
+            const nextTz = pfWorkTzSel.value === 'VN' ? 'VN' : 'CT';
+            if (nextTz !== lastPfWorkTz) {
+                const conv = (inp) => {
+                    const m = parseHHMMToMinutes24(inp?.value);
+                    if (m === null || !inp) return;
+                    const nextMin = nextTz === 'VN' ? ctMinutesToHcmMinutes(m) : hcmMinutesToCtMinutes(m);
+                    inp.value = formatMinutes24HHMM(nextMin);
+                };
+                conv(pfWorkStartInp);
+                conv(pfWorkEndInp);
+                lastPfWorkTz = nextTz;
+            }
+            if (pfWorkStartLbl) pfWorkStartLbl.textContent = `Giờ vào ca (Check-in ${nextTz === 'VN' ? 'HCM' : 'CT'})`;
+            if (pfWorkEndLbl) pfWorkEndLbl.textContent = `Giờ tan ca (Check-out ${nextTz === 'VN' ? 'HCM' : 'CT'})`;
+            updateProfileWorkDualPreview();
+        });
+        pfWorkStartInp?.addEventListener('input', updateProfileWorkDualPreview);
+        pfWorkEndInp?.addEventListener('input', updateProfileWorkDualPreview);
+
         document.getElementById('wt-profile-form')?.addEventListener('submit', async (e) => {
             e.preventDefault();
             try {
@@ -14383,8 +16213,13 @@
 
                 const ltSel = document.getElementById('pf-lichtruc-staff');
                 const lichTrucStaffName = ltSel ? String(ltSel.value || '').trim() : curLichTrucName;
-                const workStartCT = String(document.getElementById('pf-work-start-ct')?.value || '').trim();
-                const workEndCT = String(document.getElementById('pf-work-end-ct')?.value || '').trim();
+                const workHoursTz = document.getElementById('pf-work-tz')?.value === 'VN' ? 'VN' : 'CT';
+                const rawStart = String(document.getElementById('pf-work-start-ct')?.value || '').trim();
+                const rawEnd = String(document.getElementById('pf-work-end-ct')?.value || '').trim();
+                const sMin = parseHHMMToMinutes24(rawStart);
+                const eMin = parseHHMMToMinutes24(rawEnd);
+                const workStartCT = sMin !== null ? (workHoursTz === 'VN' ? formatMinutes24HHMM(hcmMinutesToCtMinutes(sMin)) : formatMinutes24HHMM(sMin)) : '';
+                const workEndCT = eMin !== null ? (workHoursTz === 'VN' ? formatMinutes24HHMM(hcmMinutesToCtMinutes(eMin)) : formatMinutes24HHMM(eMin)) : '';
 
                 const updated = await global.WebToolAPI.updateOwnProfile({
                     nickname: document.getElementById('pf-nickname').value,
@@ -14398,7 +16233,8 @@
                     onboardStaffName,
                     lichTrucStaffName,
                     workStartCT,
-                    workEndCT
+                    workEndCT,
+                    workHoursTz
                 });
                 updated.ui_preferences = mergedPrefs;
                 state.user = updated;
@@ -14554,6 +16390,8 @@
         if (isManagerOrAdmin()) loadTeamOnboardFetchLogs(false);
         // Preload current month Lịch trực silently if user has linked their Lịch trực name
         if (getMyLichTrucStaffName()) ensureCurrentMonthLichTrucLoaded();
+        // Preload website feedbacks silently (for Admin badge & instant Feedback tab)
+        reloadFeedbacks(true);
     }
 
     function startRealtimeAndTimers() {
@@ -14795,6 +16633,7 @@
             state.activeNoteId = null;
             state.personalReminders = [];
             state.customRemindedKeys = new Set();
+            cleanupActiveGame();
             if (state.clipFocusHandler) { global.removeEventListener('focus', state.clipFocusHandler); state.clipFocusHandler = null; }
             if (state.ltOutsideClickHandler) { document.removeEventListener('mousedown', state.ltOutsideClickHandler); state.ltOutsideClickHandler = null; }
             closeConfirmDialog(false);

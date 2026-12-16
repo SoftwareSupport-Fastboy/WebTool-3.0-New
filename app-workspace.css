@@ -1349,8 +1349,9 @@ html[data-theme="dark"] .wt-sms-card.is-personal .wt-dock-sms-badge {
     width: 100%;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
-    padding: 6px 9px;
+    padding: 6px 7px 6px 9px;
     border-radius: 8px;
     border: 1px solid transparent;
     background: var(--wt-bg-subtle);
@@ -1364,9 +1365,38 @@ html[data-theme="dark"] .wt-sms-card.is-personal .wt-dock-sms-badge {
 }
 
 .wt-note-tab span {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.wt-note-tab-del {
+    flex-shrink: 0;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--wt-text-muted);
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0.65;
+    transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.wt-note-tab:hover .wt-note-tab-del,
+.wt-note-tab.active .wt-note-tab-del {
+    opacity: 1;
+}
+
+.wt-note-tab-del:hover {
+    background: color-mix(in srgb, var(--wt-danger, #ef4444) 18%, transparent);
+    color: var(--wt-danger, #ef4444);
 }
 
 .wt-note-tab:hover {
@@ -6405,6 +6435,336 @@ html.wt-font-scaled .wt-doc-desc {
 
 @media (max-width: 680px) {
     .wt-gchat-guide-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Floating Card Legend Title (matching SMS floating pill style) */
+.wt-card-titled {
+    position: relative;
+    overflow: visible;
+    padding-top: 22px !important;
+}
+
+.wt-card-float-title {
+    position: absolute;
+    top: -11px;
+    left: 16px;
+    z-index: 2;
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1.45;
+    padding: 2px 12px;
+    border-radius: 999px;
+    white-space: nowrap;
+    background: var(--wt-bg-elevated);
+    border: 1px solid var(--wt-accent);
+    color: var(--wt-accent);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+}
+
+.wt-card-float-right {
+    position: absolute;
+    top: -11px;
+    right: 16px;
+    z-index: 2;
+    background: var(--wt-bg-elevated);
+    border-radius: 999px;
+    padding: 1px;
+}
+
+/* ============================================================================
+   GAME ZONE (/game — Snake & Endless Dino + Team Leaderboard)
+   ============================================================================ */
+.wt-game-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.85fr) minmax(260px, 1fr);
+    gap: 14px;
+    align-items: start;
+}
+
+.wt-game-stage-card {
+    padding: 14px 16px;
+}
+
+.wt-game-stat-pill {
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--wt-bg-subtle);
+    border: 1px solid var(--wt-border);
+    color: var(--wt-text-secondary);
+}
+
+.wt-game-stat-pill.is-best {
+    border-color: color-mix(in srgb, var(--wt-accent) 45%, var(--wt-border));
+    color: var(--wt-accent);
+}
+
+.wt-game-canvas-wrap {
+    position: relative;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--wt-border);
+    background: #121826;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.wt-game-canvas-wrap canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-width: 100%;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.wt-game-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(10, 15, 28, 0.78);
+    backdrop-filter: blur(4px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 10px;
+    padding: 20px;
+}
+
+.wt-game-ov-title {
+    font-size: 20px;
+    font-weight: 800;
+    color: #fff;
+}
+
+.wt-game-ov-sub {
+    font-size: 12.5px;
+    color: #cbd5e1;
+    line-height: 1.5;
+    max-width: 380px;
+}
+
+.wt-game-dpad {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+}
+
+.wt-game-lb-card {
+    padding: 14px 15px;
+}
+
+.wt-game-lb-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.wt-game-lb-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--wt-bg-subtle);
+    border: 1px solid var(--wt-border);
+    font-size: 12.5px;
+}
+
+.wt-game-lb-row.is-me {
+    border-color: var(--wt-accent);
+    background: color-mix(in srgb, var(--wt-accent) 12%, var(--wt-bg-elevated));
+}
+
+.wt-game-lb-rank {
+    width: 28px;
+    text-align: center;
+    font-weight: 800;
+    font-size: 13px;
+    flex-shrink: 0;
+}
+
+.wt-game-lb-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+}
+
+.wt-game-lb-score {
+    font-family: monospace;
+    font-weight: 800;
+    font-size: 13.5px;
+    color: var(--wt-accent);
+    flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+    .wt-game-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Game Lobby Cards & Fullscreen Stage */
+.wt-game-lobby-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 16px;
+}
+
+.wt-game-lobby-card {
+    padding: 0 !important;
+    overflow: hidden;
+    cursor: pointer;
+    transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.wt-game-lobby-card:hover {
+    transform: translateY(-3px);
+    border-color: var(--wt-accent);
+    box-shadow: var(--wt-shadow-md);
+}
+
+.wt-game-lobby-banner {
+    height: 118px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 56px;
+}
+
+.wt-game-lobby-banner.is-snake {
+    background: linear-gradient(135deg, #064e3b 0%, #10b981 100%);
+}
+
+.wt-game-lobby-banner.is-dino {
+    background: linear-gradient(135deg, #1e3a8a 0%, #38bdf8 100%);
+}
+
+.wt-game-lobby-body {
+    padding: 15px 16px;
+}
+
+.wt-game-stage-card:fullscreen {
+    background: var(--wt-bg, #0d111a);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 20px 28px;
+    border-radius: 0;
+}
+
+.wt-game-stage-card:fullscreen .wt-game-canvas-wrap {
+    flex: 1;
+    max-height: calc(100vh - 130px);
+}
+
+.wt-game-stage-card:fullscreen .wt-game-canvas-wrap canvas {
+    width: auto;
+    height: 100%;
+    max-height: calc(100vh - 132px);
+    max-width: 100%;
+    object-fit: contain;
+}
+
+/* ============================================================================
+   WEBSITE FEEDBACK (/feedback — Base64 Images)
+   ============================================================================ */
+.wt-fb-grid {
+    display: grid;
+    grid-template-columns: minmax(300px, 1fr) minmax(0, 1.5fr);
+    gap: 14px;
+    align-items: start;
+}
+
+.wt-fb-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.wt-fb-item {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 13px 14px;
+    border-radius: 12px;
+    background: var(--wt-bg-subtle);
+    border: 1px solid var(--wt-border);
+}
+
+.wt-fb-cat {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--fb-cat-color, #6366f1) 18%, var(--wt-bg-elevated));
+    color: var(--fb-cat-color, #6366f1);
+}
+
+.wt-fb-status {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--wt-bg-elevated);
+    border: 1px solid var(--wt-border);
+    color: var(--wt-text-secondary);
+}
+
+.wt-fb-status.st-new { border-color: #3b82f6; color: #60a5fa; }
+.wt-fb-status.st-reviewing { border-color: #f59e0b; color: #fbbf24; }
+.wt-fb-status.st-planned { border-color: #a855f7; color: #c084fc; }
+.wt-fb-status.st-done { border-color: #22c55e; color: #4ade80; }
+.wt-fb-status.st-declined { border-color: #ef4444; color: #f87171; }
+
+.wt-fb-title {
+    font-size: 14px;
+    font-weight: 800;
+    color: var(--wt-text);
+    user-select: text;
+}
+
+.wt-fb-author {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--wt-text-secondary);
+}
+
+.wt-fb-content {
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--wt-text);
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+}
+
+.wt-fb-reply-box {
+    margin-top: 4px;
+    padding: 9px 11px;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--wt-accent) 10%, var(--wt-bg-elevated));
+    border-left: 3px solid var(--wt-accent);
+}
+
+.wt-fb-admin-bar {
+    margin-top: 4px;
+    padding-top: 9px;
+    border-top: 1px dashed var(--wt-border);
+}
+
+@media (max-width: 960px) {
+    .wt-fb-grid {
         grid-template-columns: 1fr;
     }
 }

@@ -20,7 +20,8 @@
         sharedSms: 'wt3_shared_sms',
         appSettings: 'wt3_app_settings',
         userSessions: 'wt3_user_sessions',
-        onboardFetchLogs: 'wt3_onboard_fetch_logs'
+        onboardFetchLogs: 'wt3_onboard_fetch_logs',
+        feedbacks: 'wt3_feedbacks'
     };
 
     const RPC = {
@@ -1882,6 +1883,171 @@
                     if (ra !== rb) return ra - rb;
                     return a.nickname.localeCompare(b.nickname, 'vi');
                 });
+        },
+
+        async getGameLeaderboard(gameKey) {
+            const client = requireClient();
+            const key = String(gameKey || '').trim();
+            if (!key) return [];
+            const { data, error } = await client
+                .from(TABLES.users)
+                .select('email, nickname, full_name, ui_preferences');
+            if (error) {
+                console.warn('Could not load game leaderboard:', error);
+                return [];
+            }
+            const rows = [];
+            (data || []).forEach((u) => {
+                const gs = u?.ui_preferences?.gameScores?.[key];
+                const best = Number(gs?.best || 0);
+                if (!Number.isFinite(best) || best <= 0) return;
+                rows.push({
+                    email: String(u.email || '').trim().toLowerCase(),
+                    name: String(u.nickname || u.full_name || u.email || 'Thành viên').trim(),
+                    best: Math.round(best),
+                    updatedAt: Number(gs?.updatedAt || 0) || 0
+                });
+            });
+            rows.sort((a, b) => (b.best - a.best) || (a.updatedAt - b.updatedAt));
+            return rows.slice(0, 20);
+        },
+
+        async resetGameLeaderboard(gameKey) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể reset bảng xếp hạng.');
+            const client = requireClient();
+            const key = String(gameKey || '').trim();
+            if (!key) throw new Error('Thiếu mã trò chơi.');
+
+            const { data: users, error } = await client
+                .from(TABLES.users)
+                .select('id, ui_preferences');
+            if (error) throw mapSupabaseError(error, 'Không thể đọc danh sách thành viên để reset điểm.');
+
+            const toUpdate = (users || []).filter((u) => {
+                const gs = u?.ui_preferences?.gameScores;
+                return gs && typeof gs === 'object' && Object.prototype.hasOwnProperty.call(gs, key);
+            });
+
+            for (const u of toUpdate) {
+                const nextPrefs = { ...(u.ui_preferences || {}) };
+                const nextGs = { ...(nextPrefs.gameScores || {}) };
+                delete nextGs[key];
+                nextPrefs.gameScores = nextGs;
+                const { error: upErr } = await client
+                    .from(TABLES.users)
+                    .update({ ui_preferences: nextPrefs })
+                    .eq('id', u.id);
+                if (upErr) throw mapSupabaseError(upErr, 'Chỉ Admin hoặc Manager mới có quyền reset bảng xếp hạng.');
+            }
+            return { ok: true, clearedCount: toUpdate.length };
+        },
+
+        // ====================================================================
+        // WEBSITE FEEDBACKS (wt3_feedbacks — Base64 images)
+        // ====================================================================
+
+        async listFeedbacks() {
+            const client = requireClient();
+            const { data, error } = await client
+                .from(TABLES.feedbacks)
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(200);
+            if (error) {
+                const msg = String(error.message || '').toLowerCase();
+                if (error.code === '42P01' || msg.includes('does not exist') || msg.includes('schema cache')) {
+                    return { missingTable: true, items: [] };
+                }
+                throw mapSupabaseError(error, 'Không thể tải danh sách góp ý.');
+            }
+            const items = (data || []).map((r) => ({
+                id: r.id,
+                user_email: String(r.user_email || '').trim().toLowerCase(),
+                user_name: String(r.user_name || r.user_email || 'Thành viên').trim(),
+                user_role: String(r.user_role || 'User').trim(),
+                category: String(r.category || 'feature').trim(),
+                title: String(r.title || '').trim(),
+                content: String(r.content || '').trim(),
+                images: Array.isArray(r.images) ? r.images.filter((x) => typeof x === 'string' && x.startsWith('data:image/')) : [],
+                status: String(r.status || 'new').trim(),
+                admin_reply: String(r.admin_reply || '').trim(),
+                replied_by: String(r.replied_by || '').trim(),
+                created_at: r.created_at,
+                updated_at: r.updated_at
+            }));
+            return { missingTable: false, items };
+        },
+
+        async createFeedback({ category = 'feature', title = '', content = '', images = [] } = {}) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể gửi góp ý.');
+            const client = requireClient();
+            const user = currentUserCache;
+            if (!user || !user.email) throw new Error('Phiên đăng nhập không hợp lệ.');
+            const cleanTitle = String(title || '').trim();
+            const cleanContent = String(content || '').trim();
+            if (!cleanTitle) throw new Error('Vui lòng nhập tiêu đề góp ý.');
+            if (!cleanContent) throw new Error('Vui lòng nhập nội dung góp ý.');
+
+            const cleanImages = (Array.isArray(images) ? images : [])
+                .filter((x) => typeof x === 'string' && x.startsWith('data:image/'))
+                .slice(0, 4);
+
+            const { data, error } = await client
+                .from(TABLES.feedbacks)
+                .insert({
+                    user_email: String(user.email).trim().toLowerCase(),
+                    user_name: String(user.nickname || user.full_name || user.email).trim(),
+                    user_role: String(user.role || 'User').trim(),
+                    category: ['feature', 'bug', 'ui', 'other'].includes(category) ? category : 'feature',
+                    title: cleanTitle.slice(0, 140),
+                    content: cleanContent.slice(0, 2000),
+                    images: cleanImages,
+                    status: 'new'
+                })
+                .select('*')
+                .single();
+
+            if (error) {
+                const msg = String(error.message || '').toLowerCase();
+                if (error.code === '42P01' || msg.includes('does not exist') || msg.includes('schema cache')) {
+                    throw new Error('Bảng wt3_feedbacks chưa được tạo trên Supabase (Admin cần chạy file supabase-setup-feedbacks.sql).');
+                }
+                throw mapSupabaseError(error, 'Không thể gửi góp ý.');
+            }
+            return data;
+        },
+
+        async updateFeedback(id, { status, admin_reply } = {}) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể cập nhật.');
+            const client = requireClient();
+            const user = currentUserCache;
+            const patch = { updated_at: new Date().toISOString() };
+            if (status && ['new', 'reviewing', 'planned', 'done', 'declined'].includes(status)) {
+                patch.status = status;
+            }
+            if (admin_reply !== undefined) {
+                patch.admin_reply = String(admin_reply || '').trim().slice(0, 1500);
+                patch.replied_by = user ? String(user.nickname || user.email || 'Admin').trim() : 'Admin';
+            }
+            const { data, error } = await client
+                .from(TABLES.feedbacks)
+                .update(patch)
+                .eq('id', id)
+                .select('*')
+                .single();
+            if (error) throw mapSupabaseError(error, 'Chỉ Admin mới có quyền cập nhật trạng thái / phản hồi góp ý.');
+            return data;
+        },
+
+        async deleteFeedback(id) {
+            if (previewModeActive) throw new Error('Đang ở chế độ xem tài khoản khác — không thể xóa.');
+            const client = requireClient();
+            const { error } = await client
+                .from(TABLES.feedbacks)
+                .delete()
+                .eq('id', id);
+            if (error) throw mapSupabaseError(error, 'Không thể xóa góp ý này.');
+            return true;
         },
 
         async addUser({ email, nickname, full_name = '', staff_code = '', role = 'User' }) {

@@ -173,7 +173,7 @@
                 const link = document.createElement('link');
                 link.id = 'wt-workspace-css';
                 link.rel = 'stylesheet';
-                link.href = 'app-workspace.css?v=29';
+                link.href = 'app-workspace.css?v=33';
                 document.head.appendChild(link);
             }
 
@@ -186,7 +186,7 @@
             }
             const script = document.createElement('script');
             script.id = 'wt-workspace-js';
-            script.src = 'app-workspace.js?v=68';
+            script.src = 'app-workspace.js?v=79';
             script.onload = () => {
                 workspaceAssetsLoaded = true;
                 resolve();
