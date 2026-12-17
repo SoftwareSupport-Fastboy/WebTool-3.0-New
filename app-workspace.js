@@ -153,6 +153,14 @@
         onboardStatusFilter: 'all',
         onboardOnlyBusy: false,
         onboardFitAll: true,
+        onboardSelectedStaff: (() => {
+            try {
+                const raw = JSON.parse(localStorage.getItem('wt4_ob_selected_staff') || 'null');
+                return Array.isArray(raw) ? new Set(raw.map(String)) : null;
+            } catch (_) { return null; }
+        })(),
+        onboardStaffFilter: '',
+        onboardStaffDropdownOpen: false,
         onboardLastUpdated: '',
         myOnboardAlerts: [],
         myTodayOnboardEvents: [],
@@ -184,6 +192,7 @@
         lichTrucStaffFilter: '',
         lichTrucLoading: false,
         lichTrucMode: 'schedule', // 'schedule' | 'chamcong'
+        lichTrucShortName: (() => { try { return localStorage.getItem('wt4_lt_short_name') === '1'; } catch (_) { return false; } })(),
         lichTrucChamCongSelected: null, // null = all staff selected; Set<string> = subset
         lichTrucFilterPanelOpen: false,
         lichTrucFilterSearch: '',
@@ -200,6 +209,7 @@
         workShiftRemindedKeys: new Set(),
         // Personal Reminders (/reminders)
         personalReminders: [],
+        reminderTimers: [],
         remindersFilter: 'upcoming', // 'upcoming' | 'today' | 'overdue' | 'completed' | 'all'
         remindersSearch: '',
         customRemindedKeys: new Set(),
@@ -401,8 +411,37 @@
         saveCheckIdPrefs();
     }
 
+    const BUILTIN_WORKSPACE_DOCK_TABS = [
+        { id: 'announcements', icon: '📢', title: 'Thông báo', desc: 'Xem toàn bộ thông báo & tìm kiếm nhanh' },
+        { id: 'docs', icon: '📚', title: 'Kho tài liệu', desc: 'Ưu tiên tài liệu yêu thích & tìm kiếm' },
+        { id: 'sms', icon: '💬', title: 'Copy nhanh SMS', desc: 'Mẫu tin nhắn cá nhân & dùng chung' },
+        { id: 'links', icon: '🌐', title: 'Liên kết nhanh', desc: 'Mở nhanh các đường dẫn quan trọng' },
+        { id: 'notes', icon: '📝', title: 'Ghi chú', desc: 'Xem toàn bộ ghi chú & tìm kiếm nhanh' },
+        { id: 'onboard', icon: '📅', title: 'Lịch Onboard', desc: 'Lịch Onboard hôm nay của cá nhân' },
+        { id: 'schedule', icon: '🗓', title: 'Lịch trực', desc: 'Lịch trực tháng này của cá nhân' },
+        { id: 'reminders', icon: '⏰', title: 'Nhắc hẹn', desc: 'Các nhắc hẹn trong ngày hôm nay' },
+        { id: 'tool_tip', icon: '💰', title: 'Tip Splitter', desc: 'Chia Tip theo doanh thu' },
+        { id: 'tool_tz', icon: '🕒', title: 'Đổi giờ Texas', desc: 'Quy đổi giờ hẹn sang giờ Texas (CT)' },
+        { id: 'tool_urls', icon: '🌐', title: 'Mở nhiều URL', desc: 'Mở nhiều đường dẫn cùng lúc' }
+    ];
+    const BUILTIN_DOCK_STORAGE_KEY = 'wt4_enabled_builtin_dock_v1';
+    const DEFAULT_BUILTIN_DOCK_TABS = ['announcements', 'docs', 'sms', 'links', 'notes'];
+
     function loadCustomDockPrefs() {
         state.customDockTabs = [];
+        state.enabledBuiltinDockTabs = [...DEFAULT_BUILTIN_DOCK_TABS];
+        const backendBuiltin = state.user?.ui_preferences?.enabledBuiltinDockTabs;
+        if (Array.isArray(backendBuiltin)) {
+            state.enabledBuiltinDockTabs = backendBuiltin.filter((id) => BUILTIN_WORKSPACE_DOCK_TABS.some((b) => b.id === id));
+        } else if (!isViewingAs()) {
+            try {
+                const rawB = JSON.parse(localStorage.getItem(BUILTIN_DOCK_STORAGE_KEY) || 'null');
+                if (Array.isArray(rawB)) {
+                    state.enabledBuiltinDockTabs = rawB.filter((id) => BUILTIN_WORKSPACE_DOCK_TABS.some((b) => b.id === id));
+                }
+            } catch (_) { }
+        }
+
         const backendTabs = state.user?.ui_preferences?.customDockTabs;
         if (Array.isArray(backendTabs)) {
             state.customDockTabs = backendTabs.filter((t) => t && t.id && t.title);
@@ -426,9 +465,13 @@
         if (isViewingAs()) return Promise.resolve();
         try {
             localStorage.setItem(CUSTOM_DOCK_STORAGE_KEY, JSON.stringify(state.customDockTabs));
+            localStorage.setItem(BUILTIN_DOCK_STORAGE_KEY, JSON.stringify(state.enabledBuiltinDockTabs || DEFAULT_BUILTIN_DOCK_TABS));
         } catch (_) { }
         if (global.WebToolAPI?.updateUiPreferences) {
-            return global.WebToolAPI.updateUiPreferences({ customDockTabs: state.customDockTabs });
+            return global.WebToolAPI.updateUiPreferences({
+                customDockTabs: state.customDockTabs,
+                enabledBuiltinDockTabs: state.enabledBuiltinDockTabs || DEFAULT_BUILTIN_DOCK_TABS
+            });
         }
         return Promise.resolve();
     }
@@ -555,7 +598,7 @@
             error: { text: '⚠', title: 'Lưu lỗi — sẽ tự thử lại', color: 'var(--wt-danger)' }
         };
         const m = map[status] || map.saved;
-        ['dash-note-status', 'notes-page-status'].forEach((id) => {
+        ['dash-note-status', 'notes-page-status', 'dock-note-status'].forEach((id) => {
             const statusEl = document.getElementById(id);
             if (!statusEl) return;
             statusEl.textContent = m.text;
@@ -660,8 +703,16 @@
         const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
         if (!activeNote) return false;
         let changed = false;
-        const titleEl = document.getElementById('dash-note-title') || document.getElementById('notes-page-title');
-        const bodyEl = document.getElementById('dash-personal-note') || document.getElementById('notes-page-body');
+        const ae = document.activeElement;
+        let titleEl = null;
+        let bodyEl = null;
+        if (ae && (ae.id === 'dock-note-title' || ae.id === 'dock-note-body')) {
+            titleEl = document.getElementById('dock-note-title');
+            bodyEl = document.getElementById('dock-note-body');
+        } else {
+            titleEl = document.getElementById('dash-note-title') || document.getElementById('notes-page-title') || document.getElementById('dock-note-title');
+            bodyEl = document.getElementById('dash-personal-note') || document.getElementById('notes-page-body') || document.getElementById('dock-note-body');
+        }
         if (titleEl) {
             const t = titleEl.value.trim() || activeNote.title;
             if (t !== activeNote.title) { activeNote.title = t; changed = true; }
@@ -764,7 +815,7 @@
     function refreshNotesViewPreservingFocus() {
         if (state.activeView !== 'dashboard' && state.activeView !== 'notes') return;
         const ae = document.activeElement;
-        const focusId = ae && ['dash-personal-note', 'dash-note-title', 'notes-page-body', 'notes-page-title'].includes(ae.id) ? ae.id : '';
+        const focusId = ae && ['dash-personal-note', 'dash-note-title', 'notes-page-body', 'notes-page-title', 'dock-note-body', 'dock-note-title'].includes(ae.id) ? ae.id : '';
         const selStart = focusId ? ae.selectionStart : 0;
         const selEnd = focusId ? ae.selectionEnd : 0;
         const scrollTop = focusId ? ae.scrollTop : 0;
@@ -981,6 +1032,7 @@
         loadCustomDockPrefs();
         loadPersonalNotesPrefs();
         loadPersonalRemindersPrefs();
+        loadReminderTimersPrefs();
 
         if (state.activeView === 'users' && !isManagerOrAdmin()) {
             state.activeView = 'dashboard';
@@ -1198,6 +1250,7 @@
         loadCustomDockPrefs();
         loadPersonalNotesPrefs();
         loadPersonalRemindersPrefs();
+        loadReminderTimersPrefs();
 
         state.mountEl.innerHTML = `
             <div class="wt-app">
@@ -1544,6 +1597,7 @@
     function renderCustomDock() {
         const dock = document.getElementById('wt-custom-dock');
         if (!dock) return;
+        const prevTabsScroll = dock.querySelector('.wt-dock-tabs')?.scrollLeft || 0;
 
         const allSmsRaw = [
             ...state.personalSmsList.map((s, i) => ({ id: `p_${i}`, title: s.subject || 'SMS cá nhân', content: s.content, group_name: 'Cá nhân', has_input: false })),
@@ -1656,6 +1710,261 @@
                     </div>
                 </div>
             `;
+        } else if (activeTab === 'announcements') {
+            const qAnn = (state.dockAnnouncementsSearch || '').trim().toLowerCase();
+            const listAnn = (state.announcements || []).filter((a) => {
+                if (!qAnn) return true;
+                return `${a.title || ''} ${a.content || ''} ${a.author_name || ''}`.toLowerCase().includes(qAnn);
+            });
+            panelHtml = `
+                <div class="wt-dock-panel">
+                    <div class="wt-dock-panel-head">
+                        <div class="wt-row" style="gap:10px;flex:1;min-width:220px;">
+                            <strong style="font-size:13.5px;white-space:nowrap;">📢 Thông báo (${listAnn.length})</strong>
+                            <input id="dock-ann-search" class="wt-input" style="max-width:280px;padding:6px 10px;font-size:12.5px;" type="search" placeholder="🔍 Tìm thông báo..." value="${esc(state.dockAnnouncementsSearch || '')}">
+                        </div>
+                        <div class="wt-row" style="gap:6px;">
+                            <button type="button" id="dock-go-ann" class="wt-btn wt-btn-sm">Mở Thông báo →</button>
+                            <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
+                        </div>
+                    </div>
+                    <div class="wt-dock-list-grid">
+                        ${listAnn.length === 0
+                            ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:12px;">Không có thông báo nào phù hợp.</div>`
+                            : listAnn.map((a) => `
+                                <div class="wt-dock-info-card">
+                                    <div class="wt-row-between" style="gap:6px;margin-bottom:4px;">
+                                        <strong style="font-size:13px;">${a.is_pinned ? '📌 ' : ''}${esc(a.title || 'Thông báo')}</strong>
+                                        <span style="font-size:11px;color:var(--wt-text-muted);flex-shrink:0;">${esc(a.created_at ? formatDateVN(a.created_at) : '')}</span>
+                                    </div>
+                                    <div class="wt-dock-info-body">${linkifyHtml(esc(a.content || ''))}</div>
+                                </div>
+                            `).join('')}
+                    </div>
+                </div>
+            `;
+        } else if (activeTab === 'docs') {
+            const qDoc = (state.dockDocsSearch || '').trim().toLowerCase();
+            const allDocs = state.documents || [];
+            const favDocs = allDocs.filter((d) => state.favoriteIds.has(String(d.id)));
+            const matchedDocs = qDoc
+                ? allDocs.filter((d) => {
+                    const hay = `${d.titleText || ''} ${d.bodyText || ''} ${(d.tags || []).join(' ')}`.toLowerCase();
+                    return hay.includes(qDoc);
+                }).sort((a, b) => (state.favoriteIds.has(String(b.id)) ? 1 : 0) - (state.favoriteIds.has(String(a.id)) ? 1 : 0))
+                : favDocs;
+            panelHtml = `
+                <div class="wt-dock-panel">
+                    <div class="wt-dock-panel-head">
+                        <div class="wt-row" style="gap:10px;flex:1;min-width:220px;flex-wrap:wrap;">
+                            <strong style="font-size:13.5px;white-space:nowrap;">📚 Kho tài liệu ${qDoc ? `(${matchedDocs.length})` : `• ⭐ Yêu thích (${favDocs.length})`}</strong>
+                            <input id="dock-docs-search" class="wt-input" style="max-width:280px;padding:6px 10px;font-size:12.5px;" type="search" placeholder="🔍 Tìm trong toàn bộ tài liệu..." value="${esc(state.dockDocsSearch || '')}">
+                        </div>
+                        <div class="wt-row" style="gap:6px;">
+                            <button type="button" id="dock-go-docs" class="wt-btn wt-btn-sm">Mở Kho tài liệu (${allDocs.length}) →</button>
+                            <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
+                        </div>
+                    </div>
+                    <div class="wt-dock-list-grid">
+                        ${matchedDocs.length === 0
+                            ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:12px;">
+                                ${qDoc
+                                    ? 'Không tìm thấy tài liệu nào khớp từ khóa.'
+                                    : `Chưa có tài liệu yêu thích nào. Bạn có thể gõ tìm kiếm ở trên hoặc bấm <button type="button" class="wt-btn wt-btn-sm" id="dock-docs-empty-open" style="margin-left:4px;">Mở Kho tài liệu →</button> để đánh dấu ★ yêu thích.`}
+                               </div>`
+                            : matchedDocs.map((d) => {
+                                const isFav = state.favoriteIds.has(String(d.id));
+                                return `
+                                    <div class="wt-dock-info-card">
+                                        <div class="wt-row-between" style="gap:6px;margin-bottom:4px;">
+                                            <div style="font-size:13px;font-weight:700;">${isFav ? '<span style="color:var(--wt-accent);">★</span> ' : ''}${linkifyHtml(d.titleHtml)}</div>
+                                            ${d.tags?.length ? `<div class="wt-row" style="gap:4px;flex-wrap:wrap;">${d.tags.slice(0, 3).map((t) => `<span class="wt-doc-tag-pill">${esc(t)}</span>`).join('')}</div>` : ''}
+                                        </div>
+                                        <div class="wt-dock-info-body">${linkifyHtml(d.bodyHtml)}</div>
+                                    </div>
+                                `;
+                            }).join('')}
+                    </div>
+                </div>
+            `;
+        } else if (activeTab === 'notes') {
+            if (!state.personalNotes.length) {
+                state.personalNotes = [{ id: 'note_' + Date.now(), title: 'Ghi chú 1', content: '', images: [], updatedAt: Date.now() }];
+            }
+            const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId) || state.personalNotes[0];
+            state.activeNoteId = activeNote.id;
+            panelHtml = `
+                <div class="wt-dock-panel wt-dock-panel-notes">
+                    <div class="wt-dock-panel-head">
+                        <div class="wt-row" style="gap:8px;flex:1;min-width:220px;flex-wrap:wrap;">
+                            <strong style="font-size:13.5px;white-space:nowrap;">📝 Ghi chú nhanh</strong>
+                            <input id="dock-note-search" class="wt-input" style="max-width:260px;padding:6px 10px;font-size:12.5px;" type="search" placeholder="🔍 Tìm trong tất cả ghi chú..." value="${esc(state.noteSearch || '')}" autocomplete="off">
+                            <span id="dock-note-search-info" style="font-size:11px;color:var(--wt-text-muted);white-space:nowrap;"></span>
+                        </div>
+                        <div class="wt-row" style="gap:6px;align-items:center;">
+                            <span id="dock-note-status" style="font-size:15px;font-weight:800;color:var(--wt-success);cursor:default;padding:0 4px;" title="Đã lưu & đồng bộ tự động">✓</span>
+                            <button type="button" id="dock-note-copy" class="wt-btn wt-btn-sm" title="Copy nội dung ghi chú đang mở">📋</button>
+                            <button type="button" id="dock-go-notes" class="wt-btn wt-btn-sm">Mở trang Ghi chú →</button>
+                            <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
+                        </div>
+                    </div>
+                    <div class="wt-note-layout">
+                        <div class="wt-note-sidebar">
+                            <div class="wt-note-tabs">
+                                <button type="button" id="dock-note-add" class="wt-note-tab-add" title="Tạo ghi chú mới">➕ Tạo ghi chú mới</button>
+                                ${state.personalNotes.map((n) => `
+                                    <div class="wt-note-tab ${n.id === activeNote.id ? 'active' : ''}" data-dock-note-tab="${esc(n.id)}" role="button" tabindex="0" title="${esc(n.title)}">
+                                        <span class="wt-note-tab-label">${esc(n.title)}</span>
+                                        ${state.personalNotes.length > 1 ? `<button type="button" class="wt-note-tab-del" data-dock-note-del="${esc(n.id)}" title="Chuyển ghi chú này vào Thùng rác (lưu 30 ngày)">🗑</button>` : ''}
+                                    </div>
+                                `).join('')}
+                            </div>
+                        </div>
+                        <div class="wt-note-editor">
+                            <div class="wt-row" style="gap:6px;">
+                                <input id="dock-note-title" class="wt-input" style="flex:1;padding:6px 10px;font-size:12.5px;font-weight:700;" type="text" maxlength="50" value="${esc(activeNote.title)}" placeholder="Tiêu đề ghi chú...">
+                                <label class="wt-btn wt-btn-sm" style="cursor:pointer;" title="Chèn ảnh (hoặc bấm Ctrl+V trực tiếp vào ô ghi chú)">
+                                    🖼️
+                                    <input id="dock-note-img-file" type="file" accept="image/*" style="display:none;">
+                                </label>
+                            </div>
+                            <textarea id="dock-note-body" class="wt-textarea" style="flex:1;min-height:165px;" placeholder="Nhập ghi chú hoặc bấm Ctrl+V để dán trực tiếp hình ảnh (tự lưu dạng mã Base64 lên Supabase)...">${esc(activeNote.content)}</textarea>
+                            ${Array.isArray(activeNote.images) && activeNote.images.length ? `
+                                <div class="wt-note-images">
+                                    ${activeNote.images.map((imgSrc, imgIdx) => `
+                                        <div class="wt-note-img-thumb" data-dock-note-img-view="${imgIdx}" title="Bấm để xem ảnh lớn">
+                                            <img src="${imgSrc}" alt="Ảnh #${imgIdx + 1}">
+                                            <button type="button" class="wt-note-img-del" data-dock-note-img-del="${imgIdx}" title="Xóa ảnh này">✕</button>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            ` : ''}
+                        </div>
+                    </div>
+                </div>
+            `;
+        } else if (activeTab === 'onboard') {
+            const todayCT = getHoustonTodayStr();
+            const myId = getMyOnboardIdentity();
+            const hasId = Boolean(myId.staffId || myId.staffName);
+            const evs = (state.myTodayOnboardDate === todayCT ? (state.myTodayOnboardEvents || []) : [])
+                .slice()
+                .sort((a, b) => (a._startMin || 0) - (b._startMin || 0));
+            panelHtml = `
+                <div class="wt-dock-panel">
+                    <div class="wt-dock-panel-head">
+                        <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                            <strong style="font-size:13.5px;">📅 Lịch Onboard hôm nay (${esc(todayCT)})</strong>
+                            ${myId.staffName ? `<span class="wt-rem-tag">👤 ${esc(myId.staffName)}</span>` : ''}
+                        </div>
+                        <div class="wt-row" style="gap:6px;">
+                            <button type="button" id="dock-ob-refresh" class="wt-btn wt-btn-sm" title="Tải lại lịch Onboard hôm nay">🔄</button>
+                            <button type="button" id="dock-go-onboard" class="wt-btn wt-btn-sm">Mở Lịch Onboard →</button>
+                            <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
+                        </div>
+                    </div>
+                    ${!hasId
+                        ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:10px 4px;">Bạn chưa chọn tên nhân viên Lịch Onboard. Bấm <b>Mở Lịch Onboard →</b> hoặc vào <b>Hồ sơ</b> để chọn tên của bạn.</div>`
+                        : (evs.length === 0
+                            ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:10px 4px;">Hôm nay (${esc(todayCT)}) bạn chưa có lịch Onboard nào.</div>`
+                            : `<div class="wt-dock-list-grid">
+                                ${evs.map((ev) => `
+                                    <div class="wt-dock-info-card">
+                                        <div class="wt-row-between" style="gap:6px;margin-bottom:4px;">
+                                            <strong style="font-size:13px;color:var(--wt-accent);">${esc(ev.startStr || '')}${ev.endStr ? ` – ${esc(ev.endStr)}` : ''} CT</strong>
+                                            ${ev.status ? `<span class="wt-rem-tag">${esc(ev.status)}</span>` : ''}
+                                        </div>
+                                        <div style="font-size:12.5px;font-weight:700;">${esc(ev.title || ev.customerName || 'Lịch hẹn Onboard')}</div>
+                                        ${ev.serviceName ? `<div style="font-size:11.5px;color:var(--wt-text-muted);margin-top:2px;">${esc(ev.serviceName)}</div>` : ''}
+                                    </div>
+                                `).join('')}
+                               </div>`)}
+                </div>
+            `;
+        } else if (activeTab === 'schedule') {
+            const myLtName = getMyLichTrucStaffName();
+            const monthShifts = getMyThisMonthLichTrucShifts();
+            panelHtml = `
+                <div class="wt-dock-panel">
+                    <div class="wt-dock-panel-head">
+                        <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                            <strong style="font-size:13.5px;">🗓 Lịch trực tháng này (${monthShifts.length} ca)</strong>
+                            ${myLtName ? `<span class="wt-rem-tag">👤 ${esc(myLtName)}</span>` : ''}
+                        </div>
+                        <div class="wt-row" style="gap:6px;">
+                            <button type="button" id="dock-lt-refresh" class="wt-btn wt-btn-sm" title="Tải lại lịch trực tháng này">🔄</button>
+                            <button type="button" id="dock-go-schedule" class="wt-btn wt-btn-sm">Mở Lịch trực →</button>
+                            <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
+                        </div>
+                    </div>
+                    ${!myLtName
+                        ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:10px 4px;">Bạn chưa chọn tên trên Lịch trực. Bấm <b>Mở Lịch trực →</b> hoặc vào <b>Hồ sơ</b> để chọn tên của bạn.</div>`
+                        : (monthShifts.length === 0
+                            ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:10px 4px;">Tháng này chưa ghi nhận ca trực nào của bạn.</div>`
+                            : `<div class="wt-dock-list-grid">
+                                ${monthShifts.map((sh) => `
+                                    <div class="wt-dock-info-card" style="${sh.diffDays === 0 ? 'border-color:var(--wt-accent);' : (sh.diffDays < 0 ? 'opacity:0.68;' : '')}">
+                                        <div class="wt-row-between" style="gap:6px;margin-bottom:4px;">
+                                            <strong style="font-size:12.5px;">${esc(sh.dayLabel)} • ${esc(sh.dateStr)}</strong>
+                                            ${sh.diffDays === 0 ? `<span class="wt-rem-tag" style="color:var(--wt-accent);">Hôm nay</span>` : (sh.diffDays < 0 ? `<span class="wt-rem-tag">Đã qua</span>` : `<span class="wt-rem-tag">Sắp tới</span>`)}
+                                        </div>
+                                        <div style="font-size:13px;font-weight:700;color:var(--wt-accent);">${esc(sh.shiftTime)}</div>
+                                    </div>
+                                `).join('')}
+                               </div>`)}
+                </div>
+            `;
+        } else if (activeTab === 'reminders') {
+            const todayVN = getTodayDateStrInTz('VN');
+            const todayCT = getTodayDateStrInTz('CT');
+            const todayRems = (state.personalReminders || []).filter((r) => {
+                const targetToday = r.timezone === 'CT' ? todayCT : todayVN;
+                return r.date === targetToday;
+            });
+            panelHtml = `
+                <div class="wt-dock-panel">
+                    <div class="wt-dock-panel-head">
+                        <strong style="font-size:13.5px;">⏰ Nhắc hẹn hôm nay (${todayRems.length})</strong>
+                        <div class="wt-row" style="gap:6px;">
+                            <button type="button" id="dock-rem-add" class="wt-btn wt-btn-sm wt-btn-primary" ${isViewingAs() ? 'disabled' : ''}>➕ Tạo nhắc hẹn</button>
+                            <button type="button" id="dock-go-reminders" class="wt-btn wt-btn-sm">Mở Nhắc hẹn →</button>
+                            <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
+                        </div>
+                    </div>
+                    ${todayRems.length === 0
+                        ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:10px 4px;">Hôm nay bạn chưa có nhắc hẹn nào.</div>`
+                        : `<div class="wt-dock-list-grid">
+                            ${todayRems.map((r) => `
+                                <div class="wt-dock-info-card" style="${r.completed ? 'opacity:0.65;' : ''}">
+                                    <div class="wt-row-between" style="gap:6px;margin-bottom:4px;">
+                                        <strong style="font-size:13px;${r.completed ? 'text-decoration:line-through;' : ''}">${esc(r.title)}</strong>
+                                        <button type="button" class="wt-btn wt-btn-sm ${r.completed ? 'wt-btn-success' : ''}" style="padding:2px 7px;font-size:11px;" data-dock-rem-toggle="${esc(r.id)}" ${isViewingAs() ? 'disabled' : ''}>${r.completed ? '✓ Đã xong' : 'Xong'}</button>
+                                    </div>
+                                    <div style="font-size:11.5px;color:var(--wt-text-muted);">🕒 <b>${esc(r.time)}</b> (${r.timezone === 'CT' ? 'CT' : 'VN'})</div>
+                                    ${r.note ? `<div class="wt-dock-info-body" style="margin-top:4px;">${esc(r.note)}</div>` : ''}
+                                </div>
+                            `).join('')}
+                           </div>`}
+                </div>
+            `;
+        } else if (activeTab === 'tool_tip' || activeTab === 'tool_tz' || activeTab === 'tool_urls') {
+            const toolMeta = {
+                tool_tip: { title: '💰 Tip Splitter (Chia Tip theo doanh thu)', only: 'tip' },
+                tool_tz: { title: '🕒 Quy đổi giờ hẹn sang giờ Texas (CT)', only: 'tz' },
+                tool_urls: { title: '🌐 Mở nhiều URL cùng lúc', only: 'urls' }
+            }[activeTab];
+            panelHtml = `
+                <div class="wt-dock-panel wt-dock-panel-tool">
+                    <div class="wt-dock-panel-head">
+                        <strong style="font-size:13.5px;">${toolMeta.title}</strong>
+                        <div class="wt-row" style="gap:6px;">
+                            <button type="button" id="dock-go-tools" class="wt-btn wt-btn-sm">Mở Công cụ hỗ trợ →</button>
+                            <button type="button" id="dock-panel-close" class="wt-icon-btn" style="width:28px;height:28px;font-size:12px;" title="Thu gọn">✕</button>
+                        </div>
+                    </div>
+                    <div id="dock-tools-body"></div>
+                </div>
+            `;
         } else if (activeTab) {
             const ct = state.customDockTabs.find((t) => t.id === activeTab);
             if (ct) {
@@ -1705,12 +2014,11 @@
             <div class="wt-dock-bar">
                 <span class="wt-dock-label">✨ Custom Tab</span>
                 <div class="wt-dock-tabs">
-                    <button type="button" class="wt-dock-tab ${activeTab === 'sms' ? 'active' : ''}" data-dock-tab="sms">
-                        <span>💬</span><span>Copy nhanh SMS</span>
-                    </button>
-                    <button type="button" class="wt-dock-tab ${activeTab === 'links' ? 'active' : ''}" data-dock-tab="links">
-                        <span>🌐</span><span>Liên kết nhanh</span>
-                    </button>
+                    ${BUILTIN_WORKSPACE_DOCK_TABS.filter((b) => (state.enabledBuiltinDockTabs || DEFAULT_BUILTIN_DOCK_TABS).includes(b.id)).map((b) => `
+                        <button type="button" class="wt-dock-tab ${activeTab === b.id ? 'active' : ''}" data-dock-tab="${esc(b.id)}">
+                            <span>${b.icon}</span><span>${esc(b.title)}</span>
+                        </button>
+                    `).join('')}
                     ${state.customDockTabs.map((ct) => `
                         <button type="button" class="wt-dock-tab ${activeTab === ct.id ? 'active' : ''}" data-dock-tab="${esc(ct.id)}">
                             <span>${esc(ct.icon || '📌')}</span>
@@ -1722,6 +2030,8 @@
                 <button type="button" id="wt-dock-add-btn" class="wt-dock-add-btn" title="Tạo thêm tab tùy biến">+ Thêm tab</button>
             </div>
         `;
+        const newTabsEl = dock.querySelector('.wt-dock-tabs');
+        if (newTabsEl && prevTabsScroll > 0) newTabsEl.scrollLeft = prevTabsScroll;
 
         // Bind tab switching
         dock.querySelectorAll('[data-dock-tab]').forEach((btn) => {
@@ -1856,6 +2166,286 @@
                     if (lnk) openQuickLinkUrls(lnk.url);
                 });
             });
+        }
+
+        if (activeTab === 'announcements') {
+            const aInput = document.getElementById('dock-ann-search');
+            aInput?.addEventListener('input', (e) => {
+                state.dockAnnouncementsSearch = e.target.value;
+                renderCustomDock();
+                const ref = document.getElementById('dock-ann-search');
+                if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
+            });
+            document.getElementById('dock-go-ann')?.addEventListener('click', () => {
+                state.activeDockTab = null;
+                renderCustomDock();
+                navigate('announcements');
+            });
+        }
+
+        if (activeTab === 'docs') {
+            const dInput = document.getElementById('dock-docs-search');
+            dInput?.addEventListener('input', (e) => {
+                state.dockDocsSearch = e.target.value;
+                renderCustomDock();
+                const ref = document.getElementById('dock-docs-search');
+                if (ref) { ref.focus(); ref.setSelectionRange(ref.value.length, ref.value.length); }
+            });
+            const goDocs = () => {
+                state.activeDockTab = null;
+                renderCustomDock();
+                navigate('docs');
+            };
+            document.getElementById('dock-go-docs')?.addEventListener('click', goDocs);
+            document.getElementById('dock-docs-empty-open')?.addEventListener('click', goDocs);
+        }
+
+        if (activeTab === 'notes') {
+            const normSearchDock = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase();
+            const applyDockNoteSearch = () => {
+                const q = normSearchDock(state.noteSearch || '').trim();
+                const infoEl = document.getElementById('dock-note-search-info');
+                let shown = 0;
+                dock.querySelectorAll('[data-dock-note-tab]').forEach((tab) => {
+                    const n = state.personalNotes.find((x) => x.id === tab.getAttribute('data-dock-note-tab'));
+                    const hit = !q || (n && (normSearchDock(n.title).includes(q) || normSearchDock(n.content).includes(q)));
+                    tab.style.display = hit ? '' : 'none';
+                    if (hit) shown += 1;
+                });
+                if (infoEl) {
+                    infoEl.textContent = q ? (shown ? `${shown}/${state.personalNotes.length}` : '0 kết quả') : '';
+                }
+            };
+            document.getElementById('dock-note-search')?.addEventListener('input', (e) => {
+                state.noteSearch = e.target.value;
+                applyDockNoteSearch();
+                if (!normSearchDock(state.noteSearch).trim()) return;
+                const visibleTabs = Array.from(dock.querySelectorAll('[data-dock-note-tab]')).filter((t) => t.style.display !== 'none');
+                if (!visibleTabs.length) return;
+                if (visibleTabs.some((t) => t.getAttribute('data-dock-note-tab') === state.activeNoteId)) return;
+                if (captureNoteDraftFromDom()) scheduleNotesAutosave(300);
+                state.activeNoteId = visibleTabs[0].getAttribute('data-dock-note-tab');
+                renderCustomDock();
+                const ref = document.getElementById('dock-note-search');
+                if (ref) { ref.focus(); try { ref.setSelectionRange(ref.value.length, ref.value.length); } catch (_) { } }
+            });
+            applyDockNoteSearch();
+            setNotesStatus(state.notesStatus || 'saved');
+
+            const dockNoteBodyEl = document.getElementById('dock-note-body');
+            const dockNoteTitleEl = document.getElementById('dock-note-title');
+            dockNoteBodyEl?.addEventListener('input', () => {
+                if (captureNoteDraftFromDom()) scheduleNotesAutosave();
+            });
+            dockNoteTitleEl?.addEventListener('input', () => {
+                if (captureNoteDraftFromDom()) {
+                    const active = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                    const tabLabel = active && dock.querySelector(`[data-dock-note-tab="${active.id}"] .wt-note-tab-label`);
+                    if (tabLabel) tabLabel.textContent = active.title;
+                    scheduleNotesAutosave();
+                }
+            });
+            dockNoteBodyEl?.addEventListener('blur', () => flushNotesAutosave());
+            dockNoteTitleEl?.addEventListener('blur', () => flushNotesAutosave());
+
+            dock.querySelectorAll('[data-dock-note-tab]').forEach((tabBtn) => {
+                tabBtn.addEventListener('click', (e) => {
+                    if (e.target.closest('[data-dock-note-del]')) return;
+                    if (captureNoteDraftFromDom()) scheduleNotesAutosave(300);
+                    state.activeNoteId = tabBtn.getAttribute('data-dock-note-tab');
+                    renderCustomDock();
+                });
+            });
+
+            dock.querySelectorAll('[data-dock-note-del]').forEach((delBtn) => {
+                delBtn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    if (state.personalNotes.length <= 1) return;
+                    const noteId = delBtn.getAttribute('data-dock-note-del');
+                    const targetNote = state.personalNotes.find((n) => n.id === noteId);
+                    if (!targetNote) return;
+                    const ok = await openConfirmDialog({
+                        title: 'Chuyển ghi chú vào Thùng rác',
+                        message: `Chuyển ghi chú "${targetNote.title}" vào Thùng rác? Bạn có thể khôi phục trong vòng 30 ngày tại tab Ghi chú.`,
+                        confirmText: 'Chuyển vào thùng rác',
+                        variant: 'danger'
+                    });
+                    if (!ok) return;
+                    try {
+                        await movePersonalNoteToTrash(targetNote.id);
+                        toast(`Đã chuyển "${targetNote.title}" vào Thùng rác (lưu 30 ngày).`, 'info');
+                        renderCustomDock();
+                    } catch (err) { toast(err.message, 'error'); }
+                });
+            });
+
+            document.getElementById('dock-note-add')?.addEventListener('click', () => {
+                captureNoteDraftFromDom();
+                state.notesDirty = false;
+                const nextNum = state.personalNotes.length + 1;
+                const newNote = {
+                    id: 'note_' + Date.now(),
+                    title: `Ghi chú ${nextNum}`,
+                    content: '',
+                    images: [],
+                    updatedAt: Date.now()
+                };
+                state.personalNotes.push(newNote);
+                state.activeNoteId = newNote.id;
+                savePersonalNotesPrefs();
+                renderCustomDock();
+                document.getElementById('dock-note-title')?.focus();
+            });
+
+            document.getElementById('dock-note-copy')?.addEventListener('click', () => {
+                const val = document.getElementById('dock-note-body')?.value || '';
+                if (!val.trim()) {
+                    toast('Ghi chú đang trống, chưa có nội dung để copy.', 'info');
+                    return;
+                }
+                const title = document.getElementById('dock-note-title')?.value.trim() || 'Ghi chú';
+                copyText(val, `Đã copy: ${title}`);
+            });
+
+            document.getElementById('dock-go-notes')?.addEventListener('click', () => {
+                if (captureNoteDraftFromDom()) flushNotesAutosave();
+                state.activeDockTab = null;
+                renderCustomDock();
+                navigate('notes');
+            });
+
+            const attachImageToDockNote = async (file) => {
+                if (!file) return;
+                captureNoteDraftFromDom();
+                const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                if (!activeNote) return;
+                if (!Array.isArray(activeNote.images)) activeNote.images = [];
+                if (activeNote.images.length >= 6) {
+                    toast('Mỗi ghi chú tối đa 6 hình ảnh để giữ nhẹ bộ nhớ.', 'error');
+                    return;
+                }
+                try {
+                    const b64 = await fileToCompressedNoteImage(file);
+                    activeNote.images.push(b64);
+                    activeNote.updatedAt = Date.now();
+                    await savePersonalNotesPrefs();
+                    toast('Đã dán & lưu ảnh vào ghi chú!', 'success');
+                    renderCustomDock();
+                } catch (err) {
+                    toast(err.message || 'Không thể xử lý hình ảnh.', 'error');
+                }
+            };
+
+            dockNoteBodyEl?.addEventListener('paste', (e) => {
+                const items = e.clipboardData && e.clipboardData.items;
+                if (!items) return;
+                for (const item of items) {
+                    if (item.type && item.type.startsWith('image/')) {
+                        e.preventDefault();
+                        const file = item.getAsFile();
+                        if (file) attachImageToDockNote(file);
+                        return;
+                    }
+                }
+            });
+
+            document.getElementById('dock-note-img-file')?.addEventListener('change', (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (file) attachImageToDockNote(file);
+            });
+
+            dock.querySelectorAll('[data-dock-note-img-view]').forEach((thumb) => {
+                thumb.addEventListener('click', (e) => {
+                    if (e.target.closest('[data-dock-note-img-del]')) return;
+                    const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                    const idx = Number(thumb.getAttribute('data-dock-note-img-view'));
+                    if (activeNote && activeNote.images && activeNote.images[idx]) {
+                        openNoteImagePreviewModal([...activeNote.images], idx, activeNote.title, async (delIdx) => {
+                            captureNoteDraftFromDom();
+                            activeNote.images = activeNote.images.filter((_, i) => i !== delIdx);
+                            activeNote.updatedAt = Date.now();
+                            await savePersonalNotesPrefs();
+                            renderCustomDock();
+                        });
+                    }
+                });
+            });
+
+            dock.querySelectorAll('[data-dock-note-img-del]').forEach((delBtn) => {
+                delBtn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    captureNoteDraftFromDom();
+                    const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId);
+                    const idx = Number(delBtn.getAttribute('data-dock-note-img-del'));
+                    if (!activeNote || !Array.isArray(activeNote.images)) return;
+                    activeNote.images.splice(idx, 1);
+                    activeNote.updatedAt = Date.now();
+                    await savePersonalNotesPrefs();
+                    toast('Đã xóa ảnh khỏi ghi chú.', 'info');
+                    renderCustomDock();
+                });
+            });
+        }
+
+        if (activeTab === 'onboard') {
+            document.getElementById('dock-ob-refresh')?.addEventListener('click', async () => {
+                await checkMyOnboardNotifications(true);
+                renderCustomDock();
+            });
+            document.getElementById('dock-go-onboard')?.addEventListener('click', () => {
+                state.activeDockTab = null;
+                renderCustomDock();
+                navigate('onboard');
+            });
+        }
+
+        if (activeTab === 'schedule') {
+            document.getElementById('dock-lt-refresh')?.addEventListener('click', async () => {
+                state.myMonthLichTrucLoadedMonth = '';
+                await ensureCurrentMonthLichTrucLoaded();
+                renderCustomDock();
+            });
+            document.getElementById('dock-go-schedule')?.addEventListener('click', () => {
+                state.activeDockTab = null;
+                renderCustomDock();
+                navigate('schedule');
+            });
+        }
+
+        if (activeTab === 'reminders') {
+            document.getElementById('dock-rem-add')?.addEventListener('click', () => {
+                openReminderModal(null, () => renderCustomDock());
+            });
+            document.getElementById('dock-go-reminders')?.addEventListener('click', () => {
+                state.activeDockTab = null;
+                renderCustomDock();
+                navigate('reminders');
+            });
+            dock.querySelectorAll('[data-dock-rem-toggle]').forEach((b) => {
+                b.addEventListener('click', async () => {
+                    const id = b.getAttribute('data-dock-rem-toggle');
+                    const target = (state.personalReminders || []).find((x) => x.id === id);
+                    if (!target) return;
+                    target.completed = !target.completed;
+                    target.completedAt = target.completed ? Date.now() : null;
+                    target.updatedAt = Date.now();
+                    await savePersonalRemindersPrefs();
+                    renderCustomDock();
+                });
+            });
+        }
+
+        if (activeTab === 'tool_tip' || activeTab === 'tool_tz' || activeTab === 'tool_urls') {
+            const onlyTool = activeTab === 'tool_tip' ? 'tip' : (activeTab === 'tool_tz' ? 'tz' : 'urls');
+            document.getElementById('dock-go-tools')?.addEventListener('click', () => {
+                state.activeDockTab = null;
+                renderCustomDock();
+                navigate('tools');
+            });
+            const dockToolsBody = document.getElementById('dock-tools-body');
+            if (dockToolsBody) {
+                renderToolsView(dockToolsBody, { compact: true, onlyTool });
+            }
         }
 
         // Custom Tab panel bindings
@@ -2103,63 +2693,109 @@
     }
 
     function openAddCustomDockTabModal() {
-        openModal('Tạo Custom Tab mới', `
-            <form id="wt-add-dock-tab-form" class="wt-stack-md">
-                <div class="wt-grid-2" style="gap:10px;">
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Biểu tượng (Icon)</label>
-                        <select id="dt-icon" class="wt-select">
-                            <option value="📋">📋 Copy nhanh</option>
-                            <option value="🔗">🔗 Link nhanh</option>
-                            <option value="📝">📝 Ghi chú</option>
-                            <option value="⭐">⭐ Yêu thích</option>
-                            <option value="⚡">⚡ Tiện ích</option>
-                            <option value="📞">📞 Liên hệ</option>
-                            <option value="📌">📌 Ghim</option>
-                        </select>
+        const renderModalContent = () => {
+            const enabledSet = new Set(state.enabledBuiltinDockTabs || DEFAULT_BUILTIN_DOCK_TABS);
+            const presetsHtml = BUILTIN_WORKSPACE_DOCK_TABS.map((b) => {
+                const isOn = enabledSet.has(b.id);
+                return `
+                    <button type="button" class="wt-dock-preset-btn ${isOn ? 'is-active' : ''}" data-preset-dock-id="${esc(b.id)}">
+                        <span class="wt-dock-preset-icon">${b.icon}</span>
+                        <span class="wt-dock-preset-info">
+                            <span class="wt-dock-preset-title">${esc(b.title)}</span>
+                            <span class="wt-dock-preset-desc">${esc(b.desc)}</span>
+                        </span>
+                        <span class="wt-dock-preset-state">${isOn ? '✓ Đang bật' : '+ Thêm'}</span>
+                    </button>
+                `;
+            }).join('');
+
+            openModal('Thêm Custom Tab', `
+                <div class="wt-dock-modal-split">
+                    <div class="wt-dock-presets-col">
+                        <div style="font-size:12.5px;font-weight:800;margin-bottom:4px;">📌 Lối tắt Không gian làm việc</div>
+                        <div style="font-size:11.5px;color:var(--wt-text-muted);margin-bottom:10px;">Bấm để bật / tắt nhanh trên thanh Custom Tab bên dưới.</div>
+                        <div class="wt-stack-sm" style="gap:7px;">
+                            ${presetsHtml}
+                        </div>
                     </div>
-                    <div>
-                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Loại nội dung</label>
-                        <select id="dt-type" class="wt-select">
-                            <option value="snippets">Danh sách Copy nhanh</option>
-                            <option value="links">Danh sách Link mở nhanh</option>
-                            <option value="note">Bảng Ghi chú riêng</option>
-                        </select>
+                    <div class="wt-dock-create-col">
+                        <div style="font-size:12.5px;font-weight:800;margin-bottom:10px;">✨ Hoặc tạo Custom Tab mới</div>
+                        <form id="wt-add-dock-tab-form" class="wt-stack-md">
+                            <div class="wt-grid-2" style="gap:10px;">
+                                <div>
+                                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Biểu tượng (Icon)</label>
+                                    <select id="dt-icon" class="wt-select">
+                                        <option value="📋">📋 Copy nhanh</option>
+                                        <option value="🔗">🔗 Link nhanh</option>
+                                        <option value="📝">📝 Ghi chú</option>
+                                        <option value="⭐">⭐ Yêu thích</option>
+                                        <option value="⚡">⚡ Tiện ích</option>
+                                        <option value="📞">📞 Liên hệ</option>
+                                        <option value="📌">📌 Ghim</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Loại nội dung</label>
+                                    <select id="dt-type" class="wt-select">
+                                        <option value="snippets">Danh sách Copy nhanh</option>
+                                        <option value="links">Danh sách Link mở nhanh</option>
+                                        <option value="note">Bảng Ghi chú riêng</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div>
+                                <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tên Tab *</label>
+                                <input id="dt-title" class="wt-input" type="text" maxlength="32" placeholder="VD: Câu trả lời nhanh, Link CRM, Checklist ca trực..." required>
+                            </div>
+                            <div class="wt-row" style="justify-content:flex-end;gap:8px;">
+                                <button type="button" class="wt-btn" id="dt-cancel">Đóng</button>
+                                <button type="submit" class="wt-btn wt-btn-primary">➕ Tạo Tab</button>
+                            </div>
+                        </form>
                     </div>
                 </div>
-                <div>
-                    <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tên Tab *</label>
-                    <input id="dt-title" class="wt-input" type="text" maxlength="32" placeholder="VD: Câu trả lời nhanh, Link CRM, Checklist ca trực..." required>
-                </div>
-                <div class="wt-row" style="justify-content:flex-end;gap:8px;">
-                    <button type="button" class="wt-btn" id="dt-cancel">Huỷ</button>
-                    <button type="submit" class="wt-btn wt-btn-primary">➕ Tạo Tab</button>
-                </div>
-            </form>
-        `, () => {
-            document.getElementById('dt-cancel')?.addEventListener('click', closeModal);
-            document.getElementById('wt-add-dock-tab-form')?.addEventListener('submit', (e) => {
-                e.preventDefault();
-                const title = document.getElementById('dt-title').value.trim();
-                const icon = document.getElementById('dt-icon').value;
-                const type = document.getElementById('dt-type').value;
-                if (!title) return;
-                const newTab = {
-                    id: 'dock_' + Date.now(),
-                    icon,
-                    title,
-                    type,
-                    items: [],
-                    content: ''
-                };
-                state.customDockTabs.push(newTab);
-                state.activeDockTab = newTab.id;
-                saveCustomDockPrefs();
-                closeModal();
-                renderCustomDock();
-                toast(`Đã tạo tab "${title}"!`, 'success');
-            });
-        });
+            `, () => {
+                document.querySelectorAll('[data-preset-dock-id]').forEach((btn) => {
+                    btn.addEventListener('click', () => {
+                        const pid = btn.getAttribute('data-preset-dock-id');
+                        const cur = new Set(state.enabledBuiltinDockTabs || DEFAULT_BUILTIN_DOCK_TABS);
+                        if (cur.has(pid)) {
+                            cur.delete(pid);
+                            if (state.activeDockTab === pid) state.activeDockTab = null;
+                        } else {
+                            cur.add(pid);
+                        }
+                        state.enabledBuiltinDockTabs = BUILTIN_WORKSPACE_DOCK_TABS.map((b) => b.id).filter((id) => cur.has(id));
+                        saveCustomDockPrefs();
+                        renderCustomDock();
+                        renderModalContent();
+                    });
+                });
+                document.getElementById('dt-cancel')?.addEventListener('click', closeModal);
+                document.getElementById('wt-add-dock-tab-form')?.addEventListener('submit', (e) => {
+                    e.preventDefault();
+                    const title = document.getElementById('dt-title').value.trim();
+                    const icon = document.getElementById('dt-icon').value;
+                    const type = document.getElementById('dt-type').value;
+                    if (!title) return;
+                    const newTab = {
+                        id: 'dock_' + Date.now(),
+                        icon,
+                        title,
+                        type,
+                        items: [],
+                        content: ''
+                    };
+                    state.customDockTabs.push(newTab);
+                    state.activeDockTab = newTab.id;
+                    saveCustomDockPrefs();
+                    closeModal();
+                    renderCustomDock();
+                    toast(`Đã tạo tab "${title}"!`, 'success');
+                });
+            }, { maxWidth: '760px' });
+        };
+        renderModalContent();
     }
 
     function openAddCustomDockItemModal(tab) {
@@ -2532,6 +3168,46 @@
             const colDate = new Date(Number(yyyy), Number(mm) - 1, Number(dd));
             if (colDate < todayStart || colDate > sundayEnd) continue;
 
+            const shiftVal = String(myRow[col] ?? '').trim();
+            if (!shiftVal || shiftVal === 'x' || shiftVal === 'X') continue;
+
+            const diffDays = Math.round((colDate.getTime() - todayStart.getTime()) / 86400000);
+            shifts.push({
+                dateStr: `${dd}/${mm}/${yyyy}`,
+                dayLabel: dayLabels[colDate.getDay()] || '',
+                shiftTime: shiftVal,
+                diffDays
+            });
+        }
+        return shifts;
+    }
+
+    function getMyThisMonthLichTrucShifts() {
+        const myName = getMyLichTrucStaffName();
+        if (!myName) return [];
+        const rows = (state.myMonthLichTrucRows && state.myMonthLichTrucRows.length > 0)
+            ? state.myMonthLichTrucRows
+            : state.lichTrucRows;
+        if (!Array.isArray(rows) || rows.length < 2) return [];
+
+        const header = Array.isArray(rows[0]) ? rows[0] : [];
+        const myKey = myName.toLowerCase();
+        const myRow = rows.slice(1).find(
+            (r) => Array.isArray(r) && String(r[0] ?? '').trim().toLowerCase() === myKey
+        );
+        if (!myRow) return [];
+
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const dayLabels = ['Chủ nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
+        const shifts = [];
+
+        for (let col = 1; col < header.length; col++) {
+            const hText = String(header[col] ?? '');
+            const dateMatch = hText.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+            if (!dateMatch) continue;
+            const [, dd, mm, yyyy] = dateMatch;
+            const colDate = new Date(Number(yyyy), Number(mm) - 1, Number(dd));
             const shiftVal = String(myRow[col] ?? '').trim();
             if (!shiftVal || shiftVal === 'x' || shiftVal === 'X') continue;
 
@@ -3209,6 +3885,10 @@
         document.querySelectorAll('[data-live-date-tz]').forEach((el) => {
             el.textContent = fmtDate(el.getAttribute('data-live-date-tz'));
         });
+        if (!state.onboardMonCountdownTimer && (document.getElementById('ob-user-countdown') || document.getElementById('wt-ob-mon-countdown'))) {
+            updateOnboardMonCountdownText();
+        }
+        tickReminderTimers();
     }
 
     function startClocks() {
@@ -4559,7 +5239,7 @@
                     </div>
                 </section>
 
-                <div class="wt-grid-2" style="margin-top:6px;">
+                <div style="margin-top:6px;">
                     <!-- Check ID Information -->
                     <section class="wt-card wt-card-titled">
                     <span class="wt-card-float-title">🔎 Check ID Information</span>
@@ -4631,60 +5311,6 @@
                         </div>
                     </div>
                 </section>
-
-                    <!-- Personal Notes (Multi-Note + Copy) -->
-                    ${(() => {
-                        if (!state.personalNotes.length) loadPersonalNotesPrefs();
-                        const activeNote = state.personalNotes.find((n) => n.id === state.activeNoteId) || state.personalNotes[0];
-                        return `
-                            <section class="wt-card wt-card-titled" style="display:flex;flex-direction:column;">
-                                <span class="wt-card-float-title">📝 Ghi chú nhanh cá nhân</span>
-                                <div class="wt-row" style="gap:8px;margin-bottom:10px;align-items:center;flex-wrap:wrap;">
-                                    <div style="flex:1;min-width:160px;display:flex;align-items:center;gap:6px;">
-                                        <input id="dash-note-search" class="wt-input" style="flex:1;padding:6px 12px;font-size:12.5px;" type="search" placeholder="🔍 Tìm trong tất cả ghi chú (tiêu đề & nội dung)..." value="${esc(state.noteSearch || '')}" autocomplete="off">
-                                        <span id="dash-note-search-info" style="font-size:11px;color:var(--wt-text-muted);white-space:nowrap;"></span>
-                                    </div>
-                                    <div class="wt-row" style="gap:6px;align-items:center;">
-                                        <span id="dash-note-status" style="font-size:15px;font-weight:800;color:var(--wt-success);cursor:default;padding:0 4px;" title="Đã lưu & đồng bộ tự động">✓</span>
-                                        <button type="button" id="dash-copy-note" class="wt-btn wt-btn-sm" title="Copy nội dung ghi chú đang mở">📋</button>
-                                    </div>
-                                </div>
-                                <div class="wt-note-layout">
-                                    <div class="wt-note-sidebar">
-                                        <div class="wt-note-tabs">
-                                            <button type="button" id="dash-add-note" class="wt-note-tab-add" title="Tạo ghi chú mới">➕ Tạo ghi chú mới</button>
-                                            ${state.personalNotes.map((n) => `
-                                                <div class="wt-note-tab ${n.id === activeNote.id ? 'active' : ''}" data-note-tab="${esc(n.id)}" role="button" tabindex="0" title="${esc(n.title)}">
-                                                    <span class="wt-note-tab-label">${esc(n.title)}</span>
-                                                    ${state.personalNotes.length > 1 ? `<button type="button" class="wt-note-tab-del" data-note-del-id="${esc(n.id)}" title="Chuyển ghi chú này vào Thùng rác (lưu 30 ngày)">🗑</button>` : ''}
-                                                </div>
-                                            `).join('')}
-                                        </div>
-                                    </div>
-                                    <div class="wt-note-editor">
-                                        <div class="wt-row" style="gap:6px;">
-                                            <input id="dash-note-title" class="wt-input" style="flex:1;padding:6px 10px;font-size:12.5px;font-weight:700;" type="text" maxlength="50" value="${esc(activeNote.title)}" placeholder="Tiêu đề ghi chú...">
-                                            <label class="wt-btn wt-btn-sm" style="cursor:pointer;" title="Chèn ảnh (hoặc bấm Ctrl+V trực tiếp vào ô ghi chú)">
-                                                🖼️
-                                                <input id="dash-note-img-file" type="file" accept="image/*" style="display:none;">
-                                            </label>
-                                        </div>
-                                        <textarea id="dash-personal-note" class="wt-textarea" style="flex:1;min-height:175px;" placeholder="Nhập ghi chú hoặc bấm Ctrl+V để dán trực tiếp hình ảnh (tự lưu dạng mã Base64 lên Supabase)...">${esc(activeNote.content)}</textarea>
-                                        ${Array.isArray(activeNote.images) && activeNote.images.length ? `
-                                            <div class="wt-note-images">
-                                                ${activeNote.images.map((imgSrc, imgIdx) => `
-                                                    <div class="wt-note-img-thumb" data-note-img-view="${imgIdx}" title="Bấm để xem ảnh lớn">
-                                                        <img src="${imgSrc}" alt="Ảnh #${imgIdx + 1}">
-                                                        <button type="button" class="wt-note-img-del" data-note-img-del="${imgIdx}" title="Xóa ảnh này">✕</button>
-                                                    </div>
-                                                `).join('')}
-                                            </div>
-                                        ` : ''}
-                                    </div>
-                                </div>
-                            </section>
-                        `;
-                    })()}
                 </div>
 
                 <!-- New Staff Guide (keeps unread reminder until clicked once) -->
@@ -7716,25 +8342,52 @@
         return Array.from(byUser.values()).sort((a, b) => (b.inWindow - a.inWindow) || (b.total - a.total) || a.name.localeCompare(b.name, 'vi'));
     }
 
+    function getOnboardCountdownDisplay() {
+        const sec = Number(state.onboardFetchConfig?.intervalSeconds) || 0;
+        if (sec > 0 && state.onboardNextFetchAt > 0) {
+            const rem = Math.max(0, Math.ceil((state.onboardNextFetchAt - Date.now()) / 1000));
+            return {
+                sec,
+                rem,
+                text: `Tiếp theo sau ${rem}s`,
+                shortText: `${rem}s`,
+                userText: `Cập nhật sau ${rem}s`
+            };
+        }
+        if (sec > 0) {
+            return {
+                sec,
+                rem: sec,
+                text: `Mỗi ${formatOnboardIntervalLabel(sec)}`,
+                shortText: `${sec}s`,
+                userText: `Tự động mỗi ${formatOnboardIntervalLabel(sec)}`
+            };
+        }
+        return {
+            sec: 0,
+            rem: 0,
+            text: 'Đang tạm dừng',
+            shortText: 'Off',
+            userText: 'Tự động làm mới: Tắt'
+        };
+    }
+
     function updateOnboardMonCountdownText() {
         const el = document.getElementById('wt-ob-mon-countdown');
         const pillCountdown = document.getElementById('wt-ob-mon-pill-cd');
+        const userCountdown = document.getElementById('ob-user-countdown');
+        const userPill = document.getElementById('ob-user-countdown-pill');
         const winCountEl = document.querySelector('[data-ob-mon="window-count"]');
         const winLabelEl = document.querySelector('[data-ob-mon="window-label"]');
 
-        const sec = Number(state.onboardFetchConfig?.intervalSeconds) || 0;
-        let text = 'Đang tạm dừng';
-        let shortText = 'Off';
-        if (sec > 0 && state.onboardNextFetchAt > 0) {
-            const rem = Math.max(0, Math.ceil((state.onboardNextFetchAt - Date.now()) / 1000));
-            text = `Tiếp theo sau ${rem}s`;
-            shortText = `${rem}s`;
-        } else if (sec > 0) {
-            text = `Mỗi ${formatOnboardIntervalLabel(sec)}`;
-            shortText = `${sec}s`;
+        const cd = getOnboardCountdownDisplay();
+        if (el) el.textContent = cd.text;
+        if (pillCountdown) pillCountdown.textContent = cd.shortText;
+        if (userCountdown) userCountdown.textContent = cd.userText;
+        if (userPill) {
+            userPill.classList.toggle('is-off', cd.sec <= 0);
+            userPill.classList.toggle('is-soon', cd.sec > 0 && cd.rem <= 5);
         }
-        if (el) el.textContent = text;
-        if (pillCountdown) pillCountdown.textContent = shortText;
 
         const windowSec = getActiveMonitorWindowSec();
         const windowCount = countOnboardFetchesInWindow(windowSec, state.onboardFetchUserFilter);
@@ -9596,6 +10249,10 @@
             });
         }
 
+        if (state.onboardSelectedStaff instanceof Set) {
+            columns = columns.filter((c) => state.onboardSelectedStaff.has(String(c.id)));
+        }
+
         if (state.onboardOnlyBusy) {
             columns = columns.filter((c) => c.events.length > 0);
         }
@@ -9774,13 +10431,64 @@
                     </div>
 
                     <div class="wt-ob-filters">
-                        <label class="wt-ob-toggle">
-                            <input type="checkbox" id="ob-only-busy" ${state.onboardOnlyBusy ? 'checked' : ''}>
-                            <span>Chỉ NV có lịch</span>
-                        </label>
-                        <button type="button" id="ob-fit-toggle" class="wt-btn wt-btn-sm ${isFitAll ? 'wt-btn-primary' : ''}" title="Chuyển giữa chế độ thấy toàn bộ cột nhân viên trên 1 màn hình và chế độ cột rộng">
-                            ${isFitAll ? '📐 Đủ tất cả cột' : '↔ Cột rộng'}
-                        </button>
+                        ${(() => {
+                            const allRes = state.onboardResources || [];
+                            const totalOb = allRes.length;
+                            const obSelSet = state.onboardSelectedStaff instanceof Set ? state.onboardSelectedStaff : null;
+                            const obSelCount = obSelSet ? allRes.filter((r) => obSelSet.has(String(r.id))).length : totalOb;
+                            const isObFiltered = Boolean((obSelSet && obSelCount < totalOb) || state.onboardOnlyBusy);
+                            const allObChecked = !obSelSet || (totalOb > 0 && obSelCount === totalOb);
+                            const obQ = (state.onboardStaffFilter || '').trim().toLowerCase();
+                            const ddRes = allRes.filter((r) => !obQ || String(r.title || '').toLowerCase().includes(obQ));
+                            const myObId = myIdentity?.staffId ? String(myIdentity.staffId) : '';
+                            return `
+                                <div class="wt-lt-combo" id="ob-staff-combo">
+                                    <div class="wt-lt-combo-box ${state.onboardStaffDropdownOpen ? 'is-open' : ''}">
+                                        <input id="ob-staff-filter" class="wt-lt-combo-input" type="text" autocomplete="off" placeholder="🔍 Lọc nhân viên..." value="${esc(state.onboardStaffFilter || '')}">
+                                        ${state.onboardStaffFilter ? `<button type="button" id="ob-staff-clear-q" class="wt-lt-combo-clear" title="Xóa từ khóa">✕</button>` : ''}
+                                        <button type="button" id="ob-staff-dd-toggle" class="wt-lt-combo-count ${isObFiltered ? 'is-filtered' : ''}" title="Chọn nhân viên hiển thị (${obSelCount}/${totalOb})">
+                                            <span>${obSelCount}/${totalOb}</span>
+                                            <span style="font-size:10px;opacity:0.8;">▾</span>
+                                        </button>
+                                    </div>
+                                    <div id="ob-staff-dropdown" class="wt-lt-combo-dropdown ${state.onboardStaffDropdownOpen ? '' : 'hidden-el'}">
+                                        <div class="wt-lt-combo-dd-head">
+                                            <label class="wt-lt-combo-all-row">
+                                                <input type="checkbox" id="ob-dd-all-staffs" ${allObChecked ? 'checked' : ''}>
+                                                <span>Tất cả (${obSelCount}/${totalOb})</span>
+                                            </label>
+                                            ${myObId ? `
+                                                <button type="button" id="ob-dd-only-me" class="wt-btn wt-btn-sm" style="padding:2px 8px;font-size:11px;">
+                                                    ${obSelSet && obSelSet.size === 1 && obSelSet.has(myObId) ? 'Hiện tất cả' : 'Chỉ tôi'}
+                                                </button>
+                                            ` : ''}
+                                        </div>
+                                        <div class="wt-lt-combo-dd-head" style="border-top:none;padding-top:4px;padding-bottom:6px;">
+                                            <label class="wt-lt-combo-all-row" style="font-size:12px;color:var(--wt-text-secondary);">
+                                                <input type="checkbox" id="ob-only-busy" ${state.onboardOnlyBusy ? 'checked' : ''}>
+                                                <span>Chỉ NV có lịch</span>
+                                            </label>
+                                        </div>
+                                        <div class="wt-lt-combo-dd-list" id="ob-staff-dd-list">
+                                            ${ddRes.length === 0
+                                                ? `<div style="padding:12px;text-align:center;font-size:12px;color:var(--wt-text-muted);">${totalOb === 0 && state.onboardLoading ? 'Đang tải danh sách nhân viên...' : 'Không tìm thấy nhân viên.'}</div>`
+                                                : ddRes.map((r) => {
+                                                    const rid = String(r.id);
+                                                    const checked = !obSelSet || obSelSet.has(rid);
+                                                    return `
+                                                        <label class="wt-lt-combo-item ${checked ? 'is-checked' : ''}">
+                                                            <input type="checkbox" data-ob-staff-id="${esc(rid)}" ${checked ? 'checked' : ''}>
+                                                            <span class="wt-lt-combo-item-text">
+                                                                <span class="wt-lt-combo-item-main">${esc(r.title)}</span>
+                                                            </span>
+                                                        </label>
+                                                    `;
+                                                }).join('')}
+                                        </div>
+                                    </div>
+                                </div>
+                            `;
+                        })()}
                     </div>
 
                     <div class="wt-row">
@@ -9798,6 +10506,11 @@
                     <div class="wt-ob-pills">
                         <span class="wt-ob-pill">👥 <strong>${columns.length}</strong> / ${state.onboardResources.length} nhân viên</span>
                         <span class="wt-ob-pill">📅 <strong>${counts.total}</strong> lịch hẹn</span>
+                        ${(() => {
+                            const cd = getOnboardCountdownDisplay();
+                            const cls = cd.sec <= 0 ? 'is-off' : (cd.rem <= 5 ? 'is-soon' : '');
+                            return `<span class="wt-ob-pill wt-ob-pill-countdown ${cls}" id="ob-user-countdown-pill" title="Thời gian đếm ngược tới lần tự động lấy dữ liệu mới tiếp theo">⏱ <strong id="ob-user-countdown">${esc(cd.userText)}</strong></span>`;
+                        })()}
                     </div>
                     <div>
                         <span>Chế độ <strong>Chỉ xem</strong> • Múi giờ <strong>Central Time (CT)</strong>${state.onboardLastUpdated ? ` • Cập nhật ${esc(state.onboardLastUpdated)}` : ''}</span>
@@ -9817,7 +10530,7 @@
                             : columns.length === 0
                                 ? `<div class="wt-card" style="text-align:center;padding:36px;color:var(--wt-text-muted);">Không có cột nhân viên nào phù hợp với bộ lọc hiện tại.</div>`
                                 : `<div class="wt-ob-board-wrap" id="wt-ob-board-wrap">
-                                        <div class="wt-ob-grid ${isFitAll ? 'is-fit-all' : ''}">
+                                        <div class="wt-ob-grid is-fit-all">
                                             <div class="wt-ob-time-col">
                                                 <div class="wt-ob-corner"><span>CT</span></div>
                                                 <div class="wt-ob-time-body" style="height:${gridTotalPx}px;">
@@ -9861,13 +10574,96 @@
             state.onboardOnlyBusy = e.target.checked;
             renderOnboardView(el);
         });
-        document.getElementById('ob-fit-toggle')?.addEventListener('click', () => {
-            state.onboardFitAll = !(state.onboardFitAll !== false);
-            renderOnboardView(el);
-        });
         document.getElementById('ob-identity-btn')?.addEventListener('click', () => {
             openOnboardIdentityModal();
         });
+
+        // Onboard Staff Checkbox Filter Combobox
+        const persistObSelectedStaff = () => {
+            try {
+                if (state.onboardSelectedStaff instanceof Set) {
+                    localStorage.setItem('wt4_ob_selected_staff', JSON.stringify(Array.from(state.onboardSelectedStaff)));
+                } else {
+                    localStorage.removeItem('wt4_ob_selected_staff');
+                }
+            } catch (_) { }
+        };
+        const obComboEl = document.getElementById('ob-staff-combo');
+        const obDdEl = document.getElementById('ob-staff-dropdown');
+        const obComboBoxEl = obComboEl?.querySelector('.wt-lt-combo-box');
+        const obFilterInp = document.getElementById('ob-staff-filter');
+
+        const openObDropdown = () => {
+            state.onboardStaffDropdownOpen = true;
+            obDdEl?.classList.remove('hidden-el');
+            obComboBoxEl?.classList.add('is-open');
+        };
+        const closeObDropdown = () => {
+            state.onboardStaffDropdownOpen = false;
+            obDdEl?.classList.add('hidden-el');
+            obComboBoxEl?.classList.remove('is-open');
+        };
+
+        document.getElementById('ob-staff-dd-toggle')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (state.onboardStaffDropdownOpen) closeObDropdown();
+            else openObDropdown();
+        });
+        obFilterInp?.addEventListener('focus', () => openObDropdown());
+        obFilterInp?.addEventListener('input', (e) => {
+            state.onboardStaffFilter = e.target.value;
+            state.onboardStaffDropdownOpen = true;
+            renderOnboardView(el);
+            const inp = document.getElementById('ob-staff-filter');
+            if (inp) { inp.focus(); try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch (_) { } }
+        });
+        document.getElementById('ob-staff-clear-q')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            state.onboardStaffFilter = '';
+            renderOnboardView(el);
+            document.getElementById('ob-staff-filter')?.focus();
+        });
+        document.getElementById('ob-dd-all-staffs')?.addEventListener('change', (e) => {
+            state.onboardSelectedStaff = e.target.checked ? null : new Set();
+            persistObSelectedStaff();
+            renderOnboardView(el);
+        });
+        document.getElementById('ob-dd-only-me')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const myId = myIdentity?.staffId ? String(myIdentity.staffId) : '';
+            if (!myId) return;
+            const cur = state.onboardSelectedStaff;
+            if (cur instanceof Set && cur.size === 1 && cur.has(myId)) {
+                state.onboardSelectedStaff = null;
+            } else {
+                state.onboardSelectedStaff = new Set([myId]);
+            }
+            persistObSelectedStaff();
+            renderOnboardView(el);
+        });
+        el.querySelectorAll('[data-ob-staff-id]').forEach((cb) => {
+            cb.addEventListener('change', () => {
+                const rid = String(cb.getAttribute('data-ob-staff-id') || '');
+                const allIds = (state.onboardResources || []).map((r) => String(r.id));
+                let nextSet = state.onboardSelectedStaff instanceof Set
+                    ? new Set(state.onboardSelectedStaff)
+                    : new Set(allIds);
+                if (cb.checked) nextSet.add(rid);
+                else nextSet.delete(rid);
+                state.onboardSelectedStaff = nextSet.size >= allIds.length ? null : nextSet;
+                persistObSelectedStaff();
+                renderOnboardView(el);
+            });
+        });
+        if (state.onboardStaffDropdownOpen) {
+            const onDocClickOb = (ev) => {
+                if (obComboEl && !obComboEl.contains(ev.target)) {
+                    closeObDropdown();
+                    document.removeEventListener('click', onDocClickOb);
+                }
+            };
+            setTimeout(() => document.addEventListener('click', onDocClickOb), 0);
+        }
         document.getElementById('ob-assign-staff-btn')?.addEventListener('click', () => {
             openAssignOnboardStaffModal();
         });
@@ -10993,7 +11789,7 @@
                                 <span class="wt-lt-id-text">${myShortLichTrucName ? esc(myShortLichTrucName) : 'Tôi là ai?'}</span>
                             </button>
                             ${isManagerOrAdmin() ? `<button type="button" id="lt-assign-staff-btn" class="wt-btn wt-btn-sm" style="display:inline-flex;flex-direction:column;align-items:center;line-height:1.12;padding:3px 9px;height:34px;justify-content:center;" title="Gán sẵn tên Lịch trực cho các thành viên"><span style="font-size:11.5px;">🛠 Gán nhân viên</span><span style="font-size:9px;font-weight:500;color:var(--wt-text-muted);">Chỉ Admin &amp; Manager thấy</span></button>` : ''}
-                            <button type="button" id="lt-copy-rows" class="wt-btn wt-btn-sm wt-lt-icon-btn ${isChamCongMode ? 'wt-btn-primary' : ''}" title="${isChamCongMode ? 'Copy các dòng chấm công (tự đổi Ngày sang =DATE(yyyy,mm,dd) cho Google Sheet)' : 'Copy các dòng lịch trực đang hiển thị'}" aria-label="Copy">📋</button>
+                            <button type="button" id="lt-copy-rows" class="wt-btn wt-btn-sm wt-lt-icon-btn" title="${isChamCongMode ? 'Copy các dòng chấm công (tự đổi Ngày sang =DATE(yyyy,mm,dd) cho Google Sheet)' : 'Copy các dòng lịch trực đang hiển thị'}" aria-label="Copy">📋</button>
                             ${sheetUrl ? `<a class="wt-btn wt-btn-sm wt-lt-icon-btn" href="${esc(sheetUrl)}" target="_blank" rel="noopener noreferrer" title="Mở Google Sheet gốc" aria-label="Google Sheet"><svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path fill="#0F9D58" d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path fill="#87CEAC" d="M14.5 2v5.5H20L14.5 2z"/><path fill="#FFFFFF" d="M7.5 11h9v1.5h-9V11zm0 3h9v1.5h-9V14zm0 3h9v1.5h-9V17zm3.5-6h1.5v7.5H11V11z"/></svg></a>` : ''}
                             <button type="button" id="lt-refresh" class="wt-btn wt-btn-sm wt-lt-icon-btn" title="Làm mới dữ liệu Lịch trực" aria-label="Làm mới">🔄</button>
                         </div>
@@ -11124,7 +11920,12 @@
                                         if (pos === 0) {
                                             return `<th>
                                                 <div class="wt-lt-th-first">
-                                                    <div>${formatCellHtml(h)}</div>
+                                                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                                                        <div>${formatCellHtml(h)}</div>
+                                                        <button type="button" id="lt-name-mode-btn" class="wt-btn wt-btn-sm ${state.lichTrucShortName ? 'wt-btn-primary' : ''}" style="padding:2px 7px;font-size:10.5px;line-height:1.25;white-space:nowrap;" title="${state.lichTrucShortName ? 'Đang hiển thị Short Name — bấm để chuyển về Full Name' : 'Đang hiển thị Full Name — bấm để rút gọn tên'}">
+                                                            ${state.lichTrucShortName ? 'Short Name' : 'Full Name'}
+                                                        </button>
+                                                    </div>
                                                     ${movingRowKey ? `<button type="button" class="wt-lt-insert-below-btn wt-lt-insert-top-btn" data-lt-insert-top="1" title="Đặt hàng đang di chuyển lên đầu bảng">↑ Đặt lên đầu</button>` : ''}
                                                 </div>
                                             </th>`;
@@ -11159,9 +11960,16 @@
                                             const rawVal = cleanCell(row[colIdx] ?? '');
                                             const hasShift = pos > 0 && !isSubHeader && rawVal.trim() !== '';
                                             if (pos === 0 && !isSubHeader) {
+                                                const displayVal = state.lichTrucShortName
+                                                    ? (() => {
+                                                        const cleaned = rawVal.replace(/\s*\([^)]*\)/g, '').replace(/\s+\bLeader\b/gi, '').trim();
+                                                        const initials = cleaned.split(/\s+/).filter(Boolean).map((w) => w[0].toUpperCase()).join('');
+                                                        return initials || rawVal;
+                                                    })()
+                                                    : rawVal;
                                                 const nameHtml = isMine
-                                                    ? `<span class="wt-lt-my-name">★ ${formatCellHtml(rawVal)} <span class="wt-self-pill">Bạn</span></span>`
-                                                    : `<span class="wt-lt-row-name">${formatCellHtml(rawVal)}</span>`;
+                                                    ? `<span class="wt-lt-my-name" title="${esc(rawVal)}">★ ${formatCellHtml(displayVal)} <span class="wt-self-pill">Bạn</span></span>`
+                                                    : `<span class="wt-lt-row-name" title="${esc(rawVal)}">${formatCellHtml(displayVal)}</span>`;
                                                 return `<td class="wt-lt-staff-col">
                                                     <div class="wt-lt-row-cell">
                                                         <div class="wt-lt-row-actions">
@@ -11586,6 +12394,11 @@
 
         document.getElementById('lt-identity-btn')?.addEventListener('click', openLichTrucIdentityModal);
         document.getElementById('lt-assign-staff-btn')?.addEventListener('click', openAssignLichTrucStaffModal);
+        document.getElementById('lt-name-mode-btn')?.addEventListener('click', () => {
+            state.lichTrucShortName = !state.lichTrucShortName;
+            try { localStorage.setItem('wt4_lt_short_name', state.lichTrucShortName ? '1' : '0'); } catch (_) {}
+            renderScheduleView(el);
+        });
 
         // Unified Search + Multi-select Dropdown Combobox handlers
         const comboEl = document.getElementById('lt-staff-combo');
@@ -11727,13 +12540,27 @@
     // VIEW 7: HANDY TOOLS (TIP SPLITTER + TIMEZONE CONVERTER TO TEXAS)
     // ========================================================================
 
-    function renderToolsView(el) {
+    function renderToolsView(el, opts = {}) {
+        const isCompact = Boolean(opts.compact);
+        const onlyTool = opts.onlyTool || '';
+        const showTip = !onlyTool || onlyTool === 'tip';
+        const showTz = !onlyTool || onlyTool === 'tz';
+        const showUrls = !onlyTool || onlyTool === 'urls';
         const totalAmt = state.tipRows.reduce((s, r) => s + (parseFloat(r.amount) || 0), 0);
         const totalTip = parseFloat(state.tipTotal) || 0;
+        const multiUrlDraft = state.multiUrlDraft || '';
+        const multiUrlPrivacy = state.multiUrlPrivacy || 'normal'; // 'normal' | 'incognito'
+        const multiUrlTarget = state.multiUrlTarget || 'background'; // 'background' | 'new_window'
+        const parseMultiUrls = (raw) => String(raw || '')
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((u) => (/^https?:\/\//i.test(u) ? u : `https://${u}`));
+        const parsedUrls = parseMultiUrls(multiUrlDraft);
 
         el.innerHTML = `
-            <div class="wt-grid-2">
-                <!-- Tip Splitter -->
+            <div class="${onlyTool ? '' : (isCompact ? 'wt-dock-tools-grid' : 'wt-grid-2')}">
+                ${showTip ? `<!-- Tip Splitter -->
                 <section class="wt-card">
                     <div class="wt-card-header">
                         <h3 class="wt-card-title">💰 Tip Splitter (Chia Tip theo doanh thu)</h3>
@@ -11761,8 +12588,8 @@
                                             <tr>
                                                 <td><input class="wt-input" style="padding:6px 8px;" data-tip-name="${idx}" value="${esc(r.name)}"></td>
                                                 <td><input class="wt-input" style="padding:6px 8px;" type="number" step="0.01" data-tip-amt="${idx}" value="${esc(r.amount)}" placeholder="0"></td>
-                                                <td>${pct.toFixed(1)}%</td>
-                                                <td><b style="color:var(--wt-accent);">$${share.toFixed(2)}</b></td>
+                                                <td data-tip-pct="${idx}">${pct.toFixed(1)}%</td>
+                                                <td><b data-tip-share="${idx}" style="color:var(--wt-accent);">$${share.toFixed(2)}</b></td>
                                                 <td><button type="button" class="wt-btn wt-btn-sm wt-btn-danger" data-tip-del="${idx}">✕</button></td>
                                             </tr>
                                         `;
@@ -11770,13 +12597,13 @@
                                 </tbody>
                             </table>
                         </div>
-                        <div style="font-size:13px;color:var(--wt-text-secondary);">
+                        <div id="tip-summary-line" style="font-size:13px;color:var(--wt-text-secondary);">
                             Tổng doanh thu: <b>$${totalAmt.toFixed(2)}</b> • Tổng Tip chia: <b>$${totalTip.toFixed(2)}</b>
                         </div>
                     </div>
-                </section>
+                </section>` : ''}
 
-                <!-- Appointment Timezone Converter -->
+                ${showTz ? `<!-- Appointment Timezone Converter -->
                 <section class="wt-card">
                     <div class="wt-card-header">
                         <h3 class="wt-card-title">🕒 Quy đổi giờ hẹn sang giờ Texas (Houston)</h3>
@@ -11811,47 +12638,84 @@
                             Chọn múi giờ &amp; thời gian rồi bấm Quy đổi
                         </div>
                     </div>
-                </section>
+                </section>` : ''}
+
+                ${showUrls ? `<!-- Multi-URL Opener -->
+                <section class="wt-card" style="${isCompact || onlyTool ? '' : 'grid-column: 1 / -1;'}">
+                    <div class="wt-card-header">
+                        <h3 class="wt-card-title">🌐 Mở nhiều URL cùng lúc</h3>
+                        <div class="wt-row" style="gap:6px;">
+                            <span id="multi-url-count" style="font-size:12px;color:var(--wt-text-muted);font-weight:600;">${parsedUrls.length} URL</span>
+                            <button type="button" id="multi-url-clear" class="wt-btn wt-btn-sm">Xóa</button>
+                        </div>
+                    </div>
+                    <div class="wt-stack-md">
+                        <div>
+                            <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Danh sách URL (mỗi dòng 1 link)</label>
+                            <textarea id="multi-url-input" class="wt-textarea" style="min-height:${isCompact ? '84px' : '115px'};font-family:monospace;font-size:12px;" placeholder="https://example.com&#10;google.com&#10;...">${esc(multiUrlDraft)}</textarea>
+                        </div>
+                        <div class="wt-row" style="gap:8px;flex-wrap:wrap;">
+                            <button type="button" id="multi-url-open-btn" class="wt-btn wt-btn-primary" style="flex:1;min-width:150px;">🚀 Mở tất cả (${parsedUrls.length} URL)</button>
+                            <button type="button" id="multi-url-copy-btn" class="wt-btn">📋 Copy tất cả URL</button>
+                        </div>
+                    </div>
+                </section>` : ''}
             </div>
         `;
 
-        document.getElementById('tip-total-input')?.addEventListener('input', (e) => {
+        const updateTipSplitOutputs = () => {
+            const sumAmt = state.tipRows.reduce((s, r) => s + (parseFloat(r.amount) || 0), 0);
+            const sumTip = parseFloat(state.tipTotal) || 0;
+            state.tipRows.forEach((r, idx) => {
+                const amt = parseFloat(r.amount) || 0;
+                const pct = sumAmt > 0 ? (amt / sumAmt) * 100 : 0;
+                const share = sumAmt > 0 ? (amt / sumAmt) * sumTip : 0;
+                const pctEl = el.querySelector(`[data-tip-pct="${idx}"]`);
+                const shareEl = el.querySelector(`[data-tip-share="${idx}"]`);
+                if (pctEl) pctEl.textContent = `${pct.toFixed(1)}%`;
+                if (shareEl) shareEl.textContent = `$${share.toFixed(2)}`;
+            });
+            const summaryEl = el.querySelector('#tip-summary-line');
+            if (summaryEl) {
+                summaryEl.innerHTML = `Tổng doanh thu: <b>$${sumAmt.toFixed(2)}</b> • Tổng Tip chia: <b>$${sumTip.toFixed(2)}</b>`;
+            }
+        };
+
+        el.querySelector('#tip-total-input')?.addEventListener('input', (e) => {
             state.tipTotal = e.target.value;
-            renderToolsView(el);
-            const r = document.getElementById('tip-total-input');
-            if (r) r.focus();
+            updateTipSplitOutputs();
         });
-        document.getElementById('tip-add-row')?.addEventListener('click', () => {
+        el.querySelector('#tip-add-row')?.addEventListener('click', () => {
             state.tipRows.push({ name: `Tech ${state.tipRows.length + 1}`, amount: '' });
-            renderToolsView(el);
+            renderToolsView(el, opts);
         });
-        document.getElementById('tip-clear')?.addEventListener('click', () => {
+        el.querySelector('#tip-clear')?.addEventListener('click', () => {
             state.tipTotal = '';
             state.tipRows = [{ name: 'Tech 1', amount: '' }, { name: 'Tech 2', amount: '' }];
-            renderToolsView(el);
+            renderToolsView(el, opts);
         });
         el.querySelectorAll('[data-tip-name]').forEach((inp) => {
             inp.addEventListener('input', () => { state.tipRows[Number(inp.getAttribute('data-tip-name'))].name = inp.value; });
         });
         el.querySelectorAll('[data-tip-amt]').forEach((inp) => {
-            inp.addEventListener('change', () => {
+            inp.addEventListener('input', () => {
                 state.tipRows[Number(inp.getAttribute('data-tip-amt'))].amount = inp.value;
-                renderToolsView(el);
+                updateTipSplitOutputs();
             });
         });
         el.querySelectorAll('[data-tip-del]').forEach((b) => {
             b.addEventListener('click', () => {
                 if (state.tipRows.length <= 1) return;
                 state.tipRows.splice(Number(b.getAttribute('data-tip-del')), 1);
-                renderToolsView(el);
+                renderToolsView(el, opts);
             });
         });
 
-        document.getElementById('tz-calc-btn')?.addEventListener('click', () => {
-            const tz = document.getElementById('tz-customer-select').value;
-            const dStr = document.getElementById('tz-date-input').value;
-            const tStr = document.getElementById('tz-time-input').value;
-            const out = document.getElementById('tz-result-box');
+        el.querySelector('#tz-calc-btn')?.addEventListener('click', () => {
+            const tz = el.querySelector('#tz-customer-select').value;
+            const dStr = el.querySelector('#tz-date-input').value;
+            const tStr = el.querySelector('#tz-time-input').value;
+            const out = el.querySelector('#tz-result-box');
             if (!dStr || !tStr) { out.textContent = 'Vui lòng chọn đầy đủ ngày và giờ.'; return; }
 
             // Compute exact offset difference between customer TZ and America/Chicago at chosen local date/time
@@ -11877,6 +12741,37 @@
                 <div style="font-size:12px;color:var(--wt-text-muted);font-weight:600;">Giờ hẹn tại Texas (Chênh lệch: ${diffHours >= 0 ? '+' : ''}${diffHours} giờ)</div>
                 <div style="font-size:20px;color:var(--wt-accent);margin-top:4px;">${hour12}:${mm} ${ampm} (${hh}:${mm}) — ${dd}/${mo}/${yy}</div>
             `;
+        });
+
+        // Multi-URL Opener handlers
+        const multiUrlInp = el.querySelector('#multi-url-input');
+        const updateMultiUrlCount = () => {
+            const list = parseMultiUrls(state.multiUrlDraft);
+            const cntEl = el.querySelector('#multi-url-count');
+            const openBtn = el.querySelector('#multi-url-open-btn');
+            if (cntEl) cntEl.textContent = `${list.length} URL`;
+            if (openBtn) openBtn.textContent = `🚀 Mở tất cả (${list.length} URL)`;
+        };
+        multiUrlInp?.addEventListener('input', () => {
+            state.multiUrlDraft = multiUrlInp.value;
+            updateMultiUrlCount();
+        });
+        el.querySelector('#multi-url-clear')?.addEventListener('click', () => {
+            state.multiUrlDraft = '';
+            renderToolsView(el, opts);
+        });
+        el.querySelector('#multi-url-copy-btn')?.addEventListener('click', () => {
+            const list = parseMultiUrls(state.multiUrlDraft);
+            if (!list.length) { toast('Chưa có URL nào để copy.', 'warning'); return; }
+            copyText(list.join('\n'), `Đã copy ${list.length} URL!`);
+        });
+        el.querySelector('#multi-url-open-btn')?.addEventListener('click', () => {
+            const list = parseMultiUrls(state.multiUrlDraft);
+            if (!list.length) { toast('Vui lòng nhập ít nhất 1 URL.', 'warning'); return; }
+            list.forEach((url) => {
+                window.open(url, '_blank', 'noopener');
+            });
+            toast(`Đã mở ${list.length} URL trong cửa sổ hiện tại.`, 'success');
         });
     }
 
@@ -12012,6 +12907,7 @@
                             <div class="wt-um-name-row">
                                 <strong>${esc(acc.nickname)}</strong>
                                 <span class="wt-role-badge role-${esc(acc.role)}">${esc(acc.role)}</span>
+                                ${acc.ui_preferences?.teamGroup ? `<span class="wt-rem-tag">${esc(getTeamGroupShortLabel(acc.ui_preferences.teamGroup))}</span>` : ''}
                                 ${isSelf ? `<span class="wt-self-pill">Tài khoản của bạn</span>` : ''}
                                 ${isGuestAcc ? `<span class="wt-guest-pill">Guest</span>` : ''}
                             </div>
@@ -12040,8 +12936,11 @@
                                 ? `<div class="wt-um-hint">Bạn không thể tự thay đổi vai trò của tài khoản đang đăng nhập.</div>`
                                 : (!canTouch ? `<div class="wt-um-hint">🔒 Chỉ Admin mới có quyền chỉnh sửa vai trò hoặc thao tác trên tài khoản này.</div>` : ''))}
 
-                        ${(isRealAdmin() && !isSelf) || canSuspendUser || canDeleteUser ? `
+                        ${(isRealAdmin() && !isSelf) || isManagerOrAdmin() || canSuspendUser || canDeleteUser ? `
                             <div class="wt-um-actions-bar">
+                                ${isManagerOrAdmin()
+                                    ? `<button type="button" class="wt-btn wt-btn-sm wt-btn-primary" id="um-act-edit-profile" title="Xem và chỉnh sửa hồ sơ (Profile) của ${esc(acc.nickname)}">👤 Xem &amp; Sửa Profile</button>`
+                                    : ''}
                                 ${isRealAdmin() && !isSelf
                                     ? `<button type="button" class="wt-btn wt-btn-sm" id="um-act-viewas" title="Xem Web-Tools dưới góc nhìn của ${esc(acc.nickname)}">👁 Xem góc nhìn</button>`
                                     : ''}
@@ -12189,6 +13088,11 @@
                     const show = inp.type === 'password';
                     inp.type = show ? 'text' : 'password';
                     e.currentTarget.textContent = show ? '🙈' : '👁';
+                });
+
+                // View & Edit Member Profile (Admin / Manager)
+                document.getElementById('um-act-edit-profile')?.addEventListener('click', () => {
+                    openMemberProfileModal(acc);
                 });
 
                 // View As
@@ -12431,6 +13335,268 @@
             if (state.realUser) state.realUser.ui_preferences = merged;
         }
         updateBadges();
+    }
+
+    const REMINDER_TIMERS_STORAGE_KEY = 'wt4_rem_timers_v1';
+
+    function normalizeReminderTimer(t) {
+        if (!t || typeof t !== 'object') return null;
+        const hours = Math.max(0, Math.min(99, parseInt(t.hours, 10) || 0));
+        const minutes = Math.max(0, Math.min(59, parseInt(t.minutes, 10) || 0));
+        const seconds = Math.max(0, Math.min(59, parseInt(t.seconds, 10) || 0));
+        const durationSec = Math.max(1, (hours * 3600) + (minutes * 60) + seconds);
+        const status = ['idle', 'running', 'paused', 'done'].includes(t.status) ? t.status : 'idle';
+        const endAt = Number(t.endAt) || 0;
+        let remainingSec = Number.isFinite(Number(t.remainingSec)) ? Math.max(0, Math.round(Number(t.remainingSec))) : durationSec;
+        if (status === 'idle') remainingSec = durationSec;
+        if (status === 'done') remainingSec = 0;
+        const parts = [];
+        if (hours > 0) parts.push(`${hours}h`);
+        if (minutes > 0) parts.push(`${minutes} min`);
+        if (seconds > 0 && hours === 0) parts.push(`${seconds}s`);
+        const fallbackTitle = parts.join(' ') || '1 min';
+        return {
+            id: String(t.id || `tm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
+            title: String(t.title || '').trim() || fallbackTitle,
+            hours,
+            minutes,
+            seconds,
+            durationSec,
+            status,
+            remainingSec,
+            endAt
+        };
+    }
+
+    function loadReminderTimersPrefs() {
+        const backend = state.user?.ui_preferences?.reminderTimers;
+        if (Array.isArray(backend)) {
+            state.reminderTimers = backend.map(normalizeReminderTimer).filter(Boolean);
+            return;
+        }
+        if (!isViewingAs()) {
+            try {
+                const raw = JSON.parse(localStorage.getItem(REMINDER_TIMERS_STORAGE_KEY) || 'null');
+                if (Array.isArray(raw)) {
+                    state.reminderTimers = raw.map(normalizeReminderTimer).filter(Boolean);
+                    return;
+                }
+            } catch (_) { }
+        }
+        state.reminderTimers = [];
+    }
+
+    async function saveReminderTimersPrefs() {
+        if (isViewingAs()) return;
+        try {
+            localStorage.setItem(REMINDER_TIMERS_STORAGE_KEY, JSON.stringify(state.reminderTimers));
+        } catch (_) { }
+        if (global.WebToolAPI?.updateUiPreferences) {
+            try {
+                const merged = await global.WebToolAPI.updateUiPreferences({
+                    reminderTimers: state.reminderTimers
+                });
+                if (state.user) state.user.ui_preferences = merged;
+                if (state.realUser) state.realUser.ui_preferences = merged;
+            } catch (_) { }
+        }
+    }
+
+    function formatTimerHMS(totalSec) {
+        const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const sec = s % 60;
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${pad(h)}:${pad(m)}:${pad(sec)}`;
+    }
+
+    function getTimerDisplayRemainingSec(t) {
+        if (!t) return 0;
+        if (t.status === 'running' && t.endAt > 0) {
+            return Math.max(0, Math.ceil((t.endAt - Date.now()) / 1000));
+        }
+        if (t.status === 'done') return 0;
+        return Math.max(0, Number(t.remainingSec) || 0);
+    }
+
+    const TIMER_RING_CIRCUMFERENCE = 2 * Math.PI * 50; // r=50 -> ~314.159
+
+    function buildReminderTimersHtml() {
+        const timers = state.reminderTimers || [];
+        return `
+            <div class="wt-card wt-rem-timer-card">
+                <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                    <div>
+                        <div style="font-size:13.5px;font-weight:800;">⏱ Hẹn giờ đếm ngược (Timer)</div>
+                        <div style="font-size:11.5px;color:var(--wt-text-muted);">Tạo các thẻ Timer sẵn — bấm trực tiếp vào thẻ để chỉnh tên hoặc thời gian.</div>
+                    </div>
+                    <button type="button" id="rem-timer-add-btn" class="wt-btn wt-btn-sm wt-btn-primary" ${isViewingAs() ? 'disabled' : ''}>➕ Tạo Timer</button>
+                </div>
+                ${timers.length === 0
+                    ? `<div style="font-size:12.5px;color:var(--wt-text-muted);padding:14px 4px;text-align:center;">Chưa có thẻ Timer nào. Bấm <b>➕ Tạo Timer</b> để tạo thẻ đếm ngược đầu tiên.</div>`
+                    : `<div class="wt-rem-timer-grid">
+                        ${timers.map((t) => {
+                            const remSec = getTimerDisplayRemainingSec(t);
+                            const ratio = t.durationSec > 0 ? Math.max(0, Math.min(1, remSec / t.durationSec)) : 0;
+                            const dashOffset = (TIMER_RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2);
+                            const isRunning = t.status === 'running';
+                            const isDone = t.status === 'done';
+                            const isPaused = t.status === 'paused';
+                            return `
+                                <div class="wt-rem-timer-item ${isRunning ? 'is-running' : ''} ${isDone ? 'is-done' : ''}" data-rem-timer-card="${esc(t.id)}">
+                                    <div class="wt-rem-timer-card-head">
+                                        <span class="wt-rem-timer-name" title="${esc(t.title)} — bấm để chỉnh sửa">${esc(t.title)}</span>
+                                        <div class="wt-row" style="gap:2px;flex-shrink:0;">
+                                            <button type="button" class="wt-rem-timer-mini-btn" data-rem-timer-act="edit" data-id="${esc(t.id)}" title="Chỉnh sửa Timer" ${isViewingAs() ? 'disabled' : ''}>✏️</button>
+                                            <button type="button" class="wt-rem-timer-mini-btn is-del" data-rem-timer-act="delete" data-id="${esc(t.id)}" title="Xóa Timer" ${isViewingAs() ? 'disabled' : ''}>✕</button>
+                                        </div>
+                                    </div>
+                                    <div class="wt-rem-timer-ring-wrap" data-rem-timer-act="edit" data-id="${esc(t.id)}" title="Bấm để chỉnh sửa tên / thời gian">
+                                        <svg class="wt-rem-timer-svg" width="118" height="118" viewBox="0 0 120 120" aria-hidden="true">
+                                            <circle class="wt-rem-timer-track" cx="60" cy="60" r="50"></circle>
+                                            <circle class="wt-rem-timer-prog" data-rem-timer-ring="${esc(t.id)}" cx="60" cy="60" r="50"
+                                                stroke-dasharray="${TIMER_RING_CIRCUMFERENCE.toFixed(2)}"
+                                                stroke-dashoffset="${dashOffset}"></circle>
+                                        </svg>
+                                        <div class="wt-rem-timer-center">
+                                            <div class="wt-rem-timer-clock" data-rem-timer-display="${esc(t.id)}">${esc(formatTimerHMS(remSec))}</div>
+                                            ${isDone ? `<div class="wt-rem-timer-state is-done">Hết giờ!</div>` : (isPaused ? `<div class="wt-rem-timer-state">Tạm dừng</div>` : '')}
+                                        </div>
+                                    </div>
+                                    <div class="wt-rem-timer-actions">
+                                        ${isRunning
+                                            ? `<button type="button" class="wt-rem-timer-play-btn is-running" data-rem-timer-act="pause" data-id="${esc(t.id)}" title="Tạm dừng" ${isViewingAs() ? 'disabled' : ''}>⏸</button>`
+                                            : `<button type="button" class="wt-rem-timer-play-btn" data-rem-timer-act="start" data-id="${esc(t.id)}" title="${isDone ? 'Chạy lại' : 'Bắt đầu chạy'}" ${isViewingAs() ? 'disabled' : ''}>▶</button>`}
+                                        <button type="button" class="wt-rem-timer-reset-btn" data-rem-timer-act="reset" data-id="${esc(t.id)}" title="Đặt lại" ${isViewingAs() ? 'disabled' : ''}>↺</button>
+                                    </div>
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>`}
+            </div>
+        `;
+    }
+
+    function openReminderTimerModal(existingTimer = null) {
+        if (isViewingAs()) return;
+        const isEdit = Boolean(existingTimer);
+        const h = isEdit ? (existingTimer.hours || 0) : 0;
+        const m = isEdit ? (existingTimer.minutes || 0) : 15;
+        const s = isEdit ? (existingTimer.seconds || 0) : 0;
+        openModal(
+            isEdit ? `✏️ Chỉnh sửa Timer` : `⏱ Tạo Timer mới`,
+            `
+                <form id="wt-rem-timer-modal-form" class="wt-stack-md">
+                    <div>
+                        <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Tên Timer</label>
+                        <input id="tm-modal-title" class="wt-input" type="text" maxlength="60" value="${esc(isEdit ? existingTimer.title : '')}" placeholder="VD: 5 min, Check lại khách, Nghỉ giải lao...">
+                    </div>
+                    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;">
+                        <div>
+                            <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Giờ</label>
+                            <input id="tm-modal-hours" class="wt-input" type="number" min="0" max="99" value="${h}" style="text-align:center;">
+                        </div>
+                        <div>
+                            <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Phút</label>
+                            <input id="tm-modal-mins" class="wt-input" type="number" min="0" max="59" value="${m}" style="text-align:center;">
+                        </div>
+                        <div>
+                            <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Giây</label>
+                            <input id="tm-modal-secs" class="wt-input" type="number" min="0" max="59" value="${s}" style="text-align:center;">
+                        </div>
+                    </div>
+                    <div class="wt-row" style="justify-content:flex-end;gap:8px;padding-top:4px;">
+                        <button type="button" class="wt-btn" id="tm-modal-cancel">Hủy</button>
+                        <button type="submit" class="wt-btn">💾 ${isEdit ? 'Lưu thay đổi' : 'Tạo sẵn'}</button>
+                        <button type="button" class="wt-btn wt-btn-primary" id="tm-modal-save-run">▶ ${isEdit ? 'Lưu & Chạy' : 'Tạo & Chạy'}</button>
+                    </div>
+                </form>
+            `,
+            () => {
+                document.getElementById('tm-modal-cancel')?.addEventListener('click', closeModal);
+                const saveFromModal = async (autoStart) => {
+                    const title = document.getElementById('tm-modal-title')?.value || '';
+                    const hours = Math.max(0, Math.min(99, parseInt(document.getElementById('tm-modal-hours')?.value, 10) || 0));
+                    const minutes = Math.max(0, Math.min(59, parseInt(document.getElementById('tm-modal-mins')?.value, 10) || 0));
+                    const seconds = Math.max(0, Math.min(59, parseInt(document.getElementById('tm-modal-secs')?.value, 10) || 0));
+                    const durationSec = (hours * 3600) + (minutes * 60) + seconds;
+                    if (durationSec <= 0) {
+                        toast('Vui lòng nhập thời gian lớn hơn 0 giây.', 'warning');
+                        return;
+                    }
+                    const nextItem = normalizeReminderTimer({
+                        id: isEdit ? existingTimer.id : undefined,
+                        title,
+                        hours,
+                        minutes,
+                        seconds,
+                        durationSec,
+                        status: autoStart ? 'running' : 'idle',
+                        remainingSec: durationSec,
+                        endAt: autoStart ? Date.now() + durationSec * 1000 : 0
+                    });
+                    if (isEdit) {
+                        state.reminderTimers = (state.reminderTimers || []).map((x) => x.id === existingTimer.id ? nextItem : x);
+                    } else {
+                        state.reminderTimers = [...(state.reminderTimers || []), nextItem];
+                    }
+                    await saveReminderTimersPrefs();
+                    closeModal();
+                    refreshReminderTimersUI();
+                    toast(autoStart ? `▶ Đang chạy "${nextItem.title}"!` : `💾 Đã lưu timer "${nextItem.title}".`, 'success');
+                };
+                document.getElementById('wt-rem-timer-modal-form')?.addEventListener('submit', (e) => {
+                    e.preventDefault();
+                    saveFromModal(false);
+                });
+                document.getElementById('tm-modal-save-run')?.addEventListener('click', () => {
+                    saveFromModal(true);
+                });
+            },
+            { maxWidth: '420px' }
+        );
+    }
+
+    function refreshReminderTimersUI() {
+        const container = document.getElementById('rem-timers-container');
+        if (!container) return;
+        container.innerHTML = buildReminderTimersHtml();
+    }
+
+    function tickReminderTimers() {
+        const timers = state.reminderTimers || [];
+        if (timers.length === 0) return;
+        const now = Date.now();
+        let anyFinished = false;
+        timers.forEach((t) => {
+            if (t.status !== 'running') return;
+            const rem = Math.max(0, Math.ceil((t.endAt - now) / 1000));
+            const dispEl = document.querySelector(`[data-rem-timer-display="${CSS.escape(t.id)}"]`);
+            if (dispEl) dispEl.textContent = formatTimerHMS(rem);
+            const ringEl = document.querySelector(`[data-rem-timer-ring="${CSS.escape(t.id)}"]`);
+            if (ringEl && t.durationSec > 0) {
+                const ratio = Math.max(0, Math.min(1, rem / t.durationSec));
+                ringEl.setAttribute('stroke-dashoffset', (TIMER_RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2));
+            }
+            if (rem <= 0) {
+                t.status = 'done';
+                t.remainingSec = 0;
+                t.endAt = 0;
+                anyFinished = true;
+                try { playNotificationSound(); } catch (_) { }
+                toast(`⏰ Hết giờ timer: "${t.title}"!`, 'warning', 7000);
+                try {
+                    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+                        new Notification('⏰ Hết giờ Timer', { body: t.title });
+                    }
+                } catch (_) { }
+            }
+        });
+        if (anyFinished) {
+            saveReminderTimersPrefs();
+            refreshReminderTimersUI();
+        }
     }
 
     function getTodayDateStrInTz(tzCode) {
@@ -13405,6 +14571,9 @@
                     `;
                 })()}
 
+                <!-- Countdown Timers -->
+                <div id="rem-timers-container">${buildReminderTimersHtml()}</div>
+
                 <!-- Toolbar (1 single clean row) -->
                 <div class="wt-card" style="padding:10px 14px;">
                     <div class="wt-row-between" style="flex-wrap:wrap;gap:8px;">
@@ -13504,6 +14673,42 @@
                 state.remindersFilter = b.getAttribute('data-rem-filter') || 'upcoming';
                 renderRemindersView(el);
             });
+        });
+
+        const timersContainer = document.getElementById('rem-timers-container');
+        timersContainer?.addEventListener('click', async (e) => {
+            if (e.target.closest('#rem-timer-add-btn')) {
+                openReminderTimerModal(null);
+                return;
+            }
+            const actBtn = e.target.closest('[data-rem-timer-act]');
+            if (!actBtn || isViewingAs()) return;
+            const act = actBtn.getAttribute('data-rem-timer-act');
+            const id = actBtn.getAttribute('data-id');
+            const t = (state.reminderTimers || []).find((x) => x.id === id);
+            if (!t) return;
+            if (act === 'edit') {
+                openReminderTimerModal(t);
+                return;
+            }
+            if (act === 'start') {
+                const rem = (t.status === 'done' || t.remainingSec <= 0) ? t.durationSec : t.remainingSec;
+                t.remainingSec = rem;
+                t.endAt = Date.now() + rem * 1000;
+                t.status = 'running';
+            } else if (act === 'pause') {
+                t.remainingSec = getTimerDisplayRemainingSec(t);
+                t.endAt = 0;
+                t.status = 'paused';
+            } else if (act === 'reset') {
+                t.remainingSec = t.durationSec;
+                t.endAt = 0;
+                t.status = 'idle';
+            } else if (act === 'delete') {
+                state.reminderTimers = (state.reminderTimers || []).filter((x) => x.id !== id);
+            }
+            await saveReminderTimersPrefs();
+            refreshReminderTimersUI();
         });
 
         const sInp = document.getElementById('rem-search-input');
@@ -14984,11 +16189,19 @@
 
         const myEmail = String(state.user?.email || '').trim().toLowerCase();
         const q = state.userSearch.trim().toLowerCase();
+        const roleFilter = state.userRoleFilter || 'all';
+        const activityFilter = state.userActivityFilter || 'all';
         const filtered = state.usersList
             .filter((u) => {
                 if (state.userSubtab === 'pending' && u.role !== 'Pending') return false;
                 if (state.userSubtab === 'active' && !['Admin', 'Manager', 'User'].includes(u.role)) return false;
                 if (state.userSubtab === 'inactive' && u.role !== 'Inactive') return false;
+                if (roleFilter !== 'all' && u.role !== roleFilter) return false;
+                if (activityFilter !== 'all') {
+                    const isOnline = getSessionsForEmail(u.email).some(isSessionOnline);
+                    if (activityFilter === 'online' && !isOnline) return false;
+                    if (activityFilter === 'offline' && isOnline) return false;
+                }
                 if (q && !(u.nickname + ' ' + u.full_name + ' ' + u.email + ' ' + u.role).toLowerCase().includes(q)) return false;
                 return true;
             })
@@ -15109,8 +16322,45 @@
                                 <tr>
                                     <th>Thành viên</th>
                                     <th>Email</th>
-                                    <th>Vai trò</th>
-                                    <th>Hoạt động &amp; Thiết bị</th>
+                                    <th class="wt-users-th-filter">
+                                        <div class="wt-users-th-wrap">
+                                            <button type="button" class="wt-users-th-btn ${roleFilter !== 'all' ? 'is-filtered' : ''}" data-u-hdr-toggle="role" title="Bấm để lọc theo Vai trò">
+                                                <span>Vai trò${roleFilter !== 'all' ? `: ${esc(roleFilter)}` : ''}</span>
+                                                <span style="font-size:10px;opacity:0.8;">▾</span>
+                                            </button>
+                                            ${state.userHeaderMenu === 'role' ? `
+                                                <div class="wt-users-th-menu">
+                                                    ${['all', 'Admin', 'Manager', 'User', 'Pending', 'Inactive'].map((rv) => `
+                                                        <button type="button" class="wt-users-th-opt ${roleFilter === rv ? 'is-selected' : ''}" data-u-role-opt="${esc(rv)}">
+                                                            <span>${rv === 'all' ? 'Tất cả vai trò' : esc(rv)}</span>
+                                                            ${roleFilter === rv ? '<span>✓</span>' : ''}
+                                                        </button>
+                                                    `).join('')}
+                                                </div>
+                                            ` : ''}
+                                        </div>
+                                    </th>
+                                    <th class="wt-users-th-filter">
+                                        <div class="wt-users-th-wrap">
+                                            <button type="button" class="wt-users-th-btn ${activityFilter !== 'all' ? 'is-filtered' : ''}" data-u-hdr-toggle="activity" title="Bấm để lọc Online / Offline">
+                                                <span>Hoạt động &amp; Thiết bị${activityFilter === 'online' ? ': Online' : (activityFilter === 'offline' ? ': Offline' : '')}</span>
+                                                <span style="font-size:10px;opacity:0.8;">▾</span>
+                                            </button>
+                                            ${state.userHeaderMenu === 'activity' ? `
+                                                <div class="wt-users-th-menu">
+                                                    <button type="button" class="wt-users-th-opt ${activityFilter === 'all' ? 'is-selected' : ''}" data-u-act-opt="all">
+                                                        <span>Tất cả trạng thái</span>${activityFilter === 'all' ? '<span>✓</span>' : ''}
+                                                    </button>
+                                                    <button type="button" class="wt-users-th-opt ${activityFilter === 'online' ? 'is-selected' : ''}" data-u-act-opt="online">
+                                                        <span>🟢 Đang Online</span>${activityFilter === 'online' ? '<span>✓</span>' : ''}
+                                                    </button>
+                                                    <button type="button" class="wt-users-th-opt ${activityFilter === 'offline' ? 'is-selected' : ''}" data-u-act-opt="offline">
+                                                        <span>⚪ Offline</span>${activityFilter === 'offline' ? '<span>✓</span>' : ''}
+                                                    </button>
+                                                </div>
+                                            ` : ''}
+                                        </div>
+                                    </th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -15166,6 +16416,7 @@
         el.querySelectorAll('[data-u-tab]').forEach((b) => {
             b.addEventListener('click', () => {
                 state.userSubtab = b.getAttribute('data-u-tab');
+                state.userHeaderMenu = '';
                 if (state.userSubtab === 'ip_whitelist' && !state.myPublicIp) {
                     global.WebToolAPI.getClientPublicIp(true).then((ip) => {
                         state.myPublicIp = ip || '';
@@ -15175,6 +16426,41 @@
                 renderUsersView(el);
             });
         });
+
+        el.querySelectorAll('[data-u-hdr-toggle]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const which = b.getAttribute('data-u-hdr-toggle');
+                state.userHeaderMenu = state.userHeaderMenu === which ? '' : which;
+                renderUsersView(el);
+            });
+        });
+        el.querySelectorAll('[data-u-role-opt]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                state.userRoleFilter = b.getAttribute('data-u-role-opt') || 'all';
+                state.userHeaderMenu = '';
+                renderUsersView(el);
+            });
+        });
+        el.querySelectorAll('[data-u-act-opt]').forEach((b) => {
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                state.userActivityFilter = b.getAttribute('data-u-act-opt') || 'all';
+                state.userHeaderMenu = '';
+                renderUsersView(el);
+            });
+        });
+        if (state.userHeaderMenu) {
+            const closeUmHdrMenu = (ev) => {
+                if (!ev.target.closest('.wt-users-th-wrap')) {
+                    state.userHeaderMenu = '';
+                    document.removeEventListener('click', closeUmHdrMenu);
+                    renderUsersView(el);
+                }
+            };
+            setTimeout(() => document.addEventListener('click', closeUmHdrMenu), 0);
+        }
 
         document.getElementById('um-refresh-sessions')?.addEventListener('click', async () => {
             try {
@@ -15869,6 +17155,185 @@
     // VIEW 10: PROFILE & SESSION SECURITY
     // ========================================================================
 
+    const TEAM_GROUPS = [
+        { value: 'SS-01', short: 'SS-01', label: 'SS-01 — Quản lý: Long Ngô' },
+        { value: 'SS-02', short: 'SS-02', label: 'SS-02 — Quản lý: Trà' },
+        { value: 'SS-03', short: 'SS-03', label: 'SS-03 — Quản lý: Vinh' },
+        { value: 'ALL', short: 'Quản lý 3 team', label: 'Quản lý cả 3 nhóm (SS-01, SS-02, SS-03) — Nhật' }
+    ];
+
+    function getTeamGroupShortLabel(val) {
+        const found = TEAM_GROUPS.find((g) => g.value === val);
+        return found ? found.short : String(val || '');
+    }
+
+    function buildTeamGroupOptionsHtml(selectedVal) {
+        const cur = String(selectedVal || '').trim();
+        return `
+            <option value="">— Chưa chọn nhóm —</option>
+            ${TEAM_GROUPS.map((g) => `
+                <option value="${esc(g.value)}" ${cur === g.value ? 'selected' : ''}>${esc(g.label)}</option>
+            `).join('')}
+        `;
+    }
+
+    function openMemberProfileModal(acc) {
+        if (!acc || !isManagerOrAdmin()) return;
+        const prefs = acc.ui_preferences || {};
+        const resources = state.onboardResources || [];
+        const lichTrucNames = getLichTrucStaffNames();
+        const curObId = String(prefs.onboardStaffId || '').trim();
+        const curObName = String(prefs.onboardStaffName || '').trim();
+        const curLtName = String(prefs.lichTrucStaffName || '').trim();
+        const workTz = prefs.workHoursTz === 'VN' ? 'VN' : 'CT';
+        const sCt = parseHHMMToMinutes24(prefs.workStartCT);
+        const eCt = parseHHMMToMinutes24(prefs.workEndCT);
+        const dispStart = workTz === 'VN' && sCt !== null ? formatMinutes24HHMM(ctMinutesToHcmMinutes(sCt)) : (prefs.workStartCT || '');
+        const dispEnd = workTz === 'VN' && eCt !== null ? formatMinutes24HHMM(ctMinutesToHcmMinutes(eCt)) : (prefs.workEndCT || '');
+
+        const obIds = new Set(resources.map((r) => String(r.id)));
+        const missingObOpt = curObId && !obIds.has(curObId)
+            ? `<option value="${esc(curObId)}" data-name="${esc(curObName || curObId)}" selected>${esc(curObName || curObId)}</option>`
+            : '';
+        const ltSelKey = curLtName.toLowerCase();
+        const hasLtExact = ltSelKey && lichTrucNames.some((n) => n.toLowerCase() === ltSelKey);
+        const missingLtOpt = curLtName && !hasLtExact
+            ? `<option value="${esc(curLtName)}" selected>${esc(curLtName)}</option>`
+            : '';
+
+        openModal(
+            `👤 Hồ sơ thành viên: ${acc.nickname}`,
+            `
+                <form id="wt-member-profile-form" class="wt-stack-md" style="max-height:74vh;overflow-y:auto;padding-right:4px;">
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Email Google</label>
+                        <input class="wt-input" value="${esc(acc.email)}" disabled>
+                    </div>
+                    <div class="wt-grid-2">
+                        <div>
+                            <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Nickname hiển thị *</label>
+                            <input id="mpf-nickname" class="wt-input" value="${esc(acc.nickname)}" maxlength="50" required>
+                        </div>
+                        <div>
+                            <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Mã nhân viên</label>
+                            <input id="mpf-code" class="wt-input" value="${esc(acc.staff_code || '')}" maxlength="20">
+                        </div>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Họ và tên *</label>
+                        <input id="mpf-fullname" class="wt-input" value="${esc(acc.full_name || '')}" maxlength="100" required>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Nhóm (Team)</label>
+                        <select id="mpf-team" class="wt-select">
+                            ${buildTeamGroupOptionsHtml(prefs.teamGroup || '')}
+                        </select>
+                    </div>
+                    <div class="wt-grid-2">
+                        <div>
+                            <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Tên VN (dùng trong SMS)</label>
+                            <input id="mpf-name-vn" class="wt-input" value="${esc(prefs.smsNameVn || '')}" maxlength="60" placeholder="VD: Lộc Nguyễn">
+                        </div>
+                        <div>
+                            <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Tên EN (dùng trong SMS)</label>
+                            <input id="mpf-name-en" class="wt-input" value="${esc(prefs.smsNameEn || '')}" maxlength="60" placeholder="VD: Loc Nguyen">
+                        </div>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Nhân viên trên Lịch Onboard</label>
+                        <select id="mpf-onboard-staff" class="wt-select">
+                            <option value="">— Chưa gán —</option>
+                            ${missingObOpt}
+                            ${resources.map((r) => `<option value="${esc(r.id)}" data-name="${esc(r.title)}" ${String(r.id) === curObId ? 'selected' : ''}>${esc(r.title)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Nhân viên trên Lịch trực</label>
+                        <select id="mpf-lichtruc-staff" class="wt-select">
+                            <option value="">— Chưa gán —</option>
+                            ${missingLtOpt}
+                            ${lichTrucNames.map((n) => `<option value="${esc(n)}" ${n.toLowerCase() === ltSelKey ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div style="padding:10px;border-radius:10px;background:var(--wt-bg-subtle);border:1px solid var(--wt-border);">
+                        <div class="wt-row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                            <label style="font-size:12px;font-weight:700;">🕒 Giờ làm việc</label>
+                            <select id="mpf-work-tz" class="wt-select" style="width:auto;padding:3px 8px;font-size:11.5px;">
+                                <option value="CT" ${workTz === 'CT' ? 'selected' : ''}>🇺🇸 Central Time (CT)</option>
+                                <option value="VN" ${workTz === 'VN' ? 'selected' : ''}>🇻🇳 Giờ HCM (VN)</option>
+                            </select>
+                        </div>
+                        <div class="wt-grid-2">
+                            <div>
+                                <label style="display:block;font-size:11px;color:var(--wt-text-muted);margin-bottom:3px;">Giờ vào ca</label>
+                                <input id="mpf-work-start" type="time" class="wt-input" value="${esc(dispStart)}">
+                            </div>
+                            <div>
+                                <label style="display:block;font-size:11px;color:var(--wt-text-muted);margin-bottom:3px;">Giờ tan ca</label>
+                                <input id="mpf-work-end" type="time" class="wt-input" value="${esc(dispEnd)}">
+                            </div>
+                        </div>
+                    </div>
+                    <div class="wt-row" style="justify-content:flex-end;gap:8px;padding-top:4px;">
+                        <button type="button" class="wt-btn" id="mpf-cancel-btn">Quay lại</button>
+                        <button type="submit" class="wt-btn wt-btn-primary">💾 Lưu hồ sơ thành viên</button>
+                    </div>
+                </form>
+            `,
+            { maxWidth: '540px' }
+        );
+
+        document.getElementById('mpf-cancel-btn')?.addEventListener('click', () => {
+            openUserActionModal(acc);
+        });
+
+        document.getElementById('wt-member-profile-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                const obSel = document.getElementById('mpf-onboard-staff');
+                const onboardStaffId = obSel ? String(obSel.value || '').trim() : '';
+                const obOpt = obSel && obSel.selectedIndex >= 0 ? obSel.options[obSel.selectedIndex] : null;
+                const onboardStaffName = onboardStaffId && obOpt ? (obOpt.getAttribute('data-name') || obOpt.textContent || '').trim() : '';
+                const lichTrucStaffName = String(document.getElementById('mpf-lichtruc-staff')?.value || '').trim();
+                const nextWorkTz = document.getElementById('mpf-work-tz')?.value === 'VN' ? 'VN' : 'CT';
+                const sMin = parseHHMMToMinutes24(document.getElementById('mpf-work-start')?.value || '');
+                const eMin = parseHHMMToMinutes24(document.getElementById('mpf-work-end')?.value || '');
+                const workStartCT = sMin !== null ? (nextWorkTz === 'VN' ? formatMinutes24HHMM(hcmMinutesToCtMinutes(sMin)) : formatMinutes24HHMM(sMin)) : '';
+                const workEndCT = eMin !== null ? (nextWorkTz === 'VN' ? formatMinutes24HHMM(hcmMinutesToCtMinutes(eMin)) : formatMinutes24HHMM(eMin)) : '';
+
+                const updated = await global.WebToolAPI.updateUser(acc.id, {
+                    nickname: document.getElementById('mpf-nickname').value,
+                    full_name: document.getElementById('mpf-fullname').value,
+                    staff_code: document.getElementById('mpf-code').value,
+                    ui_preferences: {
+                        teamGroup: document.getElementById('mpf-team')?.value || '',
+                        smsNameVn: document.getElementById('mpf-name-vn')?.value.trim() || '',
+                        smsNameEn: document.getElementById('mpf-name-en')?.value.trim() || '',
+                        onboardStaffId,
+                        onboardStaffName,
+                        lichTrucStaffName,
+                        workStartCT,
+                        workEndCT,
+                        workHoursTz: nextWorkTz
+                    }
+                });
+                if (state.user && state.user.id === updated.id) {
+                    state.user = updated;
+                    const nameEl = document.getElementById('wt-topbar-username');
+                    if (nameEl) nameEl.textContent = updated.nickname;
+                }
+                if (state.realUser && state.realUser.id === updated.id) {
+                    state.realUser = updated;
+                }
+                toast(`Đã cập nhật hồ sơ cho ${updated.nickname}!`, 'success');
+                await reloadUsers();
+                openUserActionModal(updated);
+            } catch (err) {
+                toast(err.message || 'Không thể lưu hồ sơ thành viên.', 'error');
+            }
+        });
+    }
+
     function renderProfileView(el) {
         const u = state.user;
         const prefs = u.ui_preferences || {};
@@ -15932,6 +17397,12 @@
                                 <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Mã nhân viên</label>
                                 <input id="pf-code" class="wt-input" value="${esc(u.staff_code)}" maxlength="20">
                             </div>
+                        </div>
+                        <div>
+                            <label for="pf-team-group" style="display:block;font-size:12.5px;font-weight:600;margin-bottom:5px;">Nhóm (Team)</label>
+                            <select id="pf-team-group" class="wt-select" ${isViewingAs() ? 'disabled' : ''}>
+                                ${buildTeamGroupOptionsHtml(prefs.teamGroup || '')}
+                            </select>
                         </div>
                         <div class="wt-grid-2">
                             <div>
@@ -16227,6 +17698,7 @@
                     staff_code: document.getElementById('pf-code').value
                 });
                 const mergedPrefs = await global.WebToolAPI.updateUiPreferences({
+                    teamGroup: document.getElementById('pf-team-group')?.value || '',
                     smsNameVn,
                     smsNameEn,
                     onboardStaffId,

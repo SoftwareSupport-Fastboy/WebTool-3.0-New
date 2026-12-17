@@ -2092,6 +2092,19 @@
             if (payload.full_name !== undefined) body.full_name = String(payload.full_name).trim();
             if (payload.staff_code !== undefined) body.staff_code = String(payload.staff_code).trim();
             if (payload.role !== undefined) body.role = payload.role;
+            if (payload.ui_preferences && typeof payload.ui_preferences === 'object') {
+                const { data: existingRow } = await client
+                    .from(TABLES.users)
+                    .select('ui_preferences')
+                    .eq('id', userId)
+                    .maybeSingle();
+                let curPrefs = existingRow?.ui_preferences;
+                if (typeof curPrefs === 'string') {
+                    try { curPrefs = JSON.parse(curPrefs); } catch (_) { curPrefs = {}; }
+                }
+                if (!curPrefs || typeof curPrefs !== 'object') curPrefs = {};
+                body.ui_preferences = Object.assign({}, curPrefs, payload.ui_preferences);
+            }
 
             const { data, error } = await client
                 .from(TABLES.users)
